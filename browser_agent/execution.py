@@ -52,39 +52,43 @@ class BrowserExecutionController:
             logger.debug(f"LLM Response Type: {response.type}")
 
             # 4. Handle LLM Response
-            if response.is_tool_call():
-                tool_call = response.tool_call
-                result = ToolExecutor.execute(registry, tool_call)
+            if response.is_tool_call() and response.tool_calls:
+                for tool_call in response.tool_calls:
+                    if state.status != AgentStatus.EXECUTING:
+                        break
+                        
+                    result = ToolExecutor.execute(registry, tool_call)
 
-                record = ActionRecord(
-                    milestone_id=current_milestone.milestone_id,
-                    observation=state.current_observation,
-                    llm_intent=response.intent or "No intent provided",
-                    tool_call=tool_call,
-                    tool_result=result,
-                )
+                    record = ActionRecord(
+                        milestone_id=current_milestone.milestone_id,
+                        observation=state.current_observation,
+                        llm_intent=response.intent or "No intent provided",
+                        tool_call=tool_call,
+                        tool_result=result,
+                    )
 
-                state.action_history.append(record)
-                state.total_actions += 1
+                    state.action_history.append(record)
+                    state.total_actions += 1
 
-                loop_warning = LoopGuard.detect_loop(state.action_history)
-                if loop_warning:
-                    logger.warning(f"Loop detected: {loop_warning}. Attempting recovery.")
-                    state.status = AgentStatus.RECOVERING
-                    RecoveryManager.attempt_recovery(state, loop_warning)
-                    continue
-
-                if not result.success:
-                    state.consecutive_failures += 1
-                    logger.warning(f"Consecutive failures: {state.consecutive_failures}")
-                    if state.consecutive_failures > state.task.budget.max_consecutive_failures:
-                        logger.error("Max consecutive failures reached. Attempting recovery.")
+                    loop_warning = LoopGuard.detect_loop(state.action_history)
+                    if loop_warning:
+                        logger.warning(f"Loop detected: {loop_warning}. Attempting recovery.")
                         state.status = AgentStatus.RECOVERING
-                        RecoveryManager.attempt_recovery(
-                            state, "Repeated tool failures"
-                        )
-                else:
-                    state.consecutive_failures = 0
+                        RecoveryManager.attempt_recovery(state, loop_warning)
+                        break
+
+                    if not result.success:
+                        state.consecutive_failures += 1
+                        logger.warning(f"Consecutive failures: {state.consecutive_failures}")
+                        if state.consecutive_failures > state.task.budget.max_consecutive_failures:
+                            logger.error("Max consecutive failures reached. Attempting recovery.")
+                            state.status = AgentStatus.RECOVERING
+                            RecoveryManager.attempt_recovery(
+                                state, "Repeated tool failures"
+                            )
+                        break  # Stop executing further tool calls in chain if one fails
+                    else:
+                        state.consecutive_failures = 0
 
             elif response.is_milestone_satisfied():
                 logger.info("LLM reported milestone satisfied.")

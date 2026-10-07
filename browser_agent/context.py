@@ -110,13 +110,15 @@ You have access to the following tools. To perform an action, you must use one o
 # Output Format
 Respond ONLY in JSON. Choose ONE of the following formats:
 
-1. To call a tool:
+1. To call one or more tools (actions will be executed in order):
 {{
   "intent": "Explain what you are trying to do",
-  "tool_call": {{
-    "tool_name": "name_of_tool_from_available_tools_list",
-    "arguments": {{"arg1": "value1"}}
-  }}
+  "tool_calls": [
+    {{
+      "tool_name": "name_of_tool_from_available_tools_list",
+      "arguments": {{"arg1": "value1"}}
+    }}
+  ]
 }}
 
 2. If the current milestone is satisfied:

@@ -24,8 +24,16 @@ Produce a list of 2-7 milestones to complete this task in the browser.
 Each milestone must be an OBSERVABLE CONDITION (e.g., 'Search results for X are visible', 'URL Y is extracted'), not an action.
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
 """
-        response_raw = LLMEngine.call(planning_prompt)
-        milestones = LocalPlanner._parse_milestones(response_raw)
+        try:
+            response_raw = LLMEngine.call(planning_prompt)
+            milestones = LocalPlanner._parse_milestones(response_raw)
+        except Exception as e:
+            from loguru import logger
+            logger.error(f"Planning failed due to API error: {e}. Using fallback milestone.")
+            milestones = [Milestone(
+                description="Complete the objective",
+                completion_condition="The objective is achieved."
+            )]
 
         return LocalTrajectory(
             objective=task.objective, milestones=milestones, version=1
@@ -54,8 +62,16 @@ Completed milestones: {satisfied}
 Produce a revised list of milestones to complete the remaining objective in the browser.
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
 """
-        response_raw = LLMEngine.call(replan_prompt)
-        new_milestones = LocalPlanner._parse_milestones(response_raw)
+        try:
+            response_raw = LLMEngine.call(replan_prompt)
+            new_milestones = LocalPlanner._parse_milestones(response_raw)
+        except Exception as e:
+            from loguru import logger
+            logger.error(f"Replanning failed due to API error: {e}")
+            new_milestones = [Milestone(
+                description="Recover from failure and complete task",
+                completion_condition="The objective is achieved."
+            )]
 
         old_milestones = [
             m
