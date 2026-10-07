@@ -8,19 +8,9 @@ class MilestoneEvaluator:
     def is_satisfied(
         milestone: Milestone, observation: BrowserObservation
     ) -> Tuple[bool, str]:
-        eval_prompt = f"""
-Milestone condition: {milestone.completion_condition}
-
-Current browser state:
-URL: {observation.url}
-Title: {observation.title}
-
-Is the milestone condition satisfied?
-Answer with JSON containing 'milestone_satisfied' and 'evidence' if YES, or empty if NO.
-"""
-        response = LLMEngine.decide(eval_prompt)
-        if response.type == LLMResponseType.MILESTONE_SATISFIED:
-            return True, response.evidence or "Condition satisfied according to LLM."
+        # We no longer use a separate LLM call here because it wastes API quota 
+        # and doubles the wait time. The main execution loop's LLM call already 
+        # has the ability to return {"milestone_satisfied": true}.
         return False, ""
 
     @staticmethod

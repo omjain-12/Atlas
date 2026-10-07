@@ -1,9 +1,11 @@
+import os
 import json
 from typing import Optional, Dict, Any
 from enum import Enum
 from pydantic import BaseModel
+import google.generativeai as genai
 from .models import ToolCall
-
+from loguru import logger
 
 class LLMResponseType(str, Enum):
     TOOL_CALL = "TOOL_CALL"
@@ -36,17 +38,41 @@ class LLMResponse(BaseModel):
 
 
 class LLMEngine:
+    _configured = False
+
+    @classmethod
+    def setup(cls):
+        if not cls._configured:
+            api_key = os.environ.get("GEMINI_API_KEY")
+            genai.configure(api_key=api_key)
+            cls._configured = True
+
     @classmethod
     def decide(cls, context: str) -> LLMResponse:
+        logger.debug("Requesting decision from Gemini LLM...")
         try:
             raw = cls.call(context)
-            return cls.parse_response(raw)
+            logger.debug(f"Raw LLM Response: {raw}")
+            parsed = cls.parse_response(raw)
+            if parsed.type == LLMResponseType.PARSE_ERROR:
+                logger.error(f"Failed to parse LLM response: {raw}")
+            return parsed
         except Exception as e:
+            logger.exception(f"LLM Error encountered: {e}")
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(e))
 
     @classmethod
     def parse_response(cls, raw: str) -> LLMResponse:
         try:
+            # Strip markdown json blocks if the model wrapped it
+            if raw.startswith("```json"):
+                raw = raw[7:]
+            if raw.startswith("```"):
+                raw = raw[3:]
+            if raw.endswith("```"):
+                raw = raw[:-3]
+            raw = raw.strip()
+            
             data = json.loads(raw)
             if "tool_call" in data:
                 return LLMResponse(
@@ -75,4 +101,24 @@ class LLMEngine:
 
     @classmethod
     def call(cls, prompt: str) -> str:
-        raise NotImplementedError("LLMEngine.call must be implemented or mocked.")
+        cls.setup()
+        model_name = os.environ.get("LLM_MODEL", "gemini-1.5-flash")
+        model = genai.GenerativeModel(model_name)
+        
+        try:
+            response = model.generate_content(
+                prompt,
+                generation_config=genai.types.GenerationConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    max_output_tokens=250
+                )
+            )
+            # Safely get text, handling the case where Gemini returns an empty part
+            try:
+                return response.text
+            except ValueError:
+                return "{}"
+        except Exception as e:
+            logger.error(f"Error calling Gemini: {e}")
+            raise

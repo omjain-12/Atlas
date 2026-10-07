@@ -1,0 +1,9 @@
+pydantic
+openai
+python-dotenv
+uiautomation
+pyautogui
+psutil
+playwright
+pytest
+

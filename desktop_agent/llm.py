@@ -1,7 +1,9 @@
+import os
 import json
 from typing import Optional, Dict, Any, Tuple
 from enum import Enum
 from pydantic import BaseModel
+from openai import OpenAI
 from .models import ToolCall, ExecutionError, ErrorType
 
 
@@ -22,15 +24,19 @@ class LLMResponse(BaseModel):
 
 
 class LLMEngine:
-    """
-    Interface for LLM calls. In a real system, this would wrap LangChain, OpenAI, etc.
-    """
+    _client: Optional[OpenAI] = None
+
+    @classmethod
+    def get_client(cls) -> OpenAI:
+        if cls._client is None:
+            cls._client = OpenAI(
+                api_key=os.environ.get("LLM_API_KEY"),
+                base_url=os.environ.get("LLM_BASE_URL"),
+            )
+        return cls._client
 
     @classmethod
     def decide(cls, context: str) -> LLMResponse:
-        """
-        Takes the constructed context prompt and returns a typed LLMResponse.
-        """
         try:
             raw = cls.call(context)
             return cls.parse_response(raw)
@@ -39,10 +45,6 @@ class LLMEngine:
 
     @classmethod
     def parse_response(cls, raw: str) -> LLMResponse:
-        """
-        Mock implementation of response parsing.
-        Expects JSON string for simplicity in this implementation.
-        """
         try:
             data = json.loads(raw)
             if "tool_call" in data:
@@ -67,7 +69,9 @@ class LLMEngine:
 
     @classmethod
     def call(cls, prompt: str) -> str:
-        """
-        Raw LLM call (placeholder).
-        """
-        raise NotImplementedError("LLMEngine.call must be implemented or mocked.")
+        response = cls.get_client().chat.completions.create(
+            model=os.environ.get("LLM_MODEL", "gpt-4o"),
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+        return response.choices[0].message.content

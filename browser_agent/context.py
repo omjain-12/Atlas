@@ -1,4 +1,5 @@
-from typing import List, Optional
+from typing import List, Optional, Any
+import inspect
 from .models import (
     BrowserAgentState,
     ActionRecord,
@@ -10,7 +11,7 @@ from .models import (
 
 class ContextManager:
     @staticmethod
-    def build(state: BrowserAgentState) -> str:
+    def build(state: BrowserAgentState, registry=None) -> str:
         current_milestone = None
         if state.trajectory:
             for m in state.trajectory.milestones:
@@ -31,8 +32,39 @@ class ContextManager:
             ),
             history=ContextManager.format_history(state.action_history),
             observation=ContextManager.format_observation(state.current_observation),
-            errors=ContextManager.format_errors(state.errors)
+            errors=ContextManager.format_errors(state.errors),
+            tools=ContextManager.format_tools(registry) if registry else "No tools available.",
         )
+
+    @staticmethod
+    def format_tools(registry) -> str:
+        if not registry or not registry.tools:
+            return "No tools available."
+        
+        lines = []
+        for name, func in registry.tools.items():
+            doc = inspect.getdoc(func) or "No description provided."
+            sig = inspect.signature(func)
+            
+            # Format arguments
+            args = []
+            for param_name, param in sig.parameters.items():
+                if param_name == 'self':
+                    continue
+                type_name = param.annotation.__name__ if hasattr(param.annotation, '__name__') else str(param.annotation)
+                if type_name == "_empty":
+                    type_name = "Any"
+                
+                required = "Optional" if param.default != inspect.Parameter.empty else "Required"
+                args.append(f"    - {param_name} ({type_name}, {required})")
+                
+            args_str = "\n".join(args) if args else "    (No arguments)"
+            
+            lines.append(f"Tool: {name}")
+            lines.append(f"Description: {doc}")
+            lines.append(f"Arguments:\n{args_str}\n")
+            
+        return "\n".join(lines)
 
     @staticmethod
     def format_prompt(
@@ -45,6 +77,7 @@ class ContextManager:
         history: str,
         observation: str,
         errors: str,
+        tools: str,
     ) -> str:
         return f"""You are a Browser capability agent.
 
@@ -60,6 +93,11 @@ Constraints: {', '.join(constraints) if constraints else 'None'}
 {current_milestone}
 Condition to satisfy: {milestone_condition}
 
+# Available Tools
+You have access to the following tools. To perform an action, you must use one of these tools EXACTLY as named, and provide the correct arguments.
+
+{tools}
+
 # Recent Errors
 {errors}
 
@@ -69,8 +107,37 @@ Condition to satisfy: {milestone_condition}
 # Current Observation
 {observation}
 
-Decide the next action to achieve the current milestone. You can output a tool call, indicate the milestone is satisfied, or indicate the milestone failed and needs replanning.
-Respond in JSON.
+# Output Format
+Respond ONLY in JSON. Choose ONE of the following formats:
+
+1. To call a tool:
+{{
+  "intent": "Explain what you are trying to do",
+  "tool_call": {{
+    "tool_name": "name_of_tool_from_available_tools_list",
+    "arguments": {{"arg1": "value1"}}
+  }}
+}}
+
+2. If the current milestone is satisfied:
+{{
+  "milestone_satisfied": true,
+  "evidence": "Explain how the observation proves the milestone is complete"
+}}
+
+3. If the environment changed or the approach failed and you need replanning:
+{{
+  "needs_replanning": true,
+  "reason": "Explain why the current milestone is no longer valid or achievable"
+}}
+
+4. If you are stuck and need human help:
+{{
+  "needs_human": true,
+  "reason": "Explain what you need from the user"
+}}
+
+Decide the next action to achieve the current milestone based on the observation.
 """
 
     @staticmethod
@@ -93,7 +160,9 @@ Respond in JSON.
         for r in history[-5:]:
             lines.append(f"Intent: {r.llm_intent}")
             lines.append(f"Action: {r.tool_call.tool_name}({r.tool_call.arguments})")
-            lines.append(f"Result: Success={r.tool_result.success}, Output={r.tool_result.output}")
+            lines.append(
+                f"Result: Success={r.tool_result.success}, Output={r.tool_result.output}"
+            )
             lines.append("---")
         return "\n".join(lines)
 
@@ -105,10 +174,12 @@ Respond in JSON.
             f"URL: {obs.url}",
             f"Title: {obs.title}",
             f"Active Tab ID: {obs.active_tab_id}",
-            "Interactive Elements:"
+            "Interactive Elements:",
         ]
         for el in obs.dom_elements:
-            lines.append(f"[{el.element_ref}] {el.tag_name} - {el.text} - {el.attributes}")
+            lines.append(
+                f"[{el.element_ref}] {el.tag_name} - {el.text} - {el.attributes}"
+            )
         return "\n".join(lines)
 
     @staticmethod

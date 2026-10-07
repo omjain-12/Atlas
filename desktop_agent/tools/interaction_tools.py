@@ -84,9 +84,24 @@ class InteractionTools:
 
     def keyboard_type(self, text: str) -> bool:
         try:
-            pyautogui.write(text)
+            if not text:
+                return True
+
+            # Dynamic interval math
+            dynamic_interval = max(0.03, min(0.15, 4.0 / len(text)))
+
+            # Temporarily disable failsafe so user mouse bumps don't abort typing
+            original_failsafe = pyautogui.FAILSAFE
+            pyautogui.FAILSAFE = False
+
+            try:
+                pyautogui.write(text, interval=dynamic_interval)
+            finally:
+                pyautogui.FAILSAFE = original_failsafe
+
             return True
-        except Exception:
+        except Exception as e:
+            print(f"DEBUG - PyAutoGUI Typing Error: {str(e)}")
             return False
 
     def keyboard_shortcut(self, keys: List[str]) -> bool:

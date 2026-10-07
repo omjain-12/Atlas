@@ -1,0 +1,379 @@
+Implement the **Browser Agent** according to the finalized `browser_implementation_plan.md` in the project.
+
+The architecture and planning are already approved. **Do not redesign the architecture unless you discover a concrete conflict with the existing codebase that makes the plan technically invalid.** If you find such a conflict, explain it before making a major architectural change.
+
+## Implementation requirements
+
+### 1. Study the existing implementation first
+
+Before writing code:
+
+- Inspect the existing `DesktopAgent` implementation thoroughly.
+- Follow its established patterns for:
+  - agent interfaces
+  - state models
+  - task/result models
+  - planning
+  - execution loops
+  - tool registration
+  - error handling
+  - history
+  - configuration
+  - testing
+- Reuse existing project utilities and abstractions wherever appropriate.
+- Do not create duplicate abstractions when an existing project abstraction already solves the problem.
+
+The Browser Agent should feel like a natural sibling of the existing Desktop Agent.
+
+---
+
+### 2. Implement the approved architecture
+
+Implement:
+
+```text
+Main Agent
+    ↓
+Browser Agent
+    ↓
+Browser Capability
+    ↓
+Browser Tools
+    ↓
+Browser / Playwright
+```
+
+The Browser Agent should use the approved:
+
+```text
+Planning
+    ↓
+LocalTrajectory / Milestones
+    ↓
+Reactive execution
+    ↓
+Observation
+    ↓
+LLM decision
+    ↓
+Tool execution
+    ↓
+State update
+    ↓
+Milestone evaluation
+    ↓
+Replanning when necessary
+```
+
+Do not turn this into a fully predetermined workflow.
+
+---
+
+### 3. Implement Browser State and Agent State separately
+
+Maintain the separation defined in the plan:
+
+```text
+BrowserState
+    = current browser/session reality
+
+BrowserObservation
+    = latest captured representation
+
+BrowserAgentState
+    = local browser-task execution state
+
+BrowserTaskResult
+    = result returned to Main Agent
+
+Main TaskState
+    = global user-task progress
+```
+
+The Browser Agent must not own or mutate the global Main TaskState.
+
+---
+
+### 4. Implement the browser session layer
+
+Create the appropriate browser session/context abstraction using the project's chosen browser technology.
+
+It should manage things such as:
+
+- browser lifecycle
+- browser context
+- pages/tabs
+- active page
+- navigation
+- page access
+- relevant browser status
+
+Keep browser-specific details isolated from the agent logic.
+
+---
+
+### 5. Implement DOM observation
+
+Implement the DOM/interactive-element observation system described in the plan.
+
+It should:
+
+- inspect the active page
+- identify useful interactive elements
+- generate temporary `element_ref` values
+- collect relevant page metadata
+- support screenshots where required
+- produce the `BrowserObservation`
+
+Do not treat element indexes/references as permanent identities across page changes.
+
+Keep observation generation separate from task reasoning.
+
+---
+
+### 6. Implement the approved browser tools
+
+Implement the planned tool surface, including:
+
+**Navigation**
+
+```text
+navigate
+go_back
+go_forward
+refresh
+wait
+```
+
+**Interaction**
+
+```text
+click
+input
+send_keys
+scroll
+select_dropdown
+hover
+upload_file
+```
+
+**Observation / inspection**
+
+```text
+get_page_info
+search_page
+extract_data
+find_elements
+get_dropdown_options
+```
+
+**Tabs**
+
+```text
+list_tabs
+switch_tab
+close_tab
+```
+
+`observe()` should remain an internal controller operation rather than an ordinary LLM-facing tool.
+
+Do not implement unnecessary tools simply because Browser Use has them.
+
+---
+
+### 7. Implement the planned + reactive execution loop
+
+The controller should follow the approved behavior:
+
+```text
+Initialize BrowserAgentState
+        ↓
+Create local trajectory
+        ↓
+Observe browser
+        ↓
+Check active milestone
+        ↓
+If satisfied → advance
+        ↓
+Otherwise build LLM context
+        ↓
+LLM decides next action
+        ↓
+Execute tool
+        ↓
+Record ActionResult / history
+        ↓
+Observe updated browser
+        ↓
+Detect loops/stagnation
+        ↓
+Recover if necessary
+        ↓
+Replan if necessary
+        ↓
+Continue
+        ↓
+Return BrowserTaskResult
+```
+
+Do not blindly execute the original trajectory if the environment changes.
+
+---
+
+### 8. Implement local replanning
+
+The Browser Agent must be able to recognize when:
+
+- the current approach failed
+- the environment changed significantly
+- the milestone became invalid
+- repeated actions indicate stagnation
+- the original trajectory is no longer appropriate
+
+In those situations, allow the local trajectory to be regenerated or modified.
+
+Keep replanning local to the Browser Agent.
+
+Do not unnecessarily send every browser-level failure back to the Main Agent.
+
+---
+
+### 9. Keep extraction separate
+
+`extract_data()` may use a smaller/secondary LLM for structured extraction.
+
+Treat this as an **extraction service**, not as another Browser Agent or another planning agent.
+
+Do not introduce unnecessary LLM layers.
+
+---
+
+### 10. Error handling and recovery
+
+Implement clean handling for:
+
+- navigation failures
+- timeouts
+- missing elements
+- stale element references
+- browser/page crashes
+- invalid tool arguments
+- failed actions
+- extraction failures
+- repeated/stagnant actions
+
+Use the existing project's error-handling conventions wherever possible.
+
+Errors should contain useful context without leaking implementation details unnecessarily to the Main Agent.
+
+---
+
+### 11. Code quality
+
+Write production-quality code.
+
+Requirements:
+
+- clean structure
+- good names
+- small, focused functions
+- clear responsibilities
+- strong typing
+- appropriate Pydantic models
+- no unnecessary abstraction
+- no duplicated logic
+- no dead code
+- no speculative features
+- minimal comments
+
+**Do not write comments explaining obvious code.**
+
+Prefer:
+
+```text
+good naming + clean structure
+```
+
+over:
+
+```text
+large blocks of explanatory comments
+```
+
+Use comments only where they explain a genuinely non-obvious design decision or browser-specific behavior.
+
+---
+
+### 12. Do not over-engineer
+
+Implement the approved architecture, but don't build every possible browser feature.
+
+Prioritize:
+
+1. Correct state management
+2. Reliable browser session
+3. Reliable observation
+4. Core tools
+5. Planned + reactive execution
+6. Replanning
+7. Error recovery
+8. Main Agent integration
+9. Tests
+
+Leave clear extension points for future capabilities without implementing speculative functionality.
+
+---
+
+### 13. Testing
+
+Add appropriate tests following the existing project's testing style.
+
+At minimum test:
+
+- browser session creation
+- navigation
+- tab management
+- observation
+- element mapping
+- click/input
+- scrolling
+- file upload
+- tool execution
+- milestone progression
+- replanning
+- loop detection/recovery
+- failure handling
+- BrowserTaskResult
+- Main Agent integration
+
+Prefer deterministic unit tests for state/tool/controller logic and appropriate integration tests for actual browser behavior.
+
+---
+
+## Important implementation rule
+
+Before finishing, compare the implementation against:
+
+```text
+browser_implementation_plan.md
+```
+
+and verify that every major planned component has either:
+
+- been implemented,
+- intentionally reused from an existing project component, or
+- intentionally deferred with a clear reason.
+
+Do not silently omit planned components.
+
+At the end, provide a concise implementation summary containing:
+
+1. Files/components created or modified
+2. Major functionality implemented
+3. Important architectural decisions made during implementation
+4. Tests added/run
+5. Any deviations from the approved plan
+6. Any remaining limitations or follow-up work
+
+Do not rewrite the architecture after implementation unless a real technical issue requires it.
