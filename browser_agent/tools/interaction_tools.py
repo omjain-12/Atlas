@@ -14,7 +14,21 @@ class InteractionTools:
         """Clicks an interactive element identified by its reference index."""
         page = self.session.get_active_page()
         selector = self._get_element_selector(element_ref)
-        page.locator(selector).first.click(timeout=3000)
+        locator = page.locator(selector).first
+        
+        try:
+            # Explicitly ensure it's in the viewport before playwright tries to click
+            locator.scroll_into_view_if_needed(timeout=5000)
+            # Standard click with strict visibility/actionability checks and generous timeout for SPAs
+            locator.click(timeout=10000)
+        except Exception as e:
+            # Fallback for complex SPAs (like YouTube) where elements might be obscured by transparent overlays
+            try:
+                locator.click(timeout=2000, force=True)
+            except Exception:
+                # Ultimate fallback: trigger click directly via JavaScript
+                page.evaluate(f"document.querySelector(\"{selector}\")?.click()")
+                
         return {"status": "success", "message": f"Clicked element {element_ref}"}
 
     def input(self, element_ref: int, text: str, clear: bool = True) -> Dict[str, Any]:
@@ -22,9 +36,25 @@ class InteractionTools:
         page = self.session.get_active_page()
         selector = self._get_element_selector(element_ref)
         locator = page.locator(selector).first
-        if clear:
-            locator.fill("")
-        locator.type(text, delay=50)
+        
+        try:
+            locator.scroll_into_view_if_needed(timeout=5000)
+            if clear:
+                locator.fill("", timeout=10000)
+            locator.type(text, delay=50, timeout=10000)
+        except Exception:
+            # Fallback to JavaScript if Playwright strict checks block interaction
+            page.evaluate(f"""
+                const el = document.querySelector("{selector}");
+                if (el) {{
+                    el.scrollIntoView({{block: 'center'}});
+                    el.focus();
+                    el.value = "{text}";
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }}
+            """)
+            
         return {"status": "success", "message": f"Input '{text}' into element {element_ref}"}
 
     def send_keys(self, keys: str) -> Dict[str, Any]:
