@@ -23,6 +23,12 @@ BUILD_DOM_TREE_JS = """
         return rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
     }
     
+    function inViewport(rect) {
+        return rect.bottom >= 0 && rect.right >= 0 && 
+               rect.top <= (window.innerHeight || document.documentElement.clientHeight) && 
+               rect.left <= (window.innerWidth || document.documentElement.clientWidth);
+    }
+    
     function walk(node) {
         if (node.nodeType === Node.ELEMENT_NODE) {
             if (isVisible(node) && isInteractive(node)) {
@@ -44,9 +50,10 @@ BUILD_DOM_TREE_JS = """
                     },
                     is_interactive: true,
                     is_visible: true,
+                    in_viewport: inViewport(rect),
                     bounding_box: {
-                        x: Math.round(rect.x),
-                        y: Math.round(rect.y),
+                        x: Math.round(rect.x + window.scrollX),
+                        y: Math.round(rect.y + window.scrollY),
                         width: Math.round(rect.width),
                         height: Math.round(rect.height)
                     }

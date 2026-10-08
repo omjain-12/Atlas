@@ -95,6 +95,7 @@ class ElementNode(BaseModel):
     attributes: Dict[str, str] = Field(default_factory=dict)
     is_interactive: bool = True
     is_visible: bool = True
+    in_viewport: bool = False
     bounding_box: Optional[Dict[str, int]] = None
 
 

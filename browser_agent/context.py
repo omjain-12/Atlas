@@ -32,6 +32,7 @@ class ContextManager:
             ),
             history=ContextManager.format_history(state.action_history),
             observation=ContextManager.format_observation(state.current_observation),
+            viewport_info=ContextManager.format_viewport_info(state.current_observation),
             errors=ContextManager.format_errors(state.errors),
             tools=ContextManager.format_tools(registry) if registry else "No tools available.",
         )
@@ -76,15 +77,29 @@ class ContextManager:
         milestone_condition: str,
         history: str,
         observation: str,
+        viewport_info: str,
         errors: str,
         tools: str,
     ) -> str:
         return f"""You are a Browser capability agent.
 
+# Available Tools
+You have access to the following tools. To perform an action, you must use one of these tools EXACTLY as named, and provide the correct arguments.
+
+{tools}
+
 # Objective
 {task_objective}
 Expected: {expected_outcome or 'N/A'}
 Constraints: {', '.join(constraints) if constraints else 'None'}
+
+# Base Observation
+{observation}
+
+# --- DYNAMIC STATE ---
+
+# Current Viewport
+{viewport_info}
 
 # Trajectory
 {trajectory}
@@ -93,19 +108,11 @@ Constraints: {', '.join(constraints) if constraints else 'None'}
 {current_milestone}
 Condition to satisfy: {milestone_condition}
 
-# Available Tools
-You have access to the following tools. To perform an action, you must use one of these tools EXACTLY as named, and provide the correct arguments.
-
-{tools}
-
 # Recent Errors
 {errors}
 
 # Action History
 {history}
-
-# Current Observation
-{observation}
 
 # Output Format
 Respond ONLY in JSON. Choose ONE of the following formats:
@@ -183,6 +190,15 @@ Decide the next action to achieve the current milestone based on the observation
                 f"[{el.element_ref}] {el.tag_name} - {el.text} - {el.attributes}"
             )
         return "\n".join(lines)
+
+    @staticmethod
+    def format_viewport_info(obs: Optional[BrowserObservation]) -> str:
+        if not obs:
+            return "No viewport info"
+        visible_ids = [str(el.element_ref) for el in obs.dom_elements if el.in_viewport]
+        if not visible_ids:
+            return "No interactive elements are currently visible in the viewport."
+        return f"Currently visible element IDs in viewport: {', '.join(visible_ids)}"
 
     @staticmethod
     def format_errors(errors: List[Any]) -> str:
