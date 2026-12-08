@@ -16,6 +16,7 @@ from desktop_agent.evaluation.tasks import (
     TASKS_BY_ID,
     EvaluationTask,
 )
+from desktop_agent.evaluation.evaluator import evaluate_trace
 
 
 def _model_dump(value):
@@ -48,6 +49,7 @@ def run_suite(
     os.environ["DESKTOP_AGENT_TRACE_DIR"] = str(trace_directory)
     summary_path = trace_directory / "suite_summary.jsonl"
 
+    records = []
     with summary_path.open("w", encoding="utf-8") as summary_file:
         for index, spec in enumerate(tasks, start=1):
             started_at = datetime.now().astimezone().isoformat()
@@ -67,9 +69,15 @@ def run_suite(
                     "total_actions": result.execution_metadata.total_actions,
                     "total_time_seconds": result.execution_metadata.total_time_seconds,
                 }
+                record["independent_evaluation"] = evaluate_trace(
+                    spec.task_id,
+                    result.execution_metadata.trace_path,
+                    result.status.value,
+                )
                 print(
                     f"  status={record['status']} "
                     f"objective_achieved={record['objective_achieved']} "
+                    f"independent={record['independent_evaluation']['classification']} "
                     f"actions={record['total_actions']} "
                     f"trace={record['trace_path']}"
                 )
@@ -89,11 +97,17 @@ def run_suite(
                     summary_file.write(json.dumps(record, ensure_ascii=False) + "\n")
                     raise
 
+            records.append(record)
             summary_file.write(json.dumps(record, ensure_ascii=False) + "\n")
             summary_file.flush()
             if pause_seconds:
                 time.sleep(pause_seconds)
 
+    classifications = {}
+    for record in records:
+        classification = record.get("independent_evaluation", {}).get("classification", "EXCEPTION")
+        classifications[classification] = classifications.get(classification, 0) + 1
+    print(f"Independent results: {classifications}")
     print(f"Suite summary: {summary_path}")
     return summary_path
 
