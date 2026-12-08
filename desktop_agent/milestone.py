@@ -1,6 +1,7 @@
 from typing import Tuple
 from .models import Milestone, Observation, DesktopAgentState, MilestoneStatus
 from .llm import LLMEngine, LLMResponseType
+from .observability import record_event
 
 
 class MilestoneEvaluator:
@@ -26,7 +27,21 @@ Answer with JSON containing 'milestone_satisfied' and 'evidence' if YES, or empt
 """
         response = LLMEngine.decide(eval_prompt)
         if response.type == LLMResponseType.MILESTONE_SATISFIED:
+            record_event(
+                "MILESTONE",
+                "milestone_evaluated",
+                milestone=milestone,
+                satisfied=True,
+                evidence=response.evidence,
+            )
             return True, response.evidence or "Condition satisfied according to LLM."
+        record_event(
+            "MILESTONE",
+            "milestone_evaluated",
+            milestone=milestone,
+            satisfied=False,
+            evidence=response.evidence,
+        )
         return False, ""
 
     @staticmethod

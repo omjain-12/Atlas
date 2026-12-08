@@ -8,6 +8,7 @@ from .models import (
     MilestoneStatus,
 )
 from .llm import LLMEngine
+from .observability import record_event
 
 
 class LocalPlanner:
@@ -26,16 +27,23 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
 """
         response_raw = LLMEngine.call(planning_prompt)
         milestones = LocalPlanner._parse_milestones(response_raw)
-
-        return LocalTrajectory(
+        trajectory = LocalTrajectory(
             objective=task.objective, milestones=milestones, version=1
         )
+        record_event("PLANNING", "trajectory_created", trajectory=trajectory)
+        return trajectory
 
     @staticmethod
     def replan(state: DesktopAgentState, reason: str) -> Optional[LocalTrajectory]:
         state.total_replans += 1
 
         if state.total_replans > state.task.budget.max_replans:
+            record_event(
+                "PLANNING",
+                "replan_rejected",
+                reason="replan_budget_exhausted",
+                requested_reason=reason,
+            )
             return None
 
         satisfied = [
@@ -63,11 +71,18 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
             if m.status in (MilestoneStatus.SATISFIED, MilestoneStatus.SKIPPED)
         ]
 
-        return LocalTrajectory(
+        trajectory = LocalTrajectory(
             objective=state.task.objective,
             milestones=old_milestones + new_milestones,
             version=state.trajectory.version + 1,
         )
+        record_event(
+            "PLANNING",
+            "trajectory_replanned",
+            reason=reason,
+            trajectory=trajectory,
+        )
+        return trajectory
 
     @staticmethod
     def get_current_milestone(state: DesktopAgentState) -> Optional[Milestone]:
@@ -80,6 +95,7 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
             if milestone.status == MilestoneStatus.PENDING:
                 milestone.status = MilestoneStatus.ACTIVE
                 state.current_milestone_id = milestone.milestone_id
+                record_event("MILESTONE", "milestone_activated", milestone=milestone)
                 return milestone
         return None
 
@@ -89,6 +105,12 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
         if current:
             current.status = MilestoneStatus.SATISFIED
             current.satisfaction_evidence = evidence
+            record_event(
+                "MILESTONE",
+                "milestone_advanced",
+                milestone=current,
+                evidence=evidence,
+            )
             state.current_milestone_id = (
                 None  # Cleared, so next get_current_milestone advances
             )

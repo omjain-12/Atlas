@@ -94,6 +94,7 @@ class WindowRef(BaseModel):
     hwnd: Optional[int] = None
     title: Optional[str] = None
     process_name: Optional[str] = None
+    automation_id: Optional[str] = None
 
 
 class ElementRef(BaseModel):
@@ -173,6 +174,7 @@ class DesktopAgentState(BaseModel):
     total_replans: int = 0
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     human_intervention: Optional[HumanInterventionState] = None
+    trace_path: Optional[str] = None
 
 
 class Artifact(BaseModel):
@@ -186,6 +188,7 @@ class ExecutionMetadata(BaseModel):
     total_time_seconds: float = 0.0
     replans: int = 0
     human_interventions: int = 0
+    trace_path: Optional[str] = None
 
 
 class OutcomeEvaluation(BaseModel):

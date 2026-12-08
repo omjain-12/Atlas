@@ -1,4 +1,5 @@
 from typing import List, Optional, Any
+import inspect
 from .models import (
     DesktopAgentState,
     ActionRecord,
@@ -10,7 +11,7 @@ from .models import (
 
 class ContextManager:
     @staticmethod
-    def build(state: DesktopAgentState) -> str:
+    def build(state: DesktopAgentState, registry=None) -> str:
         current_milestone = None
         if state.trajectory:
             for m in state.trajectory.milestones:
@@ -36,6 +37,7 @@ class ContextManager:
             recent_errors=ContextManager.format_last_n_errors(state.errors, n=3),
             warnings=ContextManager.get_warnings(state),
             budget_remaining=state.task.budget.max_actions - state.total_actions,
+            tools=ContextManager.format_tools(registry) if registry else "No tools available.",
         )
 
     @staticmethod
@@ -43,6 +45,11 @@ class ContextManager:
         return f"""
 [System Prompt]
 You are a Desktop Agent.
+
+# Available Tools
+You have access to the following tools. To perform an action, use one of these tools EXACTLY as named and provide the correct arguments.
+
+{kwargs.get('tools')}
 
 [Task]
 Objective: {kwargs.get('task_objective')}
@@ -70,10 +77,73 @@ Completion Condition: {kwargs.get('milestone_condition')}
 
 Budget Remaining: {kwargs.get('budget_remaining')} actions
 
+# Output Format
+Respond ONLY with one JSON object. Choose exactly one of these schemas:
+
+1. To call one tool:
+{{
+  "tool_call": {{
+    "tool_name": "name_of_tool_from_available_tools",
+    "arguments": {{"argument_name": "value"}}
+  }},
+  "intent": "Explain what you are trying to do"
+}}
+
+2. If the current milestone is satisfied:
+{{
+  "milestone_satisfied": true,
+  "evidence": "Explain how the observation proves the milestone is complete"
+}}
+
+3. If you are stuck and need human help:
+{{
+  "needs_human": true,
+  "reason": "Explain what you need from the user"
+}}
+
+The JSON keys above are parsed exactly by desktop_agent.llm.LLMEngine.parse_response.
+
 [Your Turn]
-Decide the next tool call, mark the milestone satisfied, or request human intervention.
-Provide response in JSON.
+Decide the next action to achieve the current milestone based on the observation.
 """
+
+    @staticmethod
+    def format_tools(registry) -> str:
+        """Describe every callable in a tool registry for the desktop LLM."""
+        if not registry or not getattr(registry, "tools", None):
+            return "No tools available."
+
+        lines = []
+        for name, func in registry.tools.items():
+            doc = inspect.getdoc(func) or "No description provided."
+            signature = inspect.signature(func)
+            args = []
+            for parameter_name, parameter in signature.parameters.items():
+                if parameter_name == "self":
+                    continue
+                annotation = parameter.annotation
+                type_name = (
+                    annotation.__name__
+                    if hasattr(annotation, "__name__")
+                    else str(annotation)
+                )
+                if type_name == "_empty":
+                    type_name = "Any"
+                required = (
+                    "Required"
+                    if parameter.default is inspect.Parameter.empty
+                    else f"Optional (default={parameter.default!r})"
+                )
+                args.append(f"    - {parameter_name} ({type_name}, {required})")
+
+            args_text = "\n".join(args) if args else "    (No arguments)"
+            lines.append(
+                f"Tool: {name}\n"
+                f"Description: {doc}\n"
+                f"Arguments:\n{args_text}"
+            )
+
+        return "\n\n".join(lines)
 
     @staticmethod
     def format_trajectory(trajectory: Optional[LocalTrajectory]) -> str:
@@ -93,14 +163,32 @@ Provide response in JSON.
         if not obs:
             return "No observation available."
 
-        res = f"Active Window: {obs.active_window.title if obs.active_window else 'None'}\n"
+        if obs.active_window:
+            active_window = (
+                f"title={obs.active_window.title!r}, "
+                f"automation_id={obs.active_window.automation_id!r}"
+            )
+        else:
+            active_window = "None"
+        res = f"Active Window: {active_window}\n"
+        if obs.windows:
+            res += "Open Windows:\n"
+            for window in obs.windows:
+                res += (
+                    f" - title={window.title!r}, "
+                    f"automation_id={window.automation_id!r}\n"
+                )
         if obs.ui_tree and obs.ui_tree.tree:
             res += "UI Tree:\n"
             for element in obs.ui_tree.tree:
                 name = element.ref.name or ""
                 ctype = element.ref.control_type or ""
+                automation_id = element.ref.automation_id or ""
                 focused = "(focused)" if element.is_focused else ""
-                res += f" - {ctype} '{name}' {focused}\n"
+                res += (
+                    f" - {ctype} '{name}' automation_id='{automation_id}' "
+                    f"{focused}\n"
+                )
         return res
 
     @staticmethod
@@ -112,8 +200,12 @@ Provide response in JSON.
         lines = []
         for i, record in enumerate(reversed(recent)):
             status = "Success" if record.tool_result.success else "Failed"
+            output = record.tool_result.output
+            error = record.tool_result.error
             lines.append(
-                f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}"
+                f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}\n"
+                f"  Output: {output}\n"
+                f"  Error: {error}"
             )
         return "\n".join(lines)
 

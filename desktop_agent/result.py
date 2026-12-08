@@ -33,5 +33,6 @@ class ResultManager:
                 total_time_seconds=execution_time,
                 replans=state.total_replans,
                 human_interventions=1 if state.human_intervention else 0,
+                trace_path=state.trace_path,
             ),
         )

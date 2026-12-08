@@ -2,6 +2,7 @@ from typing import Optional
 from .models import Observation, ObservationScope, DesktopAgentState, WindowRef, UIState
 
 from .tools.observation_tools import ObservationTools
+from .observability import record_event
 
 
 class ObservationManager:
@@ -17,24 +18,32 @@ class ObservationManager:
         if scope == ObservationScope.WINDOW_LIST:
             windows = obs_tools.list_all_windows()
             active = obs_tools.get_active_window_info()
-            return Observation(scope=scope, active_window=active, windows=windows)
+            observation = Observation(scope=scope, active_window=active, windows=windows)
 
         elif scope == ObservationScope.UI_TREE:
             active = obs_tools.get_active_window_info()
             tree = obs_tools.get_ui_tree()
-            return Observation(scope=scope, active_window=active, ui_tree=tree)
+            observation = Observation(scope=scope, active_window=active, ui_tree=tree)
 
         elif scope == ObservationScope.SCREENSHOT:
             active = obs_tools.get_active_window_info()
             path = obs_tools.get_screenshot()
             tree = obs_tools.get_ui_tree()
-            return Observation(
+            observation = Observation(
                 scope=scope, active_window=active, ui_tree=tree, screenshot_path=path
             )
 
         else:  # FULL or others
             active = obs_tools.get_active_window_info()
-            return Observation(scope=scope, active_window=active)
+            observation = Observation(scope=scope, active_window=active)
+
+        record_event(
+            "OBSERVATION",
+            "observation_acquired",
+            scope=scope,
+            observation=observation,
+        )
+        return observation
 
     def refresh_if_stale(
         self,

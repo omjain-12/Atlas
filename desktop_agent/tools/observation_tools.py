@@ -29,7 +29,7 @@ class ObservationTools:
     def get_ui_tree(self) -> UIState:
         try:
             win = auto.GetForegroundControl()
-            active_win_ref = WindowRef(title=win.Name)
+            active_win_ref = WindowRef(title=win.Name, automation_id=win.AutomationId)
             ui_state = UIState(active_window=active_win_ref, windows=[active_win_ref])
 
             def traverse(ctrl, depth=0):
@@ -38,7 +38,9 @@ class ObservationTools:
                     return
                 for child in ctrl.GetChildren():
                     ref = ElementRef(
-                        name=child.Name, control_type=child.ControlTypeName
+                        name=child.Name,
+                        control_type=child.ControlTypeName,
+                        automation_id=child.AutomationId,
                     )
                     elem = UIElement(
                         ref=ref,
@@ -56,7 +58,7 @@ class ObservationTools:
     def get_active_window_info(self) -> WindowRef:
         try:
             win = auto.GetForegroundControl()
-            return WindowRef(title=win.Name)
+            return WindowRef(title=win.Name, automation_id=win.AutomationId)
         except Exception:
             return WindowRef(title="Desktop")
 
@@ -65,7 +67,9 @@ class ObservationTools:
             windows = []
             for win in auto.GetRootControl().GetChildren():
                 if win.ControlType == auto.ControlType.WindowControl:
-                    windows.append(WindowRef(title=win.Name))
+                    windows.append(
+                        WindowRef(title=win.Name, automation_id=win.AutomationId)
+                    )
             return windows
         except Exception:
             return []

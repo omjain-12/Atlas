@@ -5,6 +5,7 @@ from enum import Enum
 from pydantic import BaseModel
 from openai import OpenAI
 from .models import ToolCall, ExecutionError, ErrorType
+from .observability import record_event
 
 
 class LLMResponseType(str, Enum):
@@ -30,8 +31,8 @@ class LLMEngine:
     def get_client(cls) -> OpenAI:
         if cls._client is None:
             cls._client = OpenAI(
-                api_key=os.environ.get("LLM_API_KEY"),
-                base_url=os.environ.get("LLM_BASE_URL"),
+                api_key=os.environ.get("API_KEY"),
+                base_url=os.environ.get("BASE_URL"),
             )
         return cls._client
 
@@ -39,8 +40,24 @@ class LLMEngine:
     def decide(cls, context: str) -> LLMResponse:
         try:
             raw = cls.call(context)
-            return cls.parse_response(raw)
+            response = cls.parse_response(raw)
+            record_event(
+                "LLM",
+                "decision_parsed",
+                response_type=response.type,
+                intent=response.intent,
+                tool_call=response.tool_call,
+                evidence=response.evidence,
+                reason=response.reason,
+            )
+            return response
         except Exception as e:
+            record_event(
+                "LLM",
+                "decision_failed",
+                error_type=type(e).__name__,
+                error=str(e),
+            )
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(e))
 
     @classmethod
@@ -69,9 +86,26 @@ class LLMEngine:
 
     @classmethod
     def call(cls, prompt: str) -> str:
-        response = cls.get_client().chat.completions.create(
-            model=os.environ.get("LLM_MODEL", "gpt-4o"),
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-        )
-        return response.choices[0].message.content
+        model_name = os.environ.get("EXECUTION_MODELS_FULL", "qwen.qwen3-235b-a22b-2507").split(",")[0].strip()
+        if model_name.startswith("openai/"):
+            model_name = model_name[7:]
+
+        record_event("LLM", "request_started", model=model_name, prompt=prompt)
+        try:
+            response = cls.get_client().chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+            )
+            raw = response.choices[0].message.content
+            record_event("LLM", "response_received", model=model_name, raw=raw)
+            return raw
+        except Exception as error:
+            record_event(
+                "LLM",
+                "response_failed",
+                model=model_name,
+                error_type=type(error).__name__,
+                error=str(error),
+            )
+            raise

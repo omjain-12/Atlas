@@ -70,6 +70,7 @@ class Milestone(BaseModel):
     milestone_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     description: str
     completion_condition: str
+    complexity: str = "reasoning"  # 'mechanical' or 'reasoning'
     status: MilestoneStatus = MilestoneStatus.PENDING
     satisfaction_evidence: Optional[str] = None
 

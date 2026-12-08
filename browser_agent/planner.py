@@ -1,4 +1,5 @@
 import json
+import os
 from typing import Optional, List
 from .models import (
     BrowserTask,
@@ -22,18 +23,35 @@ Hints: {task.instructions}
 
 Produce a list of 2-7 milestones to complete this task in the browser.
 Each milestone must be an OBSERVABLE CONDITION (e.g., 'Search results for X are visible', 'URL Y is extracted'), not an action.
-Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
+Also assign a 'complexity' field ('mechanical' or 'reasoning') to each milestone. Use 'mechanical' for simple navigation/waits and 'reasoning' for complex evaluations like ad detection or data verification.
+Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "...", "complexity": "mechanical|reasoning"}}]}}
 """
         try:
-            response_raw = LLMEngine.call(planning_prompt)
+            planning_models = os.environ.get("PLANNING_MODELS", "openai/zai.glm-5, openai/zai.glm-4.7")
+            response_raw = LLMEngine.call(planning_prompt, model_name=planning_models)
+            from loguru import logger
+            logger.debug(f"Raw Planner Response: {response_raw}")
             milestones = LocalPlanner._parse_milestones(response_raw)
         except Exception as e:
             from loguru import logger
-            logger.error(f"Planning failed due to API error: {e}. Using fallback milestone.")
-            milestones = [Milestone(
-                description="Complete the objective",
-                completion_condition="The objective is achieved."
-            )]
+            logger.error(f"Planning failed due to API error: {e}. Using fallback milestone decomposition.")
+            import re
+            # Smarter fallback planner: auto-decompose task objective into sentences
+            sentences = [s.strip() for s in re.split(r'[.!?]\s+', task.objective) if s.strip()]
+            milestones = []
+            for s in sentences:
+                milestones.append(Milestone(
+                    description=s,
+                    completion_condition=f"Successfully: {s}",
+                    complexity="reasoning" 
+                ))
+            
+            if not milestones:
+                milestones = [Milestone(
+                    description="Complete the objective",
+                    completion_condition="The objective is achieved.",
+                    complexity="reasoning"
+                )]
 
         return LocalTrajectory(
             objective=task.objective, milestones=milestones, version=1
@@ -60,18 +78,33 @@ Reason for replanning: {reason}
 Completed milestones: {satisfied}
 
 Produce a revised list of milestones to complete the remaining objective in the browser.
-Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
+Also assign a 'complexity' field ('mechanical' or 'reasoning') to each milestone. Use 'mechanical' for simple navigation/waits and 'reasoning' for complex evaluations like ad detection or data verification.
+Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "...", "complexity": "mechanical|reasoning"}}]}}
 """
         try:
-            response_raw = LLMEngine.call(replan_prompt)
+            planning_models = os.environ.get("PLANNING_MODELS", "openai/zai.glm-5, openai/zai.glm-4.7")
+            response_raw = LLMEngine.call(replan_prompt, model_name=planning_models)
+            from loguru import logger
+            logger.debug(f"Raw Replanner Response: {response_raw}")
             new_milestones = LocalPlanner._parse_milestones(response_raw)
         except Exception as e:
             from loguru import logger
-            logger.error(f"Replanning failed due to API error: {e}")
-            new_milestones = [Milestone(
-                description="Recover from failure and complete task",
-                completion_condition="The objective is achieved."
-            )]
+            logger.error(f"Replanning failed due to API error: {e}. Using fallback milestone decomposition.")
+            import re
+            sentences = [s.strip() for s in re.split(r'[.!?]\s+', reason) if s.strip()]
+            new_milestones = []
+            for s in sentences:
+                new_milestones.append(Milestone(
+                    description=f"Address failure: {s}",
+                    completion_condition=f"Successfully handled: {s}",
+                    complexity="reasoning"
+                ))
+            if not new_milestones:
+                new_milestones = [Milestone(
+                    description="Recover from failure and complete task",
+                    completion_condition="The objective is achieved.",
+                    complexity="reasoning"
+                )]
 
         old_milestones = [
             m

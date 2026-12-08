@@ -47,8 +47,16 @@ class BrowserExecutionController:
 
             # 3. Context & LLM
             context_prompt = ContextManager.build(state, registry)
-            logger.debug("Querying LLM for next action...")
-            response = LLMEngine.decide(context_prompt)
+            
+            import os
+            complexity = getattr(current_milestone, "complexity", "reasoning")
+            model_name = os.environ.get(
+                "EXECUTION_MODELS_FAST" if complexity == "mechanical" else "EXECUTION_MODELS_FULL",
+                "openai/qwen.qwen3-235b-a22b-2507"
+            )
+            
+            logger.debug(f"Querying LLM for next action (complexity: {complexity}, model: {model_name})...")
+            response = LLMEngine.decide(context_prompt, model_name=model_name)
             logger.debug(f"LLM Response Type: {response.type}")
 
             # 4. Handle LLM Response

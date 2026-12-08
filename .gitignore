@@ -7,4 +7,6 @@ browser_agent/tests/
 .env
 __pycache__/
 logs/
+desktop_agent/traces/
 *.pyc
+test_llm_api
