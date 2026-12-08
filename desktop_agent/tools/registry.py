@@ -1,10 +1,10 @@
 from typing import Any, Dict, Callable
 from ..models import ToolCall, ToolResult, ExecutionError, ErrorType
-from .observation_tools import ObservationTools
-from .interaction_tools import InteractionTools
-from .application_tools import ApplicationTools
-from .system_tools import SystemTools
-from .sync_tools import SyncTools
+from .observation import ObservationTools
+from .interaction import InteractionTools
+from .application import ApplicationTools
+from .system import SystemTools
+from .sync import SyncTools
 
 
 class ToolRegistry:

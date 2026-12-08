@@ -8,7 +8,7 @@ from .models import (
     MilestoneStatus,
 )
 from .llm import LLMEngine
-from .observability import record_event
+from .tracer import record_event
 
 
 class LocalPlanner:
@@ -21,8 +21,11 @@ Task: {task.objective}
 Constraints: {task.constraints}
 Hints: {task.instructions}
 
-Produce a list of 3-7 milestones.
+Produce a list of a few milestones.
 Each milestone must be an OBSERVABLE CONDITION, not an action.
+Use exact UI evidence in completion_condition, such as a control's name or
+automation_id and the displayed value. For calculator tasks, create separate
+conditions for the first operand, operator, second operand, and final result.
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
 """
         response_raw = LLMEngine.call(planning_prompt)

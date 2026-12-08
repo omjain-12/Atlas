@@ -1,5 +1,123 @@
-from .models import DesktopTask, DesktopTaskResult, TaskBudget
-from .task_manager import TaskManager
+from datetime import datetime, timezone
+
+from .models import (
+    AgentStatus,
+    DesktopAgentState,
+    DesktopTask,
+    DesktopTaskResult,
+    ExecutionMetadata,
+    TaskBudget,
+    TaskStatus,
+)
+from .planner import LocalPlanner
+from .observer import ObservationManager
+from .verifier import MilestoneEvaluator, VerificationManager
+from .executor import ExecutionController
+from .tracer import record_event, trace_task
+
+
+class ResultManager:
+    @staticmethod
+    def build(state: DesktopAgentState) -> DesktopTaskResult:
+        if state.status in (AgentStatus.COMPLETED, AgentStatus.VERIFYING):
+            outcome = VerificationManager.verify(state)
+            status = (
+                TaskStatus.COMPLETED
+                if outcome.objective_achieved
+                else TaskStatus.FAILED
+            )
+        else:
+            outcome = VerificationManager.verify(state)
+            status = getattr(TaskStatus, state.status.value, TaskStatus.FAILED)
+
+        execution_time = (
+            datetime.now(timezone.utc) - state.start_time
+        ).total_seconds()
+        return DesktopTaskResult(
+            task_id=state.task.task_id,
+            status=status,
+            summary=f"Task ended with status {status.value}",
+            outcome=outcome,
+            artifacts=[],
+            errors=state.errors,
+            execution_metadata=ExecutionMetadata(
+                total_actions=state.total_actions,
+                total_time_seconds=execution_time,
+                replans=state.total_replans,
+                human_interventions=1 if state.human_intervention else 0,
+                trace_path=state.trace_path,
+            ),
+        )
+
+
+class TaskManager:
+    @staticmethod
+    def run(task: DesktopTask) -> DesktopTaskResult:
+        if not task.objective:
+            raise ValueError("Task objective cannot be empty")
+
+        with trace_task(task.task_id, task.objective) as recorder:
+            state = DesktopAgentState(
+                task=task,
+                trace_path=str(recorder.path) if recorder.path else None,
+            )
+            recorder.emit(
+                "TASK",
+                "task_started",
+                task_id=task.task_id,
+                objective=task.objective,
+                constraints=task.constraints,
+                instructions=task.instructions,
+            )
+
+            try:
+                state.status = AgentStatus.PLANNING
+                recorder.emit("PLANNING", "planning_started")
+                state.trajectory = LocalPlanner.create_trajectory(task)
+                recorder.emit(
+                    "PLANNING",
+                    "planning_completed",
+                    trajectory=state.trajectory,
+                )
+
+                observation_manager = ObservationManager()
+                state.current_observation = observation_manager.acquire()
+                MilestoneEvaluator.scan_and_skip_satisfied_milestones(state)
+                recorder.emit(
+                    "OBSERVATION",
+                    "initial_environment_scan_completed",
+                    observation=state.current_observation,
+                    trajectory=state.trajectory,
+                )
+
+                state.status = AgentStatus.EXECUTING
+                recorder.emit("STATE", "status_changed", status=state.status)
+                ExecutionController.run(state)
+
+                result = ResultManager.build(state)
+                recorder.emit(
+                    "TASK",
+                    "task_finished",
+                    status=result.status,
+                    summary=result.summary,
+                    outcome=result.outcome,
+                    total_actions=state.total_actions,
+                )
+                return result
+            except Exception as error:
+                recorder.emit(
+                    "TASK",
+                    "task_failed",
+                    error_type=type(error).__name__,
+                    error=str(error),
+                )
+                raise
+
+    @staticmethod
+    def cancel(state: DesktopAgentState) -> DesktopTaskResult:
+        state.status = AgentStatus.CANCELLED
+        record_event("STATE", "status_changed", status=state.status, reason="cancelled")
+        return ResultManager.build(state)
 
 
 class DesktopAgent:

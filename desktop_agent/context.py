@@ -51,6 +51,12 @@ You have access to the following tools. To perform an action, use one of these t
 
 {kwargs.get('tools')}
 
+# Window Reference Contract
+Window tools use the agent's WindowRef schema. Use the lowercase keys shown here:
+{{"hwnd": 123456, "title": "Calculator", "process_id": 1234, "process_name": "CalculatorApp.exe", "automation_id": ""}}
+Prefer the exact `hwnd` from the current observation. Do not use UI Automation keys such as `Name` or `AutomationId` inside `window_ref`.
+For element tools, use lowercase ElementRef keys such as `name`, `control_type`, `automation_id`, and optionally `window_ref`.
+
 [Task]
 Objective: {kwargs.get('task_objective')}
 Expected Outcome: {kwargs.get('expected_outcome')}
@@ -164,20 +170,14 @@ Decide the next action to achieve the current milestone based on the observation
             return "No observation available."
 
         if obs.active_window:
-            active_window = (
-                f"title={obs.active_window.title!r}, "
-                f"automation_id={obs.active_window.automation_id!r}"
-            )
+            active_window = ContextManager.format_window_ref(obs.active_window)
         else:
             active_window = "None"
         res = f"Active Window: {active_window}\n"
         if obs.windows:
             res += "Open Windows:\n"
             for window in obs.windows:
-                res += (
-                    f" - title={window.title!r}, "
-                    f"automation_id={window.automation_id!r}\n"
-                )
+                res += f" - {ContextManager.format_window_ref(window)}\n"
         if obs.ui_tree and obs.ui_tree.tree:
             res += "UI Tree:\n"
             for element in obs.ui_tree.tree:
@@ -190,6 +190,16 @@ Decide the next action to achieve the current milestone based on the observation
                     f"{focused}\n"
                 )
         return res
+
+    @staticmethod
+    def format_window_ref(window) -> str:
+        """Format the canonical window identity that the LLM can reuse."""
+        return (
+            f"hwnd={window.hwnd!r}, title={window.title!r}, "
+            f"process_id={window.process_id!r}, "
+            f"process_name={window.process_name!r}, "
+            f"automation_id={window.automation_id!r}"
+        )
 
     @staticmethod
     def format_last_n_actions(history: List[ActionRecord], n: int) -> str:

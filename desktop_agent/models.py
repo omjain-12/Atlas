@@ -93,6 +93,7 @@ class LocalTrajectory(BaseModel):
 class WindowRef(BaseModel):
     hwnd: Optional[int] = None
     title: Optional[str] = None
+    process_id: Optional[int] = None
     process_name: Optional[str] = None
     automation_id: Optional[str] = None
 

@@ -4,8 +4,12 @@ from typing import Optional, Dict, Any, Tuple
 from enum import Enum
 from pydantic import BaseModel
 from openai import OpenAI
+from dotenv import load_dotenv
 from .models import ToolCall, ExecutionError, ErrorType
-from .observability import record_event
+from .tracer import record_event
+
+
+load_dotenv()
 
 
 class LLMResponseType(str, Enum):
@@ -70,10 +74,15 @@ class LLMEngine:
                     tool_call=ToolCall(**data["tool_call"]),
                     intent=data.get("intent", ""),
                 )
-            elif "milestone_satisfied" in data:
+            elif data.get("milestone_satisfied") is True:
                 return LLMResponse(
                     type=LLMResponseType.MILESTONE_SATISFIED,
                     evidence=data.get("evidence", ""),
+                )
+            elif "milestone_satisfied" in data:
+                return LLMResponse(
+                    type=LLMResponseType.PARSE_ERROR,
+                    raw="milestone_satisfied must be true to advance a milestone",
                 )
             elif "needs_human" in data:
                 return LLMResponse(
