@@ -1,6 +1,13 @@
 from datetime import datetime, timezone
 
-from .models import DesktopAgentState, AgentStatus, ToolCall, ToolResult, ActionRecord
+from .models import (
+    ActionRecord,
+    AgentStatus,
+    DesktopAgentState,
+    ObservationScope,
+    ToolCall,
+    ToolResult,
+)
 from .observer import ObservationManager
 from .context import ContextManager
 from .llm import LLMEngine, LLMResponseType
@@ -150,6 +157,11 @@ class ExecutionController:
 
     @staticmethod
     def _execute_calls(state, obs_manager, milestone, tool_calls, intent):
+        initial_window = (
+            state.current_observation.active_window.hwnd
+            if state.current_observation and state.current_observation.active_window
+            else None
+        )
         for tool_call in tool_calls:
             if state.total_actions >= state.task.budget.max_actions:
                 ExecutionController._fail(state, "action_budget_exhausted")
@@ -194,6 +206,21 @@ class ExecutionController:
                     return
             else:
                 state.consecutive_failures = 0
+
+            if len(tool_calls) > 1 and tool_call is not tool_calls[-1]:
+                obs_manager.refresh_if_stale(state, ObservationScope.UI_TREE)
+                current_window = (
+                    state.current_observation.active_window.hwnd
+                    if state.current_observation and state.current_observation.active_window
+                    else None
+                )
+                if initial_window is not None and current_window != initial_window:
+                    record_event(
+                        "TOOL",
+                        "tool_sequence_stopped",
+                        reason="active_window_changed",
+                    )
+                    return
 
     @staticmethod
     def _fail(state, reason):

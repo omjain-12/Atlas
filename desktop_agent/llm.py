@@ -80,6 +80,10 @@ class LLMEngine:
                     intent=data.get("intent", ""),
                 )
             elif "tool_calls" in data:
+                if not isinstance(data["tool_calls"], list) or not data["tool_calls"]:
+                    raise ValueError("tool_calls must be a non-empty list")
+                if len(data["tool_calls"]) > 4:
+                    raise ValueError("tool_calls may contain at most four actions")
                 return LLMResponse(
                     type=LLMResponseType.TOOL_SEQUENCE,
                     tool_calls=[ToolCall(**call) for call in data["tool_calls"]],

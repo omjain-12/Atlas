@@ -121,6 +121,8 @@ Respond ONLY with one JSON object. Choose exactly one of these schemas:
   ],
   "intent": "Explain the sequence"
 }}
+Use at most four actions in one sequence. Keep all actions in the current
+foreground application and stop when an action changes the active window.
 
 The JSON keys above are parsed exactly by desktop_agent.llm.LLMEngine.parse_response.
 
@@ -231,6 +233,7 @@ Decide the next action to achieve the current milestone based on the observation
         lines = []
         for i, record in enumerate(reversed(recent)):
             status = "Success" if record.tool_result.success else "Failed"
+            status = f"{status}/{record.tool_result.status.value}"
             output = ContextManager._compact_value(record.tool_result.output)
             error = ContextManager._compact_value(record.tool_result.error)
             lines.append(
