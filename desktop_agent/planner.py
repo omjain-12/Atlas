@@ -11,6 +11,10 @@ from .llm import LLMEngine
 from .tracer import record_event
 
 
+class PlanningError(ValueError):
+    pass
+
+
 class LocalPlanner:
     @staticmethod
     def create_trajectory(task: DesktopTask) -> LocalTrajectory:
@@ -19,17 +23,34 @@ You are planning a desktop task.
 
 Task: {task.objective}
 Constraints: {task.constraints}
-Hints: {task.instructions}
+Instructions: {task.instructions}
 
 Produce a list of a few milestones.
 Each milestone must be an OBSERVABLE CONDITION, not an action.
+Do not add objectives that are not present in the task.
 Use exact UI evidence in completion_condition, such as a control's name or
-automation_id and the displayed value. For calculator tasks, create separate
-conditions for the first operand, operator, second operand, and final result.
+automation_id and the displayed value.
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
 """
-        response_raw = LLMEngine.call(planning_prompt)
-        milestones = LocalPlanner._parse_milestones(response_raw)
+        last_error = None
+        for attempt in range(2):
+            prompt = planning_prompt
+            if attempt:
+                prompt += "\nPrevious output was invalid. Return valid JSON with non-empty milestones."
+            response_raw = LLMEngine.call(prompt)
+            try:
+                milestones = LocalPlanner._parse_milestones(response_raw)
+                break
+            except PlanningError as error:
+                last_error = error
+                record_event(
+                    "PLANNING",
+                    "trajectory_validation_failed",
+                    attempt=attempt + 1,
+                    error=str(error),
+                )
+        else:
+            raise PlanningError(str(last_error))
         trajectory = LocalTrajectory(
             objective=task.objective, milestones=milestones, version=1
         )
@@ -65,8 +86,16 @@ Completed milestones: {satisfied}
 Produce a revised list of milestones to complete the remaining objective.
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
 """
-        response_raw = LLMEngine.call(replan_prompt)
-        new_milestones = LocalPlanner._parse_milestones(response_raw)
+        try:
+            response_raw = LLMEngine.call(replan_prompt)
+            new_milestones = LocalPlanner._parse_milestones(response_raw)
+        except PlanningError as error:
+            record_event(
+                "PLANNING",
+                "replan_validation_failed",
+                error=str(error),
+            )
+            return None
 
         old_milestones = [
             m
@@ -122,12 +151,29 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
     def _parse_milestones(raw: str) -> List[Milestone]:
         try:
             data = json.loads(raw)
-            return [Milestone(**m) for m in data.get("milestones", [])]
-        except Exception:
-            # Fallback mock for robustness
-            return [
-                Milestone(
-                    description="Fallback milestone",
-                    completion_condition="Fallback check",
-                )
-            ]
+        except (TypeError, json.JSONDecodeError) as error:
+            raise PlanningError(f"Invalid planner JSON: {error}") from error
+
+        raw_milestones = data.get("milestones") if isinstance(data, dict) else None
+        if not isinstance(raw_milestones, list) or not raw_milestones:
+            raise PlanningError("Planner returned no milestones")
+        if len(raw_milestones) > 7:
+            raise PlanningError("Planner returned more than seven milestones")
+
+        milestones = []
+        try:
+            for raw_milestone in raw_milestones:
+                if not isinstance(raw_milestone, dict):
+                    raise PlanningError("Milestone must be an object")
+                normalized = {}
+                for key, value in raw_milestone.items():
+                    clean_key = key.strip() if isinstance(key, str) else key
+                    if clean_key in normalized:
+                        raise PlanningError(f"Duplicate milestone field: {clean_key}")
+                    normalized[clean_key] = value
+                milestones.append(Milestone(**normalized))
+        except PlanningError:
+            raise
+        except Exception as error:
+            raise PlanningError(f"Invalid milestone: {error}") from error
+        return milestones

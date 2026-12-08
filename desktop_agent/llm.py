@@ -1,8 +1,8 @@
 import os
 import json
-from typing import Optional, Dict, Any, Tuple
+from typing import List, Optional
 from enum import Enum
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from openai import OpenAI
 from dotenv import load_dotenv
 from .models import ToolCall, ExecutionError, ErrorType
@@ -14,7 +14,10 @@ load_dotenv()
 
 class LLMResponseType(str, Enum):
     TOOL_CALL = "TOOL_CALL"
+    TOOL_SEQUENCE = "TOOL_SEQUENCE"
     MILESTONE_SATISFIED = "MILESTONE_SATISFIED"
+    MILESTONE_NOT_SATISFIED = "MILESTONE_NOT_SATISFIED"
+    TASK_COMPLETE = "TASK_COMPLETE"
     NEEDS_HUMAN = "NEEDS_HUMAN"
     PARSE_ERROR = "PARSE_ERROR"
 
@@ -23,8 +26,10 @@ class LLMResponse(BaseModel):
     type: LLMResponseType
     raw: Optional[str] = None
     tool_call: Optional[ToolCall] = None
+    tool_calls: List[ToolCall] = Field(default_factory=list)
     intent: Optional[str] = None
     evidence: Optional[str] = None
+    answer: Optional[str] = None
     reason: Optional[str] = None
 
 
@@ -74,6 +79,12 @@ class LLMEngine:
                     tool_call=ToolCall(**data["tool_call"]),
                     intent=data.get("intent", ""),
                 )
+            elif "tool_calls" in data:
+                return LLMResponse(
+                    type=LLMResponseType.TOOL_SEQUENCE,
+                    tool_calls=[ToolCall(**call) for call in data["tool_calls"]],
+                    intent=data.get("intent", ""),
+                )
             elif data.get("milestone_satisfied") is True:
                 return LLMResponse(
                     type=LLMResponseType.MILESTONE_SATISFIED,
@@ -81,10 +92,17 @@ class LLMEngine:
                 )
             elif "milestone_satisfied" in data:
                 return LLMResponse(
-                    type=LLMResponseType.PARSE_ERROR,
-                    raw="milestone_satisfied must be true to advance a milestone",
+                    type=LLMResponseType.MILESTONE_NOT_SATISFIED,
+                    raw=raw,
+                    evidence=data.get("evidence", ""),
                 )
-            elif "needs_human" in data:
+            elif data.get("task_complete") is True:
+                return LLMResponse(
+                    type=LLMResponseType.TASK_COMPLETE,
+                    answer=data.get("answer", ""),
+                    evidence=data.get("evidence", ""),
+                )
+            elif data.get("needs_human") is True:
                 return LLMResponse(
                     type=LLMResponseType.NEEDS_HUMAN, reason=data.get("reason", "")
                 )

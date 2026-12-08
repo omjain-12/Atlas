@@ -29,6 +29,7 @@ class ToolExecutor:
             tool_name=tool_call.tool_name,
             call_id=tool_call.call_id,
             success=result.success,
+            status=result.status,
             output=result.output,
             error=result.error,
         )

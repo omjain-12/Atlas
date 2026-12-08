@@ -51,6 +51,14 @@ class ErrorType(str, Enum):
     LLM_ERROR = "LLM_ERROR"
 
 
+class ToolStatus(str, Enum):
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    TIMED_OUT = "TIMED_OUT"
+    NOT_FOUND = "NOT_FOUND"
+    UNVERIFIED = "UNVERIFIED"
+
+
 class ExecutionError(BaseModel):
     type: ErrorType
     message: str
@@ -62,6 +70,7 @@ class TaskBudget(BaseModel):
     max_time_seconds: int = 300
     max_consecutive_failures: int = 4
     max_replans: int = 2
+    max_llm_calls: int = 120
 
 
 class DesktopTask(BaseModel):
@@ -140,6 +149,7 @@ class ToolCall(BaseModel):
 
 class ToolResult(BaseModel):
     success: bool
+    status: ToolStatus = ToolStatus.SUCCEEDED
     output: Any = None
     error: Optional[ExecutionError] = None
     execution_method: Optional[str] = None

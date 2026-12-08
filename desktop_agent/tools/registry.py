@@ -1,5 +1,5 @@
 from typing import Any, Dict, Callable
-from ..models import ToolCall, ToolResult, ExecutionError, ErrorType
+from ..models import ToolCall, ToolResult, ExecutionError, ErrorType, ToolStatus
 from .observation import ObservationTools
 from .interaction import InteractionTools
 from .application import ApplicationTools
@@ -41,17 +41,49 @@ class ToolRegistry:
 
         tool_fn = self.tools[tool_call.tool_name]
         try:
-            # Check policy here in a real implementation
-            # Example: if tool_call.tool_name == "run_powershell": PolicyLayer.check(...)
-
             output = tool_fn(**tool_call.arguments)
 
+            if isinstance(output, bool) and not output:
+                status = (
+                    ToolStatus.TIMED_OUT
+                    if tool_call.tool_name == "wait_until"
+                    else ToolStatus.NOT_FOUND
+                    if tool_call.tool_name in {"launch_application", "open_application", "focus_window"}
+                    else ToolStatus.FAILED
+                )
+                return ToolResult(
+                    success=False,
+                    status=status,
+                    output=output,
+                    error=ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message=f"{tool_call.tool_name} did not complete successfully.",
+                    ),
+                    execution_method=tool_call.tool_name,
+                )
+
+            if isinstance(output, str) and output.startswith("Error "):
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    output=output,
+                    error=ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message=output,
+                    ),
+                    execution_method=tool_call.tool_name,
+                )
+
             return ToolResult(
-                success=True, output=output, execution_method=tool_call.tool_name
+                success=True,
+                status=ToolStatus.SUCCEEDED,
+                output=output,
+                execution_method=tool_call.tool_name,
             )
         except TypeError as e:
             return ToolResult(
                 success=False,
+                status=ToolStatus.FAILED,
                 error=ExecutionError(
                     type=ErrorType.VALIDATION_ERROR,
                     message=f"Invalid arguments for {tool_call.tool_name}: {str(e)}",
@@ -60,6 +92,7 @@ class ToolRegistry:
         except Exception as e:
             return ToolResult(
                 success=False,
+                status=ToolStatus.FAILED,
                 error=ExecutionError(
                     type=ErrorType.SYSTEM_ERROR,
                     message=f"Error executing {tool_call.tool_name}: {str(e)}",
