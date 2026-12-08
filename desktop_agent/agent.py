@@ -42,6 +42,7 @@ class ResultManager:
             errors=state.errors,
             execution_metadata=ExecutionMetadata(
                 total_actions=state.total_actions,
+                llm_calls=state.llm_calls,
                 total_time_seconds=execution_time,
                 replans=state.total_replans,
                 human_interventions=1 if state.human_intervention else 0,

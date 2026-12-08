@@ -1,6 +1,7 @@
+from datetime import datetime, timezone
+
 from .models import DesktopAgentState, AgentStatus, ToolCall, ToolResult, ActionRecord
 from .observer import ObservationManager
-from .verifier import MilestoneEvaluator
 from .context import ContextManager
 from .llm import LLMEngine, LLMResponseType
 from .recovery import LoopGuard
@@ -42,22 +43,22 @@ class ExecutionController:
         obs_manager = ObservationManager()
 
         while state.status == AgentStatus.EXECUTING:
-            # 1. Budget Check
             if state.total_actions >= state.task.budget.max_actions:
-                state.status = AgentStatus.FAILED
-                record_event(
-                    "STATE",
-                    "status_changed",
-                    status=state.status,
-                    reason="action_budget_exhausted",
-                )
+                ExecutionController._fail(state, "action_budget_exhausted")
                 break
 
-            # 2. Observation
+            elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
+            if elapsed >= state.task.budget.max_time_seconds:
+                ExecutionController._fail(state, "time_budget_exhausted")
+                break
+
+            if state.llm_calls >= state.task.budget.max_llm_calls:
+                ExecutionController._fail(state, "llm_budget_exhausted")
+                break
+
             scope = obs_manager.determine_required_scope(state)
             obs_manager.refresh_if_stale(state, scope)
 
-            # 3. Milestone Evaluation
             current_milestone = LocalPlanner.get_current_milestone(state)
             if not current_milestone:
                 state.status = AgentStatus.VERIFYING
@@ -69,70 +70,27 @@ class ExecutionController:
                 )
                 break
 
-            is_satisfied, evidence = MilestoneEvaluator.is_satisfied(
-                current_milestone, state.current_observation
-            )
-            if is_satisfied:
-                record_event(
-                    "MILESTONE",
-                    "milestone_satisfied",
-                    milestone=current_milestone,
-                    evidence=evidence,
-                )
-                LocalPlanner.advance_milestone(state, evidence)
-                continue
-
-            # 4. Context & LLM
             context_prompt = ContextManager.build(state, ToolExecutor.registry)
             response = LLMEngine.decide(context_prompt)
+            state.llm_calls += 1
 
-            # 5. Handle LLM Response
             if response.type == LLMResponseType.TOOL_CALL:
-                tool_call = response.tool_call
-                result = ToolExecutor.execute(tool_call)
-
-                record = ActionRecord(
-                    milestone_id=current_milestone.milestone_id,
-                    observation=state.current_observation,
-                    llm_intent=response.intent or "No intent provided",
-                    tool_call=tool_call,
-                    tool_result=result,
+                ExecutionController._execute_calls(
+                    state,
+                    obs_manager,
+                    current_milestone,
+                    [response.tool_call],
+                    response.intent,
                 )
 
-                state.action_history.append(record)
-                state.total_actions += 1
-                obs_manager.mark_stale()
-
-                loop_warning = LoopGuard.detect_loop(state.action_history)
-                if loop_warning:
-                    state.status = AgentStatus.RECOVERING
-                    record_event(
-                        "STATE",
-                        "status_changed",
-                        status=state.status,
-                        reason=loop_warning,
-                    )
-                    RecoveryManager.attempt_recovery(state, loop_warning)
-                    continue
-
-                if not result.success:
-                    state.consecutive_failures += 1
-                    if (
-                        state.consecutive_failures
-                        > state.task.budget.max_consecutive_failures
-                    ):
-                        state.status = AgentStatus.RECOVERING
-                        record_event(
-                            "STATE",
-                            "status_changed",
-                            status=state.status,
-                            reason="repeated_tool_failures",
-                        )
-                        RecoveryManager.attempt_recovery(
-                            state, "Repeated tool failures"
-                        )
-                else:
-                    state.consecutive_failures = 0
+            elif response.type == LLMResponseType.TOOL_SEQUENCE:
+                ExecutionController._execute_calls(
+                    state,
+                    obs_manager,
+                    current_milestone,
+                    response.tool_calls,
+                    response.intent,
+                )
 
             elif response.type == LLMResponseType.MILESTONE_SATISFIED:
                 record_event(
@@ -144,6 +102,15 @@ class ExecutionController:
                 )
                 LocalPlanner.advance_milestone(state, response.evidence)
 
+            elif response.type == LLMResponseType.TASK_COMPLETE:
+                record_event(
+                    "TASK",
+                    "task_completion_requested",
+                    answer=response.answer,
+                    evidence=response.evidence,
+                )
+                state.status = AgentStatus.VERIFYING
+
             elif response.type == LLMResponseType.NEEDS_HUMAN:
                 state.status = AgentStatus.WAITING_FOR_HUMAN
                 record_event(
@@ -154,14 +121,69 @@ class ExecutionController:
                 )
                 break
 
-            else:  # PARSE_ERROR
+            elif response.type == LLMResponseType.MILESTONE_NOT_SATISFIED:
+                record_event(
+                    "MILESTONE",
+                    "milestone_not_satisfied",
+                    milestone=current_milestone,
+                    evidence=response.evidence,
+                )
+                state.consecutive_failures += 1
+
+            else:
                 state.consecutive_failures += 1
                 if state.consecutive_failures > 3:
-                    state.status = AgentStatus.FAILED
+                    ExecutionController._fail(state, "repeated_llm_parse_errors")
+                    break
+
+    @staticmethod
+    def _execute_calls(state, obs_manager, milestone, tool_calls, intent):
+        for tool_call in tool_calls:
+            if state.total_actions >= state.task.budget.max_actions:
+                ExecutionController._fail(state, "action_budget_exhausted")
+                return
+
+            result = ToolExecutor.execute(tool_call)
+            state.action_history.append(
+                ActionRecord(
+                    milestone_id=milestone.milestone_id,
+                    observation=state.current_observation,
+                    llm_intent=intent or "No intent provided",
+                    tool_call=tool_call,
+                    tool_result=result,
+                )
+            )
+            state.total_actions += 1
+            obs_manager.mark_stale()
+
+            loop_warning = LoopGuard.detect_loop(state.action_history)
+            if loop_warning:
+                state.status = AgentStatus.RECOVERING
+                record_event(
+                    "STATE",
+                    "status_changed",
+                    status=state.status,
+                    reason=loop_warning,
+                )
+                RecoveryManager.attempt_recovery(state, loop_warning)
+                return
+
+            if not result.success:
+                state.consecutive_failures += 1
+                if state.consecutive_failures > state.task.budget.max_consecutive_failures:
+                    state.status = AgentStatus.RECOVERING
                     record_event(
                         "STATE",
                         "status_changed",
                         status=state.status,
-                        reason="repeated_llm_parse_errors",
+                        reason="repeated_tool_failures",
                     )
-                    break
+                    RecoveryManager.attempt_recovery(state, "Repeated tool failures")
+                    return
+            else:
+                state.consecutive_failures = 0
+
+    @staticmethod
+    def _fail(state, reason):
+        state.status = AgentStatus.FAILED
+        record_event("STATE", "status_changed", status=state.status, reason=reason)

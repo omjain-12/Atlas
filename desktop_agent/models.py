@@ -182,6 +182,7 @@ class DesktopAgentState(BaseModel):
     errors: List[ExecutionError] = Field(default_factory=list)
     consecutive_failures: int = 0
     total_actions: int = 0
+    llm_calls: int = 0
     total_replans: int = 0
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     human_intervention: Optional[HumanInterventionState] = None
@@ -196,6 +197,7 @@ class Artifact(BaseModel):
 
 class ExecutionMetadata(BaseModel):
     total_actions: int = 0
+    llm_calls: int = 0
     total_time_seconds: float = 0.0
     replans: int = 0
     human_interventions: int = 0

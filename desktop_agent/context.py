@@ -107,6 +107,21 @@ Respond ONLY with one JSON object. Choose exactly one of these schemas:
   "reason": "Explain what you need from the user"
 }}
 
+4. If the entire task is complete:
+{{
+  "task_complete": true,
+  "answer": "A concise answer for the user",
+  "evidence": "Explain how the observation proves the objective"
+}}
+
+5. For a short sequence of safe actions in the same application:
+{{
+  "tool_calls": [
+    {{"tool_name": "name_of_tool", "arguments": {{"argument_name": "value"}}}}
+  ],
+  "intent": "Explain the sequence"
+}}
+
 The JSON keys above are parsed exactly by desktop_agent.llm.LLMEngine.parse_response.
 
 [Your Turn]
