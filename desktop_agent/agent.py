@@ -36,7 +36,8 @@ class ResultManager:
         return DesktopTaskResult(
             task_id=state.task.task_id,
             status=status,
-            summary=f"Task ended with status {status.value}",
+            answer=state.answer,
+            summary=state.answer or state.verification_feedback or f"Task ended with status {status.value}",
             outcome=outcome,
             artifacts=[],
             errors=state.errors,
@@ -101,6 +102,7 @@ class TaskManager:
                     "task_finished",
                     status=result.status,
                     summary=result.summary,
+                    answer=result.answer,
                     outcome=result.outcome,
                     total_actions=state.total_actions,
                 )

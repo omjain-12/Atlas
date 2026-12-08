@@ -257,5 +257,4 @@ Decide the next action to achieve the current milestone based on the observation
 
     @staticmethod
     def get_warnings(state: DesktopAgentState) -> str:
-        # LoopGuard integration point, simple for now
-        return "None"
+        return state.verification_feedback or "None"

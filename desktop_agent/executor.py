@@ -15,6 +15,7 @@ from .recovery import LoopGuard
 from .recovery import RecoveryManager
 from .planner import LocalPlanner
 from .tools.registry import ToolRegistry
+from .verifier import VerificationManager
 from .tracer import record_event
 
 
@@ -50,10 +51,6 @@ class ExecutionController:
         obs_manager = ObservationManager()
 
         while state.status == AgentStatus.EXECUTING:
-            if state.total_actions >= state.task.budget.max_actions:
-                ExecutionController._fail(state, "action_budget_exhausted")
-                break
-
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
             if elapsed >= state.task.budget.max_time_seconds:
                 ExecutionController._fail(state, "time_budget_exhausted")
@@ -66,6 +63,11 @@ class ExecutionController:
             scope = obs_manager.determine_required_scope(state)
             obs_manager.refresh_if_stale(state, scope)
 
+            current_milestone = LocalPlanner.get_current_milestone(state)
+            if not current_milestone:
+                VerificationManager.check_completion(state)
+                continue
+
             stagnation = LoopGuard.detect_no_progress(state)
             if stagnation:
                 state.status = AgentStatus.RECOVERING
@@ -77,17 +79,6 @@ class ExecutionController:
                 )
                 RecoveryManager.attempt_recovery(state, stagnation)
                 continue
-
-            current_milestone = LocalPlanner.get_current_milestone(state)
-            if not current_milestone:
-                state.status = AgentStatus.VERIFYING
-                record_event(
-                    "STATE",
-                    "status_changed",
-                    status=state.status,
-                    reason="all_milestones_complete",
-                )
-                break
 
             context_prompt = ContextManager.build(state, ToolExecutor.registry)
             response = LLMEngine.decide(context_prompt)
@@ -128,7 +119,7 @@ class ExecutionController:
                     answer=response.answer,
                     evidence=response.evidence,
                 )
-                state.status = AgentStatus.VERIFYING
+                VerificationManager.check_completion(state, response.answer, response.evidence)
 
             elif response.type == LLMResponseType.NEEDS_HUMAN:
                 state.status = AgentStatus.WAITING_FOR_HUMAN

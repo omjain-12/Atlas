@@ -1,0 +1,38 @@
+import json
+import unittest
+from unittest.mock import patch
+
+from desktop_agent.agent import ResultManager
+from desktop_agent.llm import LLMEngine
+from desktop_agent.models import (
+    AgentStatus, DesktopAgentState, DesktopTask, LocalTrajectory, Milestone, MilestoneStatus,
+)
+from desktop_agent.verifier import VerificationManager
+
+
+class CompletionTests(unittest.TestCase):
+    def setUp(self):
+        self.step = Milestone(description="Calculate", completion_condition="Result visible")
+        self.state = DesktopAgentState(
+            task=DesktopTask(objective="Calculate 2+2"),
+            trajectory=LocalTrajectory(objective="Calculate", milestones=[self.step]),
+            status=AgentStatus.EXECUTING,
+        )
+
+    def check(self, **response):
+        with patch.object(LLMEngine, "call", return_value=json.dumps(response)):
+            VerificationManager.check_completion(self.state)
+
+    def test_verified_answer_supersedes_pending_step(self):
+        self.check(task_complete=True, answer="4", evidence="Display shows 4")
+        result = ResultManager.build(self.state)
+        self.assertTrue(result.outcome.objective_achieved)
+        self.assertEqual(result.answer, "4")
+        self.assertEqual(self.step.status, MilestoneStatus.SKIPPED)
+
+    def test_missing_evidence_reopens_finished_plan(self):
+        self.step.status = MilestoneStatus.SKIPPED
+        self.check(task_complete=True, answer="4")
+        self.assertEqual(self.step.status, MilestoneStatus.ACTIVE)
+        self.assertEqual(self.state.status, AgentStatus.EXECUTING)
+        self.assertFalse(ResultManager.build(self.state).outcome.objective_achieved)

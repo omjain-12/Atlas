@@ -173,6 +173,9 @@ class HumanInterventionState(BaseModel):
 
 
 class DesktopAgentState(BaseModel):
+    answer: Optional[str] = None
+    verification_evidence: Optional[str] = None
+    verification_feedback: Optional[str] = None
     task: DesktopTask
     status: AgentStatus = AgentStatus.INITIALIZING
     trajectory: Optional[LocalTrajectory] = None
@@ -212,6 +215,7 @@ class OutcomeEvaluation(BaseModel):
 
 
 class DesktopTaskResult(BaseModel):
+    answer: Optional[str] = None
     task_id: str
     status: TaskStatus
     summary: str
