@@ -59,6 +59,18 @@ class ExecutionController:
             scope = obs_manager.determine_required_scope(state)
             obs_manager.refresh_if_stale(state, scope)
 
+            stagnation = LoopGuard.detect_no_progress(state)
+            if stagnation:
+                state.status = AgentStatus.RECOVERING
+                record_event(
+                    "STATE",
+                    "status_changed",
+                    status=state.status,
+                    reason=stagnation,
+                )
+                RecoveryManager.attempt_recovery(state, stagnation)
+                continue
+
             current_milestone = LocalPlanner.get_current_milestone(state)
             if not current_milestone:
                 state.status = AgentStatus.VERIFYING

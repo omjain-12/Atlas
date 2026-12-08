@@ -23,6 +23,12 @@ class LoopGuard:
             return "Repeating exact same action"
         return None
 
+    @staticmethod
+    def detect_no_progress(state: DesktopAgentState) -> Optional[str]:
+        if state.total_actions >= 3 and state.no_progress_steps >= 3:
+            return "No observable progress after repeated actions"
+        return None
+
 
 class RecoveryManager:
     @staticmethod
@@ -38,6 +44,7 @@ class RecoveryManager:
                 reason="recovery_replanned",
             )
             state.consecutive_failures = 0
+            state.no_progress_steps = 0
         else:
             state.status = AgentStatus.FAILED
             record_event(

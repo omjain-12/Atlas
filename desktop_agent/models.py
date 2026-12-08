@@ -183,6 +183,7 @@ class DesktopAgentState(BaseModel):
     consecutive_failures: int = 0
     total_actions: int = 0
     llm_calls: int = 0
+    no_progress_steps: int = 0
     total_replans: int = 0
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     human_intervention: Optional[HumanInterventionState] = None

@@ -59,12 +59,37 @@ class ObservationManager:
     ):
         if self.is_stale:
             obs = self.acquire(scope)
+            if self.current_observation and self.fingerprint(self.current_observation) == self.fingerprint(obs):
+                state.no_progress_steps += 1
+            else:
+                state.no_progress_steps = 0
             state.current_observation = obs
             self.current_observation = obs
             self.is_stale = False
 
     def mark_stale(self):
         self.is_stale = True
+
+    @staticmethod
+    def fingerprint(observation: Optional[Observation]) -> tuple:
+        if not observation:
+            return ()
+        active = observation.active_window
+        tree = observation.ui_tree.tree if observation.ui_tree else []
+        return (
+            active.hwnd if active else None,
+            active.title if active else None,
+            tuple(
+                (
+                    element.ref.name,
+                    element.ref.automation_id,
+                    element.is_enabled,
+                    element.is_focused,
+                )
+                for element in tree
+                if element.ref.name or element.ref.automation_id
+            ),
+        )
 
     def determine_required_scope(self, state: DesktopAgentState) -> ObservationScope:
         if not state.trajectory:
