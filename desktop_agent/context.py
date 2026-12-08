@@ -32,9 +32,7 @@ class ContextManager:
                 current_milestone.completion_condition if current_milestone else "None"
             ),
             current_state=ContextManager.format_observation(state.current_observation),
-            recent_actions=ContextManager.format_last_n_actions(
-                state.action_history, n=5
-            ),
+            recent_actions=ContextManager.format_evidence(state),
             recent_errors=ContextManager.format_last_n_errors(state.errors, n=3),
             warnings=ContextManager.get_warnings(state),
             budget_remaining=state.task.budget.max_actions - state.total_actions,
@@ -195,7 +193,7 @@ Report only what was observed. Otherwise gather the missing evidence.
         res = f"Active Window: {active_window}\n"
         if obs.windows:
             res += "Open Windows:\n"
-            for window in obs.windows[:12]:
+            for window in obs.windows:
                 res += f" - {ContextManager.format_window_ref(window)}\n"
         if obs.ui_tree and obs.ui_tree.tree:
             res += "UI Tree:\n"
@@ -229,17 +227,33 @@ Report only what was observed. Otherwise gather the missing evidence.
         )
 
     @staticmethod
+    def format_evidence(state: DesktopAgentState) -> str:
+        history = state.action_history
+        retained = [
+            record for record in history[:-5]
+            if record.tool_call.tool_name in {"read_file", "list_processes", "wait_until", "get_screenshot"}
+        ]
+        records = retained[-4:] + history[-5:]
+        return ContextManager.format_last_n_actions(records, len(records))
+
+    @staticmethod
     def format_last_n_actions(history: List[ActionRecord], n: int) -> str:
         if not history:
             return "No recent actions."
 
         recent = history[-n:]
         lines = []
+        seen = {}
         for i, record in enumerate(reversed(recent)):
             status = "Success" if record.tool_result.success else "Failed"
             status = f"{status}/{record.tool_result.status.value}"
-            output = ContextManager._compact_value(record.tool_result.output)
-            error = ContextManager._compact_value(record.tool_result.error)
+            output = ContextManager.format_output(record)
+            if len(output) > 200:
+                if output in seen:
+                    output = f"Same output as action -{seen[output]}"
+                else:
+                    seen[output] = i + 1
+            error = record.tool_result.error
             lines.append(
                 f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}\n"
                 f"  Output: {output}\n"
@@ -248,9 +262,23 @@ Report only what was observed. Otherwise gather the missing evidence.
         return "\n".join(lines)
 
     @staticmethod
-    def _compact_value(value, limit: int = 500) -> str:
+    def format_output(record: ActionRecord) -> str:
+        call = record.tool_call
+        value = record.tool_result.output
+        if call.tool_name == "list_processes" and isinstance(value, list):
+            rows = [f"{p.get('name')} pid={p.get('pid')}" for p in value[:60]]
+            if len(value) > 60:
+                rows.append(f"[{len(value)-60} omitted. Retry with name filter.]")
+            return "\n".join(rows) or "No matching processes"
         text = str(value)
-        return text if len(text) <= limit else text[:limit] + "..."
+        limit = 16000 if call.tool_name == "read_file" else 2000
+        if len(text) <= limit:
+            return text
+        hint = ""
+        if call.tool_name == "read_file":
+            offset = call.arguments.get("offset", 0) + limit
+            hint = f" Continue with offset={offset}."
+        return f"{text[:limit]}\n[Truncated by {len(text)-limit} characters.{hint}]"
 
     @staticmethod
     def format_last_n_errors(errors: List[Any], n: int) -> str:

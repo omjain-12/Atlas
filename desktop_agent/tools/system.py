@@ -19,10 +19,15 @@ class SystemTools:
         except Exception as e:
             return f"Error: {str(e)}"
 
-    def read_file(self, path: str) -> str:
+    def read_file(self, path: str, offset: int = 0, limit: int = -1) -> str:
+        """Read UTF-8 text from a zero-based character offset. Limit -1 reads to EOF."""
         try:
+            if offset < 0 or limit < -1:
+                raise ValueError("Invalid offset or limit")
             with open(path, "r", encoding="utf-8") as f:
-                return f.read()
+                if offset:
+                    f.read(offset)
+                return f.read(limit)
         except Exception as e:
             return f"Error reading file: {str(e)}"
 
@@ -35,11 +40,13 @@ class SystemTools:
             print(f"Error writing file: {str(e)}")
             return False
 
-    def list_processes(self) -> List[Dict]:
+    def list_processes(self, name: str = "") -> List[Dict]:
+        """Filter by case-insensitive process name substring, e.g. Code.exe."""
         processes = []
         for proc in psutil.process_iter(["pid", "name", "username"]):
             try:
-                processes.append(proc.info)
+                if name.casefold() in (proc.info["name"] or "").casefold():
+                    processes.append(proc.info)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
         return processes

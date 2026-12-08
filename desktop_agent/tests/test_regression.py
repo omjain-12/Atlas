@@ -1,5 +1,6 @@
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from desktop_agent.agent import ResultManager
@@ -9,6 +10,24 @@ from desktop_agent.models import (
 )
 from desktop_agent.verifier import VerificationManager
 from desktop_agent.planner import LocalPlanner
+from desktop_agent.context import ContextManager
+from desktop_agent.tools.system import SystemTools
+
+
+class ContextTests(unittest.TestCase):
+    def test_file_offset_and_continuation(self):
+        tools = SystemTools()
+        self.assertEqual(tools.read_file(__file__, 7, 4), "json")
+        record = SimpleNamespace(
+            tool_call=SimpleNamespace(tool_name="read_file", arguments={"offset": 100}),
+            tool_result=SimpleNamespace(output="x" * 17000),
+        )
+        self.assertIn("offset=16100", ContextManager.format_output(record))
+
+    def test_process_filter(self):
+        processes = [SimpleNamespace(info={"name": name}) for name in ("Code.exe", "other.exe")]
+        with patch("desktop_agent.tools.system.psutil.process_iter", return_value=processes):
+            self.assertEqual(SystemTools().list_processes("code"), [{"name": "Code.exe"}])
 
 
 class CompletionTests(unittest.TestCase):

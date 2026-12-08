@@ -90,7 +90,7 @@ If proven, return {{"task_complete":true,"answer":"complete answer for the user"
 Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs checking"}}.
 
 {ContextManager.format_observation(state.current_observation)}
-{ContextManager.format_last_n_actions(state.action_history, n=12)}
+{ContextManager.format_evidence(state)}
 """
         state.llm_calls += 1
         decision = LLMEngine.decide(prompt)
