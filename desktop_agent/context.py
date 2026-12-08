@@ -130,13 +130,13 @@ Decide the next action to achieve the current milestone based on the observation
 
     @staticmethod
     def format_tools(registry) -> str:
-        """Describe every callable in a tool registry for the desktop LLM."""
+        """Describe the registered tools in a compact format."""
         if not registry or not getattr(registry, "tools", None):
             return "No tools available."
 
         lines = []
         for name, func in registry.tools.items():
-            doc = inspect.getdoc(func) or "No description provided."
+            doc = (inspect.getdoc(func) or "No description provided.").splitlines()[0]
             signature = inspect.signature(func)
             args = []
             for parameter_name, parameter in signature.parameters.items():
@@ -157,12 +157,10 @@ Decide the next action to achieve the current milestone based on the observation
                 )
                 args.append(f"    - {parameter_name} ({type_name}, {required})")
 
-            args_text = "\n".join(args) if args else "    (No arguments)"
-            lines.append(
-                f"Tool: {name}\n"
-                f"Description: {doc}\n"
-                f"Arguments:\n{args_text}"
-            )
+            signature_text = ", ".join(
+                argument.strip().lstrip("- ") for argument in args
+            ) or "no arguments"
+            lines.append(f"- {name}({signature_text}) — {doc}")
 
         return "\n\n".join(lines)
 
@@ -191,19 +189,27 @@ Decide the next action to achieve the current milestone based on the observation
         res = f"Active Window: {active_window}\n"
         if obs.windows:
             res += "Open Windows:\n"
-            for window in obs.windows:
+            for window in obs.windows[:12]:
                 res += f" - {ContextManager.format_window_ref(window)}\n"
         if obs.ui_tree and obs.ui_tree.tree:
             res += "UI Tree:\n"
-            for element in obs.ui_tree.tree:
+            visible_elements = [
+                element
+                for element in obs.ui_tree.tree
+                if element.ref.name or element.ref.automation_id
+            ]
+            for element in visible_elements[:80]:
                 name = element.ref.name or ""
                 ctype = element.ref.control_type or ""
                 automation_id = element.ref.automation_id or ""
                 focused = "(focused)" if element.is_focused else ""
+                enabled = "enabled" if element.is_enabled else "disabled"
                 res += (
                     f" - {ctype} '{name}' automation_id='{automation_id}' "
-                    f"{focused}\n"
+                    f"{enabled} {focused}\n"
                 )
+            if len(visible_elements) > 80:
+                res += f" - ... {len(visible_elements) - 80} more named elements\n"
         return res
 
     @staticmethod
@@ -225,14 +231,19 @@ Decide the next action to achieve the current milestone based on the observation
         lines = []
         for i, record in enumerate(reversed(recent)):
             status = "Success" if record.tool_result.success else "Failed"
-            output = record.tool_result.output
-            error = record.tool_result.error
+            output = ContextManager._compact_value(record.tool_result.output)
+            error = ContextManager._compact_value(record.tool_result.error)
             lines.append(
                 f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}\n"
                 f"  Output: {output}\n"
                 f"  Error: {error}"
             )
         return "\n".join(lines)
+
+    @staticmethod
+    def _compact_value(value, limit: int = 500) -> str:
+        text = str(value)
+        return text if len(text) <= limit else text[:limit] + "..."
 
     @staticmethod
     def format_last_n_errors(errors: List[Any], n: int) -> str:
