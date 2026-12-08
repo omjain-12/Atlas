@@ -17,19 +17,22 @@ class PlanningError(ValueError):
 
 class LocalPlanner:
     @staticmethod
+    def requirements(task: DesktopTask) -> str:
+        return f"""Task: {task.objective}
+Expected outcome: {task.expected_outcome}
+Constraints: {task.constraints}
+Instructions: {task.instructions}
+Use one milestone for a simple task. Add only meaningful intermediate outcomes.
+Preserve required actions, timing and constraints. Otherwise accept direct tool
+results without requiring a particular interface. A supported negative finding
+can answer a question. Describe observable evidence for each outcome."""
+
+    @staticmethod
     def create_trajectory(task: DesktopTask) -> LocalTrajectory:
         planning_prompt = f"""
 You are planning a desktop task.
 
-Task: {task.objective}
-Constraints: {task.constraints}
-Instructions: {task.instructions}
-
-Produce a list of a few milestones.
-Each milestone must be an OBSERVABLE CONDITION, not an action.
-Do not add objectives that are not present in the task.
-Use exact UI evidence in completion_condition, such as a control's name or
-automation_id and the displayed value.
+{LocalPlanner.requirements(task)}
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
 """
         last_error = None
@@ -79,7 +82,7 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
         replan_prompt = f"""
 The previous execution trajectory has become invalid.
 
-Task: {state.task.objective}
+{LocalPlanner.requirements(state.task)}
 Reason for replanning: {reason}
 Completed milestones: {satisfied}
 

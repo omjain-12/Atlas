@@ -23,6 +23,7 @@ class ContextManager:
             task_objective=state.task.objective,
             expected_outcome=state.task.expected_outcome,
             constraints=state.task.constraints,
+            instructions=state.task.instructions,
             trajectory=ContextManager.format_trajectory(state.trajectory),
             current_milestone=(
                 current_milestone.description if current_milestone else "None"
@@ -61,6 +62,7 @@ For element tools, use lowercase ElementRef keys such as `name`, `control_type`,
 Objective: {kwargs.get('task_objective')}
 Expected Outcome: {kwargs.get('expected_outcome')}
 Constraints: {kwargs.get('constraints')}
+Instructions: {kwargs.get('instructions')}
 
 [Trajectory Overview]
 {kwargs.get('trajectory')}
@@ -127,7 +129,9 @@ foreground application and stop when an action changes the active window.
 The JSON keys above are parsed exactly by desktop_agent.llm.LLMEngine.parse_response.
 
 [Your Turn]
-Decide the next action to achieve the current milestone based on the observation.
+Prefer task_complete when evidence answers the original request. Respect explicit
+actions and timing. A failed lookup can answer a question about visibility.
+Report only what was observed. Otherwise gather the missing evidence.
 """
 
     @staticmethod

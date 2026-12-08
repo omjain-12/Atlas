@@ -16,7 +16,7 @@ class MockLLMEngineCall:
         # Planning phase
         if "Verify the original objective" in prompt:
             return json.dumps({"task_complete": True, "answer": "Done", "evidence": "Observed it."})
-        if "Produce a list of a few milestones" in prompt:
+        if "You are planning a desktop task" in prompt:
             return json.dumps(
                 {
                     "milestones": [

@@ -8,6 +8,7 @@ from desktop_agent.models import (
     AgentStatus, DesktopAgentState, DesktopTask, LocalTrajectory, Milestone, MilestoneStatus,
 )
 from desktop_agent.verifier import VerificationManager
+from desktop_agent.planner import LocalPlanner
 
 
 class CompletionTests(unittest.TestCase):
@@ -36,3 +37,11 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(self.step.status, MilestoneStatus.ACTIVE)
         self.assertEqual(self.state.status, AgentStatus.EXECUTING)
         self.assertFalse(ResultManager.build(self.state).outcome.objective_achieved)
+
+    def test_single_outcome_preserves_instructions(self):
+        self.state.task.instructions = ["Monitor for three seconds"]
+        plan = {"milestones": [{"description": "Report absence", "completion_condition": "Timed out"}]}
+        with patch.object(LLMEngine, "call", return_value=json.dumps(plan)) as call:
+            trajectory = LocalPlanner.create_trajectory(self.state.task)
+        self.assertEqual(len(trajectory.milestones), 1)
+        self.assertIn("Monitor for three seconds", call.call_args.args[0])
