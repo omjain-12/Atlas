@@ -2,6 +2,7 @@ import subprocess
 import time
 import pyautogui
 from ..models import WindowRef
+from ..tracer import record_event
 from .references import coerce_window_ref, is_foreground_window, resolve_window
 
 
@@ -38,6 +39,7 @@ class ApplicationTools:
             pyautogui.hotkey("win", "s")
             pyautogui.write(name, interval=0.03)
             pyautogui.press("enter")
+            record_event("TOOL", "application_search", name=name)
         except Exception:
             return False
         return self._wait_for_window(name, timeout)

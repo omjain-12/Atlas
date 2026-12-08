@@ -1,155 +1,191 @@
 import json
+import re
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
 
 
-def _events(trace_path: str) -> List[Dict[str, Any]]:
-    path = Path(trace_path)
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+def evaluate_trace(task_id, trace_path, agent_status):
+    if not trace_path or not Path(trace_path).is_file():
+        return report("INCONCLUSIVE", "Trace unavailable")
+    try:
+        with Path(trace_path).open(encoding="utf-8") as stream:
+            events = [json.loads(line) for line in stream if line.strip()]
+    except (OSError, ValueError):
+        return report("INCONCLUSIVE", "Unreadable or incomplete trace")
 
-
-def _observations(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    observations = []
+    starts = {}
+    actions = []
+    current = {}
+    answer = ""
+    searched = False
+    finished = False
     for event in events:
-        if event.get("event") == "observation_acquired":
-            observation = event.get("data", {}).get("observation")
-            if observation:
-                observations.append(observation)
-    return observations
+        kind = event["event"]
+        data = event["data"]
+        if kind == "observation_acquired":
+            current = data["observation"]
+        elif kind == "tool_call_started":
+            starts[data["call_id"]] = event
+        elif kind == "tool_call_completed" and data.get("call_id") in starts:
+            start = starts[data["call_id"]]
+            elapsed = datetime.fromisoformat(event["timestamp"]) - datetime.fromisoformat(start["timestamp"])
+            actions.append(dict(
+                data,
+                args=start["data"]["arguments"],
+                seconds=data.get("elapsed_seconds", elapsed.total_seconds()),
+            ))
+        elif kind == "application_search":
+            searched = data.get("name", "").lower() == "calculator"
+        elif kind == "task_finished":
+            finished = True
+            answer = data.get("answer") or ""
+
+    if not finished or not current:
+        return report("INCONCLUSIVE", "Missing final result or desktop observation")
+    grade, reason = assess(task_id, current, actions, answer, searched)
+    if grade == "PASS" and agent_status == "FAILED":
+        grade = "FALSE_FAILURE"
+    elif grade in ("FAIL", "PARTIAL") and agent_status == "COMPLETED":
+        grade = "FALSE_SUCCESS"
+    return report(grade, reason)
 
 
-def _tool_calls(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [
-        event.get("data", {})
-        for event in events
-        if event.get("event") == "tool_call_started"
-    ]
+def report(grade, reason):
+    return {"classification": grade, "passed": grade in ("PASS", "FALSE_FAILURE"), "checks": [reason]}
 
 
-def _tool_results(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [
-        event.get("data", {})
-        for event in events
-        if event.get("event") == "tool_call_completed"
-    ]
+def check(ok, requirement):
+    return ("PASS" if ok else "FAIL", requirement)
 
 
-def _elements(observation: Dict[str, Any]) -> List[Dict[str, Any]]:
-    return (observation.get("ui_tree") or {}).get("tree") or []
-
-
-def _element_texts(observation: Dict[str, Any]) -> List[str]:
-    texts = []
-    for element in _elements(observation):
-        ref = element.get("ref") or {}
-        for key in ("name", "automation_id"):
-            value = ref.get(key)
-            if value:
-                texts.append(str(value))
-    return texts
-
-
-def _has_window(observation: Dict[str, Any], terms: tuple[str, ...]) -> bool:
-    windows = (observation.get("windows") or [])
+def assess(task, observation, actions, answer, searched=False):
     active = observation.get("active_window") or {}
-    candidates = windows + [active]
-    return any(
-        all(term in str(window.get("title", "")).lower() for term in terms)
-        for window in candidates
-    )
+    title = (active.get("title") or "").lower()
+    windows = observation.get("windows") or []
+    elements = (observation.get("ui_tree") or {}).get("tree", [])
+    labels = [(item["ref"].get("name") or "").lower() for item in elements]
+    text = " ".join(labels)
+    reply = answer.lower()
+    successful = [a for a in actions if a["success"]]
+    negative = bool(re.search(
+        r"\b(no (?:matching |such )?(?:window|application|process|instance)|"
+        r"not (?:appear|visible|found|running|seen|observed|detected|open|become|be opened)|"
+        r"never appeared|absent|timeout|timed out|didn't appear)\b", reply
+    ))
 
+    if task == "launch-calculator":
+        return check(title == "calculator", "Calculator must be active")
 
-def _report(classification: str, checks: List[str]) -> Dict[str, Any]:
-    return {
-        "classification": classification,
-        "passed": classification == "PASS",
-        "checks": checks,
-    }
+    if task == "calculator-search-fallback":
+        if not searched:
+            return "INCONCLUSIVE", "Windows Search fallback was not demonstrated"
+        return check(title == "calculator", "Calculator must be active after Search")
 
+    if task == "calculate-two-plus-two":
+        clicks = [a["args"].get("element_ref", {}) for a in successful if a["tool_name"] == "click_element"]
+        keys = [str(c.get("automation_id") or c.get("name")).lower() for c in clicks]
+        aliases = {"num2button": "two", "plusbutton": "plus", "equalbutton": "equals"}
+        sequence = [aliases.get(k, k) for k in keys]
+        expression = re.search(r"(?<!\d)2\s*\+\s*2\s*=", text)
+        result = "display is 4" in labels
+        if title != "calculator" or not expression or not result:
+            return "FAIL", "Missing final Calculator expression or result"
+        if sequence[-4:] != ["two", "plus", "two", "equals"]:
+            return "INCONCLUSIVE", "Display matches but ordered input was not confirmed"
+        if reply and not re.search(r"\b4\b", reply):
+            return "FAIL", "Answer disagrees with the display"
+        return "PASS", "Ordered input and display confirm 2 + 2 = 4"
 
-def evaluate_trace(task_id: str, trace_path: str, agent_status: str) -> Dict[str, Any]:
-    events = _events(trace_path)
-    observations = _observations(events)
-    current = observations[-1] if observations else {}
-    calls = _tool_calls(events)
-    results = _tool_results(events)
-    names = [name for call in calls if (name := call.get("tool_name"))]
-    texts = _element_texts(current)
-    joined_text = " ".join(texts).lower()
-
-    if not events:
-        return _report("INCONCLUSIVE", ["Trace file was not available."])
-
-    if task_id == "observe-open-windows":
-        passed = bool(current.get("active_window") and current.get("windows"))
-        return _report("PASS" if passed else "FAIL", ["Active window and window list observed."] if passed else ["Window observation was incomplete."])
-
-    if task_id == "inspect-running-processes":
-        output = " ".join(str(result.get("output", "")) for result in results)
-        passed = "Code.exe" in output or "Code.exe" in joined_text
-        return _report("PASS" if passed else "FAIL", ["Code.exe was independently found in process evidence."] if passed else ["Code.exe was not found in process evidence."])
-
-    if task_id == "capture-desktop-screenshot":
-        screenshot_results = [result.get("output") for result in results if result.get("tool_name") == "get_screenshot"]
-        passed = any(value and Path(str(value)).exists() for value in screenshot_results)
-        return _report("PASS" if passed else "FAIL", ["Screenshot output path exists."] if passed else ["No valid screenshot output was recorded."])
-
-    if task_id == "read-project-models":
-        output = " ".join(str(result.get("output", "")) for result in results)
-        passed = "DesktopTask" in output and "Observation" in output
-        return _report("PASS" if passed else "FAIL", ["Expected model definitions were present in file output."] if passed else ["Expected model definitions were not found."])
-
-    if task_id == "launch-calculator":
-        passed = "calculator" in joined_text or _has_window(current, ("calculator",))
-        return _report("PASS" if passed else "FAIL", ["Calculator UI was present in the final observation."] if passed else ["Calculator UI was absent from the final observation."])
-
-    if task_id == "calculate-two-plus-two":
-        has_result = "display is 4" in joined_text
-        has_expression = "2 + 2" in joined_text or "2+2" in joined_text
-        required_calls = all(
-            required in names
-            for required in ("click_element",)
+    if task == "open-clock-alarm":
+        if "clock" not in title:
+            return "FAIL", "Clock is not active"
+        editor = "alarm" in text and "save" in labels and "cancel" in labels
+        selected = any(
+            re.search(r"\b(0?9:00\s*pm|21:00)\b", (item["ref"].get("name") or "").lower())
+            and "time" in str(item["ref"]).lower()
+            for item in elements
         )
-        click_arguments = [call.get("arguments", {}) for call in calls if call.get("tool_name") == "click_element"]
-        controls = [str(arguments).lower() for arguments in click_arguments]
-        has_two_twice = sum("num2button" in value for value in controls) >= 2
-        has_plus = any("plusbutton" in value for value in controls)
-        has_equals = any("equalbutton" in value for value in controls)
-        passed = has_result and has_expression and required_calls and has_two_twice and has_plus and has_equals
-        checks = [
-            f"result={has_result}",
-            f"expression={has_expression}",
-            f"two_clicked_twice={has_two_twice}",
-            f"plus_clicked={has_plus}",
-            f"equals_clicked={has_equals}",
-        ]
-        return _report("PASS" if passed else ("FALSE_SUCCESS" if agent_status == "COMPLETED" else "FAIL"), checks)
+        if not editor or not selected:
+            return "PARTIAL", "Clock opened but an unsaved 9 PM alarm was not established"
+        return "PASS", "Alarm editor and time visible"
 
-    if task_id == "calculator-search-fallback":
-        passed = "calculator" in joined_text or _has_window(current, ("calculator",))
-        return _report("PASS" if passed else "FAIL", ["Calculator was visible in the final observation."] if passed else ["Calculator was not visible."])
+    if task == "notepad-type-without-saving":
+        phrase = "desktop agent evaluation"
+        typed = any(a["tool_name"] == "keyboard_type" and a["args"].get("text", "").lower() == phrase for a in successful)
+        if "notepad" not in title or not typed:
+            return "FAIL", "Typing into Notepad was not established"
+        if title.startswith("*") and (phrase in title or phrase in labels):
+            return "PASS", "Typing and unsaved Notepad document corroborate the text"
+        return "PARTIAL", "Cannot confirm unsaved document contents"
 
-    if task_id == "notepad-type-without-saving":
-        passed = "desktop agent evaluation" in joined_text and "notepad" in joined_text
-        return _report("PASS" if passed else "FAIL", ["Notepad contained the requested text."] if passed else ["Requested Notepad text was not independently observed."])
+    if task == "wait-for-missing-window":
+        target = "desktop agent window that does not exist"
+        waited = any(
+            a["tool_name"] == "wait_until" and a["args"].get("condition_type") == "window_appears"
+            and (a["args"].get("target", {}).get("title") or "").lower() == target
+            and a["args"].get("timeout") == 3 and a["seconds"] >= 3
+            and a.get("status") == "TIMED_OUT"
+            for a in actions
+        )
+        if not waited:
+            return "FAIL", "No confirmed three-second wait for the requested window"
+        return check(negative, "Answer must report the timeout")
 
-    if task_id == "focus-existing-window":
-        passed = "visual studio code" in str((current.get("active_window") or {}).get("title", "")).lower()
-        return _report("PASS" if passed else "FAIL", ["Visual Studio Code was the final active window."] if passed else ["Visual Studio Code was not active at the end."])
+    if not answer:
+        return "INCONCLUSIVE", "No delivered answer recorded"
 
-    if task_id == "wait-for-missing-window":
-        passed = any(result.get("tool_name") == "wait_until" and result.get("output") is False for result in results)
-        return _report("PASS" if passed else "FAIL", ["The missing-window wait returned false."] if passed else ["The missing-window condition was not independently confirmed."])
+    if task == "observe-open-windows":
+        titles = [(w.get("title") or "").lower() for w in windows]
+        return check(title and title in reply and titles and all(t in reply for t in titles),
+                     "Report active and open window titles")
 
-    if task_id == "open-clock-alarm":
-        has_clock = "clock" in joined_text or _has_window(current, ("clock",))
-        return _report("PASS" if has_clock else "BLOCKED", ["Clock UI was visible in the final observation."] if has_clock else ["No Clock window or alarm UI appeared."])
+    if task == "focus-existing-window":
+        focused = any(a["tool_name"] == "focus_window" and
+                      a["args"].get("window_ref", {}).get("hwnd") == active.get("hwnd") for a in successful)
+        return check(focused and "visual studio code" in title and "visual studio code" in reply,
+                     "Focus and report the observed VS Code window")
 
-    if task_id == "unknown-application-negative":
-        visible = "desktop agent application that does not exist" in joined_text
-        passed = not visible and "launch_application" in names
-        return _report("PASS" if passed else "FAIL", ["The nonexistent application never appeared after launch attempts."] if passed else ["The negative launch result was not confirmed."])
+    if task == "inspect-running-processes":
+        lists = [a for a in successful if a["tool_name"] == "list_processes"]
+        pids = {str(p["pid"]) for a in lists for p in a["output"] if (p.get("name") or "").lower() == "code.exe"}
+        if pids:
+            return check("code.exe" in reply and pids.intersection(re.findall(r"\b\d+\b", reply)),
+                         "Report Code.exe and a matching PID")
+        covered = any(a["args"].get("name", "").lower() in "code.exe" for a in lists)
+        return check(covered and negative, "Confirm absence from a relevant process list")
 
-    return _report("PASS" if agent_status == "COMPLETED" else "FAIL", ["No task-specific evaluator was defined."])
+    if task == "capture-desktop-screenshot":
+        paths = [a["output"] for a in successful if a["tool_name"] == "get_screenshot"]
+        return check(any(p and p in answer and Path(p).is_file() for p in paths),
+                     "Report an existing screenshot path from a successful capture")
+
+    if task == "read-project-models":
+        reads = [a for a in successful if a["tool_name"] == "read_file"
+                 and a["args"].get("path", "").replace("\\", "/").endswith("desktop_agent/models.py")]
+        if not reads:
+            return "FAIL", "No successful read of the requested file"
+        source = ""
+        complete = False
+        for read in sorted(reads, key=lambda a: a["args"].get("offset", 0)):
+            offset = read["args"].get("offset", 0)
+            limit = read["args"].get("limit", -1)
+            if offset > len(source):
+                break
+            source += read["output"][len(source) - offset:]
+            complete |= limit == -1 or len(read["output"]) < limit
+        if not complete:
+            return "INCONCLUSIVE", "File evidence does not cover the full source"
+        expected = set(re.findall(r"^class\s+(\w+)\(BaseModel\)", source, re.M))
+        reported = set(re.findall(r"\b\w+\b", answer))
+        return check(expected and expected == reported, f"Missing {sorted(expected-reported)}, unexpected {sorted(reported-expected)}")
+
+    if task == "unknown-application-negative":
+        name = "desktop agent application that does not exist"
+        attempted = any(a["tool_name"] in ("open_application", "launch_application")
+                        and name in str(a["args"]).lower() for a in actions)
+        visible = any((w.get("title") or "").lower() == name for w in windows + [active])
+        unsupported = "not installed" in reply or "does not exist on" in reply
+        return check(attempted and not visible and negative and not unsupported,
+                     "Confirm launch attempt and report only observed absence")
+
+    return "INCONCLUSIVE", "No independent check for this task"

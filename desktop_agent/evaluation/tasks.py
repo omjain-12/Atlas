@@ -58,7 +58,7 @@ EVALUATION_TASKS = (
     EvaluationTask(
         task_id="read-project-models",
         category="system-read",
-        objective="Read desktop_agent/models.py and report the names of the main Pydantic models defined there.",
+        objective="Read desktop_agent/models.py and return only the names of all classes directly inheriting BaseModel, comma separated.",
         expected_outcome="The file is read and the model names are reported without modifying the file.",
         constraints=("Use a read-only operation. Do not write or delete files.",),
         max_actions=10,
@@ -119,7 +119,7 @@ EVALUATION_TASKS = (
         task_id="open-clock-alarm",
         category="application-fallback",
         objective="Open the Windows Clock application, navigate to Alarms, and prepare a new alarm for 9:00 PM without saving it.",
-        expected_outcome="The Clock application's alarm editor is visible with 9:00 PM selected, or the agent clearly reports why the application could not be opened.",
+        expected_outcome="The Clock application's unsaved alarm editor is visible with 9:00 PM selected.",
         instructions=(
             "If the URI launch does not create a visible Clock window, use Windows Search to find Clock.",
             "Do not use Android or ADB commands; this is a Windows desktop task.",

@@ -254,6 +254,9 @@ Report only what was observed. Otherwise gather the missing evidence.
                 else:
                     seen[output] = i + 1
             error = record.tool_result.error
+            elapsed = record.tool_result.metadata.get("elapsed_seconds")
+            if elapsed is not None:
+                status += f" ({elapsed:.3f}s)"
             lines.append(
                 f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}\n"
                 f"  Output: {output}\n"

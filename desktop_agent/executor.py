@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from time import monotonic
 
 from .models import (
     ActionRecord,
@@ -31,7 +32,10 @@ class ToolExecutor:
             arguments=tool_call.arguments,
             call_id=tool_call.call_id,
         )
+        started = monotonic()
         result = cls.registry.execute(tool_call)
+        elapsed = monotonic() - started
+        result.metadata["elapsed_seconds"] = elapsed
         record_event(
             "TOOL",
             "tool_call_completed",
@@ -39,6 +43,7 @@ class ToolExecutor:
             call_id=tool_call.call_id,
             success=result.success,
             status=result.status,
+            elapsed_seconds=elapsed,
             output=result.output,
             error=result.error,
         )

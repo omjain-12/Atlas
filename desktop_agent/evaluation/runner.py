@@ -62,6 +62,7 @@ def run_suite(
                     "started_at": started_at,
                     "finished_at": datetime.now().astimezone().isoformat(),
                     "status": result.status.value,
+                    "answer": result.answer,
                     "objective_achieved": result.outcome.objective_achieved,
                     "evidence": result.outcome.evidence,
                     "unmet_conditions": result.outcome.unmet_conditions,
