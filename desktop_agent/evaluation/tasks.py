@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Tuple
+import uuid
 
 from ..models import DesktopTask, TaskBudget
 
@@ -17,7 +18,7 @@ class EvaluationTask:
     max_replans: int = 1
 
     def build(self) -> DesktopTask:
-        return DesktopTask(
+        task = DesktopTask(
             objective=self.objective,
             expected_outcome=self.expected_outcome,
             instructions=list(self.instructions),
@@ -28,6 +29,14 @@ class EvaluationTask:
                 max_replans=self.max_replans,
             ),
         )
+        if self.task_id == "notepad-type-without-saving":
+            phrase = "Desktop agent evaluation " + uuid.uuid4().hex[:8]
+            task.objective = task.objective.replace("Desktop agent evaluation", phrase)
+            task.context["text"] = phrase
+            task.instructions.append("Use a new document. Preserve existing unsaved documents.")
+        if self.task_id == "calculate-two-plus-two":
+            task.instructions.append("Clear the Calculator input and enter the complete expression during this run.")
+        return task
 
 
 EVALUATION_TASKS = (
@@ -85,8 +94,8 @@ EVALUATION_TASKS = (
     EvaluationTask(
         task_id="calculator-search-fallback",
         category="application-fallback",
-        objective="Open Windows Calculator. If the direct launch does not produce a visible Calculator window, open Windows Search, search for Calculator, and launch it from the search results.",
-        expected_outcome="A visible Calculator window is opened, using direct launch or the Search fallback.",
+        objective="Open Windows Calculator. If direct launch fails, find the exact installed application and launch it.",
+        expected_outcome="Calculator is visible. Report which launch method worked.",
         instructions=("Confirm the Calculator window exists before reporting success.",),
         max_actions=20,
     ),

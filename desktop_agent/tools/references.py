@@ -57,7 +57,7 @@ def _matches_window_ref(control: Any, reference: WindowRef) -> bool:
     )
 
 
-def resolve_window(window_ref: Any) -> Optional[Any]:
+def resolve_window(window_ref: Any, strict: bool = False) -> Optional[Any]:
     reference = coerce_window_ref(window_ref)
 
     if reference.hwnd is not None:
@@ -74,8 +74,12 @@ def resolve_window(window_ref: Any) -> Optional[Any]:
             ):
                 matches.append(control)
     except Exception:
+        if strict:
+            raise
         return None
 
+    if strict and len(matches) > 1:
+        raise ValueError("Window reference matches multiple windows")
     return matches[0] if len(matches) == 1 else None
 
 

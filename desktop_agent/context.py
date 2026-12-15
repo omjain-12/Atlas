@@ -1,5 +1,6 @@
 from typing import List, Optional, Any
 import inspect
+import os
 from .models import (
     DesktopAgentState,
     ActionRecord,
@@ -123,12 +124,16 @@ Respond ONLY with one JSON object. Choose exactly one of these schemas:
 }}
 Use at most four actions in one sequence. Keep all actions in the current
 foreground application and stop when an action changes the active window.
+Batch predictable input steps when their targets are already observed. Check the
+result after the sequence. Keep launches, waits and observations as single calls.
 
 The JSON keys above are parsed exactly by desktop_agent.llm.LLMEngine.parse_response.
 
 [Your Turn]
 Prefer task_complete when evidence answers the original request. Respect explicit
 actions and timing. A failed lookup can answer a question about visibility.
+Existing results do not prove you typed, calculated, inspected processes or waited
+in this run. Perform requested actions and verify their effects.
 Report only what was observed. Otherwise gather the missing evidence.
 """
 
@@ -149,7 +154,7 @@ Report only what was observed. Otherwise gather the missing evidence.
                 annotation = parameter.annotation
                 type_name = (
                     annotation.__name__
-                    if hasattr(annotation, "__name__")
+                    if isinstance(annotation, type)
                     else str(annotation)
                 )
                 if type_name == "_empty":
@@ -200,7 +205,7 @@ Report only what was observed. Otherwise gather the missing evidence.
             visible_elements = [
                 element
                 for element in obs.ui_tree.tree
-                if element.ref.name or element.ref.automation_id
+                if element.ref.name or element.ref.automation_id or element.value
             ]
             for element in visible_elements[:80]:
                 name = element.ref.name or ""
@@ -210,10 +215,12 @@ Report only what was observed. Otherwise gather the missing evidence.
                 enabled = "enabled" if element.is_enabled else "disabled"
                 res += (
                     f" - {ctype} '{name}' automation_id='{automation_id}' "
-                    f"{enabled} {focused}\n"
+                    f"{enabled} {focused} value={element.value!r}\n"
                 )
             if len(visible_elements) > 80:
                 res += f" - ... {len(visible_elements) - 80} more named elements\n"
+            if obs.ui_tree.truncated:
+                res += "UI traversal was truncated. Request a deeper tree if needed.\n"
         return res
 
     @staticmethod
@@ -292,4 +299,5 @@ Report only what was observed. Otherwise gather the missing evidence.
 
     @staticmethod
     def get_warnings(state: DesktopAgentState) -> str:
-        return state.verification_feedback or "None"
+        vision = "available" if os.environ.get("DESKTOP_AGENT_VISION_MODEL") else "unavailable"
+        return f"Screenshot vision is {vision}. " + (state.verification_feedback or "")

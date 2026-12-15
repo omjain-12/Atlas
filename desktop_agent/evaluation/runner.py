@@ -55,10 +55,13 @@ def run_suite(
             started_at = datetime.now().astimezone().isoformat()
             print(f"[{index}/{len(tasks)}] {spec.task_id}: {spec.objective}")
             try:
-                result = DesktopAgent.run(spec.build())
+                task = spec.build()
+                result = DesktopAgent.run(task)
                 record = {
                     "task_id": spec.task_id,
                     "category": spec.category,
+                    "objective": task.objective,
+                    "parameters": task.context,
                     "started_at": started_at,
                     "finished_at": datetime.now().astimezone().isoformat(),
                     "status": result.status.value,
@@ -74,6 +77,7 @@ def run_suite(
                     spec.task_id,
                     result.execution_metadata.trace_path,
                     result.status.value,
+                    task.context,
                 )
                 print(
                     f"  status={record['status']} "

@@ -33,6 +33,7 @@ class ToolRegistry:
         if tool_call.tool_name not in self.tools:
             return ToolResult(
                 success=False,
+                status=ToolStatus.FAILED,
                 error=ExecutionError(
                     type=ErrorType.VALIDATION_ERROR,
                     message=f"Tool {tool_call.tool_name} not found in registry.",
@@ -42,6 +43,8 @@ class ToolRegistry:
         tool_fn = self.tools[tool_call.tool_name]
         try:
             output = tool_fn(**tool_call.arguments)
+            if isinstance(output, ToolResult):
+                return output
 
             if isinstance(output, bool) and not output:
                 status = (
@@ -62,7 +65,7 @@ class ToolRegistry:
                     execution_method=tool_call.tool_name,
                 )
 
-            if isinstance(output, str) and output.startswith("Error "):
+            if isinstance(output, str) and output.startswith(("Error ", "Error:")):
                 return ToolResult(
                     success=False,
                     status=ToolStatus.FAILED,
@@ -80,7 +83,7 @@ class ToolRegistry:
                 output=output,
                 execution_method=tool_call.tool_name,
             )
-        except TypeError as e:
+        except (TypeError, ValueError) as e:
             return ToolResult(
                 success=False,
                 status=ToolStatus.FAILED,

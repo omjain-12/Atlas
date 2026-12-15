@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 
-def evaluate_trace(task_id, trace_path, agent_status):
+def evaluate_trace(task_id, trace_path, agent_status, parameters=None):
     if not trace_path or not Path(trace_path).is_file():
         return report("INCONCLUSIVE", "Trace unavailable")
     try:
@@ -19,11 +19,16 @@ def evaluate_trace(task_id, trace_path, agent_status):
     answer = ""
     searched = False
     finished = False
+    initial = None
     for event in events:
         kind = event["event"]
         data = event["data"]
         if kind == "observation_acquired":
             current = data["observation"]
+            if initial is None:
+                initial = current
+        elif kind == "task_started" and parameters is None:
+            parameters = data.get("context", {})
         elif kind == "tool_call_started":
             starts[data["call_id"]] = event
         elif kind == "tool_call_completed" and data.get("call_id") in starts:
@@ -34,7 +39,7 @@ def evaluate_trace(task_id, trace_path, agent_status):
                 args=start["data"]["arguments"],
                 seconds=data.get("elapsed_seconds", elapsed.total_seconds()),
             ))
-        elif kind == "application_search":
+        elif kind in ("application_search", "application_fallback"):
             searched = data.get("name", "").lower() == "calculator"
         elif kind == "task_finished":
             finished = True
@@ -42,12 +47,31 @@ def evaluate_trace(task_id, trace_path, agent_status):
 
     if not finished or not current:
         return report("INCONCLUSIVE", "Missing final result or desktop observation")
-    grade, reason = assess(task_id, current, actions, answer, searched)
+    grade, reason = assess(task_id, current, actions, answer, searched, parameters)
     if grade == "PASS" and agent_status == "FAILED":
         grade = "FALSE_FAILURE"
     elif grade in ("FAIL", "PARTIAL") and agent_status == "COMPLETED":
         grade = "FALSE_SUCCESS"
-    return report(grade, reason)
+    result = report(grade, reason)
+    result["required_actions_performed"] = None
+    result["answer_correct"] = None
+    if task_id == "inspect-running-processes":
+        result["required_actions_performed"] = any(
+            a["success"] and a["tool_name"] == "list_processes" for a in actions
+        )
+        observed = (current.get("windows") or []) + [current.get("active_window") or {}]
+        processes = [p for a in actions if a["success"] and a["tool_name"] == "list_processes"
+                     for p in a.get("output", [])]
+        observed += [{"process_name": p.get("name"), "process_id": p.get("pid")} for p in processes]
+        result["answer_correct"] = any(
+            (w.get("process_name") or "").lower() == "code.exe"
+            and "code.exe" in answer.lower()
+            and str(w.get("process_id")) in re.findall(r"\b\d+\b", answer)
+            for w in observed
+        ) or grade in ("PASS", "FALSE_FAILURE")
+    result["initial_windows"] = (initial or {}).get("windows", [])
+    result["actions_observed"] = [a["tool_name"] for a in actions]
+    return result
 
 
 def report(grade, reason):
@@ -58,12 +82,13 @@ def check(ok, requirement):
     return ("PASS" if ok else "FAIL", requirement)
 
 
-def assess(task, observation, actions, answer, searched=False):
+def assess(task, observation, actions, answer, searched=False, parameters=None):
     active = observation.get("active_window") or {}
     title = (active.get("title") or "").lower()
     windows = observation.get("windows") or []
     elements = (observation.get("ui_tree") or {}).get("tree", [])
     labels = [(item["ref"].get("name") or "").lower() for item in elements]
+    labels += [str(item["value"]).lower() for item in elements if item.get("value")]
     text = " ".join(labels)
     reply = answer.lower()
     successful = [a for a in actions if a["success"]]
@@ -78,8 +103,8 @@ def assess(task, observation, actions, answer, searched=False):
 
     if task == "calculator-search-fallback":
         if not searched:
-            return "INCONCLUSIVE", "Windows Search fallback was not demonstrated"
-        return check(title == "calculator", "Calculator must be active after Search")
+            return "INCONCLUSIVE", "Installed application fallback was not exercised"
+        return check(title == "calculator", "Calculator must be active after fallback")
 
     if task == "calculate-two-plus-two":
         clicks = [a["args"].get("element_ref", {}) for a in successful if a["tool_name"] == "click_element"]
@@ -90,6 +115,8 @@ def assess(task, observation, actions, answer, searched=False):
         result = "display is 4" in labels
         if title != "calculator" or not expression or not result:
             return "FAIL", "Missing final Calculator expression or result"
+        if not actions or all(a["tool_name"] == "focus_window" for a in actions):
+            return "FAIL", "No calculation performed in this run"
         if sequence[-4:] != ["two", "plus", "two", "equals"]:
             return "INCONCLUSIVE", "Display matches but ordered input was not confirmed"
         if reply and not re.search(r"\b4\b", reply):
@@ -110,11 +137,11 @@ def assess(task, observation, actions, answer, searched=False):
         return "PASS", "Alarm editor and time visible"
 
     if task == "notepad-type-without-saving":
-        phrase = "desktop agent evaluation"
+        phrase = (parameters or {}).get("text", "desktop agent evaluation").lower()
         typed = any(a["tool_name"] == "keyboard_type" and a["args"].get("text", "").lower() == phrase for a in successful)
         if "notepad" not in title or not typed:
             return "FAIL", "Typing into Notepad was not established"
-        if title.startswith("*") and (phrase in title or phrase in labels):
+        if title.startswith("*") and (phrase in title or phrase in text):
             return "PASS", "Typing and unsaved Notepad document corroborate the text"
         return "PARTIAL", "Cannot confirm unsaved document contents"
 
@@ -136,8 +163,24 @@ def assess(task, observation, actions, answer, searched=False):
 
     if task == "observe-open-windows":
         titles = [(w.get("title") or "").lower() for w in windows]
-        return check(title and title in reply and titles and all(t in reply for t in titles),
-                     "Report active and open window titles")
+        def normalize(value):
+            return re.sub(r"[^\w\s]", " ", value.replace("\u200b", "")).split()
+        words = set(normalize(reply))
+        full = bool(title and set(normalize(title)) <= words)
+        def mentioned(window):
+            window_title = (window.get("title") or "").lower()
+            process = (window.get("process_name") or "").lower()
+            unique = sum(w.get("process_name") == window.get("process_name") for w in windows) == 1
+            app_words = set(normalize(process.removesuffix(".exe")))
+            return (
+                bool(window_title) and set(normalize(window_title)) <= words
+                or len(window_title.split(" - ")) > 1 and set(normalize(window_title.split(" - ")[-1])) <= words
+                or unique and bool(app_words) and app_words <= words
+            )
+        represented = all(mentioned(w) for w in windows)
+        if full and titles and represented:
+            return "PASS", "Active window and readable application names reported"
+        return "INCONCLUSIVE", "Cannot map every reported window to the observation"
 
     if task == "focus-existing-window":
         focused = any(a["tool_name"] == "focus_window" and

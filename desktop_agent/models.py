@@ -84,6 +84,7 @@ class DesktopTask(BaseModel):
 
 
 class Milestone(BaseModel):
+    requires_action: bool = False
     milestone_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     description: str
     completion_condition: str
@@ -117,6 +118,7 @@ class ElementRef(BaseModel):
 
 
 class UIElement(BaseModel):
+    value: Optional[str] = None
     ref: ElementRef
     is_enabled: bool = True
     is_focused: bool = False
@@ -124,6 +126,7 @@ class UIElement(BaseModel):
 
 
 class UIState(BaseModel):
+    truncated: bool = False
     active_window: Optional[WindowRef] = None
     windows: List[WindowRef] = Field(default_factory=list)
     focused_element: Optional[ElementRef] = None
@@ -173,6 +176,7 @@ class HumanInterventionState(BaseModel):
 
 
 class DesktopAgentState(BaseModel):
+    initial_observation: Optional[Observation] = None
     answer: Optional[str] = None
     verification_evidence: Optional[str] = None
     verification_feedback: Optional[str] = None

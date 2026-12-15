@@ -23,6 +23,9 @@ Expected outcome: {task.expected_outcome}
 Constraints: {task.constraints}
 Instructions: {task.instructions}
 Use one milestone for a simple task. Add only meaningful intermediate outcomes.
+Set requires_action=true for explicit actions such as typing, calculating,
+inspecting processes or monitoring an interval. Existing state cannot prove those
+actions occurred in this run. Use false for observation and desired-state goals.
 Preserve required actions, timing and constraints. Otherwise accept direct tool
 results without requiring a particular interface. A supported negative finding
 can answer a question. Describe observable evidence for each outcome."""
@@ -33,7 +36,7 @@ can answer a question. Describe observable evidence for each outcome."""
 You are planning a desktop task.
 
 {LocalPlanner.requirements(task)}
-Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
+Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "...", "requires_action": false}}]}}
 """
         last_error = None
         for attempt in range(2):
@@ -87,7 +90,7 @@ Reason for replanning: {reason}
 Completed milestones: {satisfied}
 
 Produce a revised list of milestones to complete the remaining objective.
-Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "..."}}]}}
+Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "...", "requires_action": false}}]}}
 """
         try:
             response_raw = LLMEngine.call(replan_prompt)

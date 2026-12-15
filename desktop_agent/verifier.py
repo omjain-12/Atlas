@@ -1,4 +1,5 @@
 import json
+import os
 from typing import Tuple
 from .context import ContextManager
 
@@ -55,6 +56,8 @@ observation proves the condition. Otherwise answer {{"milestone_satisfied": fals
             return
 
         for milestone in state.trajectory.milestones:
+            if milestone.requires_action:
+                break
             if milestone.status != MilestoneStatus.PENDING:
                 continue
             satisfied, evidence = MilestoneEvaluator.is_satisfied(
@@ -75,6 +78,12 @@ class VerificationManager:
             return
 
         task = state.task
+        initial = ContextManager.format_observation(state.initial_observation)
+        actions = [
+            {"id": r.tool_call.call_id, "tool": r.tool_call.tool_name,
+             "arguments": r.tool_call.arguments, "status": r.tool_result.status.value}
+            for r in state.action_history
+        ]
         prompt = f"""Verify the original objective against recorded facts.
 Objective: {task.objective}
 Expected outcome: {task.expected_outcome}
@@ -86,17 +95,38 @@ Ignore unnecessary plan steps. Reject unsupported claims or missing required act
 For a question, accept a supported negative observation even if the tool failed.
 Distinguish absence from a lookup error. Require actual monitoring for timed requests.
 A single snapshot cannot establish an interval. Never infer installation from visibility.
-If proven, return {{"task_complete":true,"answer":"complete answer for the user","evidence":"specific observed facts"}}.
+Explicit actions (type, calculate, inspect processes, wait) require matching actions
+in THIS run and resulting observations. Pre-existing results do not prove execution.
+Existing state can satisfy desired-state requests.
+Action ledger: {json.dumps(actions)}
+Initial state: {initial}
+If proven, return {{"task_complete":true,"answer":"complete answer for the user","evidence":"specific observed facts","action_ids":["matching action IDs from the ledger"]}}.
+For action goals cite the actions that actually performed the request. Focus and
+screenshots alone cannot prove typing or calculation. For observation goals use [].
 Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs checking"}}.
 
 {ContextManager.format_observation(state.current_observation)}
 {ContextManager.format_evidence(state)}
 """
         state.llm_calls += 1
-        decision = LLMEngine.decide(prompt)
+        image_path = None
+        if state.action_history and os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
+            last = state.action_history[-1]
+            if last.tool_call.tool_name == "get_screenshot" and last.tool_result.success:
+                image_path = last.tool_result.output
+        decision = LLMEngine.decide(prompt, image_path) if image_path else LLMEngine.decide(prompt)
         answer = (decision.answer or "").strip()
         evidence = (decision.evidence or "").strip()
         verified = bool(decision.type == LLMResponseType.TASK_COMPLETE and answer and evidence)
+        valid_ids = {
+            r.tool_call.call_id for r in state.action_history
+            if r.tool_result.success or r.tool_result.status.value in ("TIMED_OUT", "NOT_FOUND", "UNVERIFIED")
+        }
+        if any(m.requires_action for m in state.trajectory.milestones) and (
+            not decision.action_ids or not set(decision.action_ids) <= valid_ids
+        ):
+            verified = False
+            evidence = "Perform the requested action and cite its recorded action ID."
         record_event("TASK", "objective_checked", verified=verified, answer=answer, evidence=evidence)
         milestones = state.trajectory.milestones
         if verified:

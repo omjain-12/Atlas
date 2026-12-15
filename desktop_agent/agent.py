@@ -70,6 +70,7 @@ class TaskManager:
                 objective=task.objective,
                 constraints=task.constraints,
                 instructions=task.instructions,
+                context=task.context,
             )
 
             try:
@@ -84,6 +85,7 @@ class TaskManager:
 
                 observation_manager = ObservationManager()
                 state.current_observation = observation_manager.acquire()
+                state.initial_observation = state.current_observation
                 MilestoneEvaluator.scan_and_skip_satisfied_milestones(state)
                 recorder.emit(
                     "OBSERVATION",

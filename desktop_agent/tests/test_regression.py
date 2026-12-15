@@ -1,5 +1,8 @@
 import json
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +18,143 @@ from desktop_agent.tools.system import SystemTools
 from desktop_agent.evaluation.evaluator import assess, evaluate_trace
 from desktop_agent.executor import ExecutionController
 from desktop_agent.models import Observation, ObservationScope
+from desktop_agent.models import ToolCall, ToolResult, WindowRef
+from desktop_agent.tools.sync import SyncTools
+from desktop_agent.tools.registry import ToolRegistry
+from desktop_agent.tools.application import ApplicationTools
+
+
+class ReliabilityTests(unittest.TestCase):
+    def test_explicit_action_cannot_complete_without_execution(self):
+        state = DesktopAgentState(
+            task=DesktopTask(objective="Type hello"),
+            trajectory=LocalTrajectory(objective="Type", milestones=[
+                Milestone(description="Text", completion_condition="hello", requires_action=True)
+            ]),
+            status=AgentStatus.EXECUTING,
+        )
+        with patch.object(LLMEngine, "call", return_value=json.dumps({
+            "task_complete": True, "answer": "Done", "evidence": "Old title"
+        })):
+            VerificationManager.check_completion(state)
+        self.assertEqual(state.status, AgentStatus.EXECUTING)
+        self.assertIsNone(state.answer)
+
+    def test_unique_notepad_inputs(self):
+        from desktop_agent.evaluation.tasks import TASKS_BY_ID
+        task = TASKS_BY_ID["notepad-type-without-saving"]
+        first, second = task.build(), task.build()
+        self.assertNotEqual(first.context["text"], second.context["text"])
+        self.assertIn(first.context["text"], first.objective)
+
+    def test_tree_reads_nested_values_and_limits_nodes(self):
+        from desktop_agent.tools.observation import ObservationTools
+        leaf = MagicMock()
+        leaf.Name = "Alarm time"
+        leaf.ControlTypeName = "EditControl"
+        leaf.AutomationId = "time"
+        leaf.IsEnabled = True
+        leaf.HasKeyboardFocus = False
+        leaf.GetValuePattern.return_value.Value = "9:00 PM"
+        leaf.GetChildren.return_value = []
+        root = MagicMock()
+        root.GetChildren.return_value = [leaf, leaf]
+        with patch("desktop_agent.tools.observation.auto.GetForegroundControl", return_value=root), patch(
+            "desktop_agent.tools.observation.describe_window", return_value=WindowRef(title="Clock")
+        ), patch.object(ObservationTools, "list_all_windows", return_value=[]):
+            tree = ObservationTools().get_ui_tree(max_nodes=1)
+        self.assertEqual(tree.tree[0].value, "9:00 PM")
+        self.assertTrue(tree.truncated)
+
+    def test_invalid_wait_is_not_timeout(self):
+        result = ToolRegistry().execute(ToolCall(tool_name="wait_until", arguments={
+            "condition_type": "window_visible", "target": {"title": "missing"}, "timeout": 0,
+        }))
+        self.assertEqual(result.status.value, "FAILED")
+        self.assertEqual(result.error.type.value, "VALIDATION_ERROR")
+
+    def test_disappearance_does_not_accept_presence(self):
+        with patch("desktop_agent.tools.sync.resolve_window", return_value=object()):
+            self.assertFalse(SyncTools().wait_until("window_disappears", {"title": "x"}, 0))
+            self.assertTrue(SyncTools().wait_until("window_appears", {"title": "x"}, 0))
+
+    def test_lookup_exception_is_not_timeout(self):
+        with patch("desktop_agent.tools.sync.resolve_window", side_effect=RuntimeError("UI unavailable")):
+            result = ToolRegistry().execute(ToolCall(tool_name="wait_until", arguments={
+                "condition_type": "window_appears", "target": {"title": "x"}, "timeout": 0,
+            }))
+        self.assertEqual(result.status.value, "FAILED")
+
+    def test_enumeration_error_is_not_absence(self):
+        with patch("desktop_agent.tools.references.auto.GetRootControl", side_effect=RuntimeError("unavailable")):
+            result = ToolRegistry().execute(ToolCall(tool_name="wait_until", arguments={
+                "condition_type": "window_disappears", "target": {"title": "x"}, "timeout": 0,
+            }))
+        self.assertEqual(result.status.value, "FAILED")
+
+    def test_browser_title_cannot_match_application(self):
+        windows = [WindowRef(title="Calculator", process_name="msedge.exe")]
+        with patch("desktop_agent.tools.observation.ObservationTools.list_all_windows", return_value=windows):
+            self.assertIsNone(ApplicationTools._find_window("Calculator"))
+
+    def test_unknown_application_never_uses_shell(self):
+        with patch("desktop_agent.tools.application.shutil.which", return_value=None), patch(
+            "desktop_agent.tools.application.os.path.isfile", return_value=False
+        ), patch("desktop_agent.tools.application.subprocess.Popen") as popen:
+            self.assertFalse(ApplicationTools().launch_application("Missing App"))
+            popen.assert_not_called()
+
+    def test_fallback_runs_after_direct_failure(self):
+        app = ApplicationTools()
+        with patch.object(app, "_find_window", return_value=None), patch.object(
+            app, "launch_application", return_value=False
+        ), patch.object(app, "find_applications", return_value=[{"Name": "Calculator", "AppID": "known!App"}]), patch.object(
+            app, "_wait_for_window", return_value=True
+        ), patch("desktop_agent.tools.application.subprocess.Popen") as launch:
+            self.assertTrue(app.open_application("Calculator").success)
+            self.assertFalse(launch.call_args.kwargs["shell"])
+
+    def test_batch_stops_after_failure(self):
+        state = DesktopAgentState(task=DesktopTask(objective="Type"), status=AgentStatus.EXECUTING)
+        state.current_observation = Observation(scope=ObservationScope.UI_TREE)
+        calls = [ToolCall(tool_name="keyboard_type", arguments={"text": c}) for c in ("a", "b")]
+        with patch("desktop_agent.executor.ToolExecutor.execute", return_value=ToolResult(success=False)) as execute:
+            ExecutionController._execute_calls(state, MagicMock(), Milestone(description="type", completion_condition="text"), calls, "type")
+        self.assertEqual(execute.call_count, 1)
+
+    def test_failed_action_id_cannot_verify_completion(self):
+        from desktop_agent.models import ActionRecord, ToolStatus
+        step = Milestone(description="Type", completion_condition="hello", requires_action=True)
+        observation = Observation(scope=ObservationScope.UI_TREE)
+        call = ToolCall(tool_name="keyboard_type", arguments={"text": "hello"})
+        state = DesktopAgentState(
+            task=DesktopTask(objective="Type hello"),
+            trajectory=LocalTrajectory(objective="Type", milestones=[step]),
+            status=AgentStatus.EXECUTING,
+            action_history=[ActionRecord(
+                milestone_id=step.milestone_id, observation=observation, llm_intent="type",
+                tool_call=call, tool_result=ToolResult(success=False, status=ToolStatus.FAILED),
+            )],
+        )
+        with patch.object(LLMEngine, "call", return_value=json.dumps({
+            "task_complete": True, "answer": "Done", "evidence": "Typed", "action_ids": [call.call_id]
+        })):
+            VerificationManager.check_completion(state)
+        self.assertIsNone(state.answer)
+
+    def test_vision_attaches_image_and_selects_configured_model(self):
+        client = MagicMock()
+        client.chat.completions.create.return_value.choices[0].message.content = "{}"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "screen.png"
+            image.write_bytes(b"image")
+            with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": "vision-model"}), patch.object(
+                LLMEngine, "get_client", return_value=client
+            ):
+                LLMEngine.call("inspect", str(image))
+        sent = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(sent["model"], "vision-model")
+        self.assertEqual(sent["messages"][0]["content"][1]["type"], "image_url")
 
 
 class EvaluationTests(unittest.TestCase):
@@ -26,6 +166,13 @@ class EvaluationTests(unittest.TestCase):
         obs = {"active_window": {"title": "Calculator"}}
         self.assertEqual(assess("calculator-search-fallback", obs, [], "")[0], "INCONCLUSIVE")
         self.assertEqual(assess("calculator-search-fallback", obs, [], "", True)[0], "PASS")
+
+    def test_window_report_accepts_unique_application_name(self):
+        window = {"title": "Atlas - Antigravity IDE - trace_viewer.py", "process_name": "Antigravity IDE.exe"}
+        active = {"title": "Editor"}
+        obs = {"active_window": active, "windows": [window, active]}
+        answer = "Active window Editor. Open windows Editor and Antigravity IDE."
+        self.assertEqual(assess("observe-open-windows", obs, [], answer)[0], "PASS")
 
     def test_model_answer_must_match_source(self):
         read = dict(success=True, tool_name="read_file", args={"path": "desktop_agent/models.py"},

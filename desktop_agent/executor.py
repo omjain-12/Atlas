@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from time import monotonic
+import os
 
 from .models import (
     ActionRecord,
@@ -86,7 +87,15 @@ class ExecutionController:
                 continue
 
             context_prompt = ContextManager.build(state, ToolExecutor.registry)
-            response = LLMEngine.decide(context_prompt)
+            image_path = None
+            if state.action_history:
+                last = state.action_history[-1]
+                if last.tool_call.tool_name == "get_screenshot" and last.tool_result.success:
+                    if os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
+                        image_path = last.tool_result.output
+                    else:
+                        context_prompt += "\nVision is unavailable. Screenshots return paths only. Use UI tools or report the limitation."
+            response = LLMEngine.decide(context_prompt, image_path) if image_path else LLMEngine.decide(context_prompt)
             state.llm_calls += 1
 
             if response.type == LLMResponseType.TOOL_CALL:
@@ -153,12 +162,30 @@ class ExecutionController:
 
     @staticmethod
     def _execute_calls(state, obs_manager, milestone, tool_calls, intent):
+        if len(tool_calls) > 1 and any(
+            c.tool_name not in {"click_element", "keyboard_type", "keyboard_shortcut", "mouse_scroll", "type_in_element"}
+            for c in tool_calls
+        ):
+            state.verification_feedback = "Batch only input actions. Use a single call for other tools."
+            return
         initial_window = (
             state.current_observation.active_window.hwnd
             if state.current_observation and state.current_observation.active_window
             else None
         )
         for tool_call in tool_calls:
+            if (
+                tool_call.tool_name == "get_screenshot"
+                and not os.environ.get("DESKTOP_AGENT_VISION_MODEL")
+                and state.action_history
+                and state.action_history[-1].tool_call.tool_name == "get_screenshot"
+            ):
+                state.verification_feedback = "Repeated screenshots provide no visual evidence without DESKTOP_AGENT_VISION_MODEL. Use UI tools or report the limitation."
+                return
+            elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
+            if elapsed >= state.task.budget.max_time_seconds:
+                ExecutionController._fail(state, "time_budget_exhausted")
+                return
             if state.total_actions >= state.task.budget.max_actions:
                 ExecutionController._fail(state, "action_budget_exhausted")
                 return
@@ -200,6 +227,7 @@ class ExecutionController:
                     )
                     RecoveryManager.attempt_recovery(state, "Repeated tool failures")
                     return
+                return
             else:
                 state.consecutive_failures = 0
 

@@ -1,40 +1,41 @@
 import time
+from typing import Dict, Literal
 import uiautomation as auto
-from typing import Dict
 from .references import coerce_window_ref, normalize_element_locator, resolve_window
 
 
 class SyncTools:
     def wait_for_time(self, milliseconds: int) -> bool:
-        time.sleep(milliseconds / 1000.0)
+        if milliseconds < 0:
+            raise ValueError("milliseconds must be nonnegative")
+        time.sleep(milliseconds / 1000)
         return True
 
-    def wait_until(self, condition_type: str, target: Dict, timeout: int = 10) -> bool:
-        try:
-            if "window" in condition_type:
-                reference = coerce_window_ref(target)
-                start_time = time.time()
-                while time.time() - start_time < timeout:
-                    exists = resolve_window(reference) is not None
-                    if condition_type.endswith("appears") and exists:
-                        return True
-                    if condition_type.endswith("disappears") and not exists:
-                        return True
-                    time.sleep(0.5)
+    def wait_until(
+        self,
+        condition_type: Literal["window_appears", "window_disappears", "element_appears", "element_disappears"],
+        target: Dict,
+        timeout: float = 10,
+    ) -> bool:
+        conditions = {
+            "window_appears": (True, True), "window_disappears": (True, False),
+            "element_appears": (False, True), "element_disappears": (False, False),
+        }
+        if condition_type not in conditions or timeout < 0:
+            raise ValueError("Use a supported condition and a nonnegative timeout")
+        window, wanted = conditions[condition_type]
+        if window:
+            reference = coerce_window_ref(target)
+            exists = lambda: resolve_window(reference, strict=True) is not None
+        else:
+            parent, locator = normalize_element_locator(target)
+            control = auto.Control(searchFromControl=parent, **locator)
+            exists = lambda: control.Exists(0, 0)
+        deadline = time.monotonic() + timeout
+        while True:
+            if exists() == wanted:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return False
-            else:
-                parent, locator = normalize_element_locator(target)
-                ctrl = auto.Control(searchFromControl=parent, **locator)
-
-            if condition_type.endswith("appears"):
-                return ctrl.Exists(timeout, 0.5)
-            elif condition_type.endswith("disappears"):
-                start_time = time.time()
-                while time.time() - start_time < timeout:
-                    if not ctrl.Exists(0, 0):
-                        return True
-                    time.sleep(0.5)
-                return False
-            return False
-        except Exception:
-            return False
+            time.sleep(min(0.1, remaining))

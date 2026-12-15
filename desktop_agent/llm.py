@@ -1,5 +1,7 @@
 import os
 import json
+import base64
+from pathlib import Path
 from typing import List, Optional
 from enum import Enum
 from pydantic import BaseModel, Field
@@ -23,6 +25,7 @@ class LLMResponseType(str, Enum):
 
 
 class LLMResponse(BaseModel):
+    action_ids: List[str] = Field(default_factory=list)
     type: LLMResponseType
     raw: Optional[str] = None
     tool_call: Optional[ToolCall] = None
@@ -46,9 +49,9 @@ class LLMEngine:
         return cls._client
 
     @classmethod
-    def decide(cls, context: str) -> LLMResponse:
+    def decide(cls, context: str, image_path: Optional[str] = None) -> LLMResponse:
         try:
-            raw = cls.call(context)
+            raw = cls.call(context, image_path) if image_path else cls.call(context)
             response = cls.parse_response(raw)
             record_event(
                 "LLM",
@@ -103,6 +106,7 @@ class LLMEngine:
             elif data.get("task_complete") is True:
                 return LLMResponse(
                     type=LLMResponseType.TASK_COMPLETE,
+                    action_ids=data.get("action_ids", []),
                     answer=data.get("answer", ""),
                     evidence=data.get("evidence", ""),
                 )
@@ -112,20 +116,30 @@ class LLMEngine:
                 )
             else:
                 return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw)
-        except json.JSONDecodeError:
+        except (ValueError, TypeError, KeyError):
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw)
 
     @classmethod
-    def call(cls, prompt: str) -> str:
+    def call(cls, prompt: str, image_path: Optional[str] = None) -> str:
         model_name = os.environ.get("EXECUTION_MODELS_FULL", "qwen.qwen3-235b-a22b-2507").split(",")[0].strip()
         if model_name.startswith("openai/"):
             model_name = model_name[7:]
+        content = prompt
+        if image_path:
+            model_name = os.environ.get("DESKTOP_AGENT_VISION_MODEL", "")
+            if not model_name:
+                raise ValueError("Set DESKTOP_AGENT_VISION_MODEL to use screenshots")
+            encoded = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+            content = [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+            ]
 
-        record_event("LLM", "request_started", model=model_name, prompt=prompt)
+        record_event("LLM", "request_started", model=model_name, prompt=prompt, image_path=image_path)
         try:
             response = cls.get_client().chat.completions.create(
                 model=model_name,
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": content}],
                 response_format={"type": "json_object"},
             )
             raw = response.choices[0].message.content

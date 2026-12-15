@@ -85,6 +85,7 @@ class ObservationManager:
                     element.ref.automation_id,
                     element.is_enabled,
                     element.is_focused,
+                    element.value,
                 )
                 for element in tree
                 if element.ref.name or element.ref.automation_id
