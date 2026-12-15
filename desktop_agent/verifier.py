@@ -109,11 +109,11 @@ Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs chec
 {ContextManager.format_evidence(state)}
 """
         state.llm_calls += 1
-        image_path = None
-        if state.action_history and os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
-            last = state.action_history[-1]
-            if last.tool_call.tool_name == "get_screenshot" and last.tool_result.success:
-                image_path = last.tool_result.output
+        image_path = (
+            state.current_observation.screenshot_path
+            if state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
+            else None
+        )
         decision = LLMEngine.decide(prompt, image_path) if image_path else LLMEngine.decide(prompt)
         answer = (decision.answer or "").strip()
         evidence = (decision.evidence or "").strip()

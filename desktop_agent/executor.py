@@ -87,14 +87,13 @@ class ExecutionController:
                 continue
 
             context_prompt = ContextManager.build(state, ToolExecutor.registry)
-            image_path = None
-            if state.action_history:
-                last = state.action_history[-1]
-                if last.tool_call.tool_name == "get_screenshot" and last.tool_result.success:
-                    if os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
-                        image_path = last.tool_result.output
-                    else:
-                        context_prompt += "\nVision is unavailable. Screenshots return paths only. Use UI tools or report the limitation."
+            image_path = (
+                state.current_observation.screenshot_path
+                if state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
+                else None
+            )
+            if image_path:
+                state.vision_active = True
             response = LLMEngine.decide(context_prompt, image_path) if image_path else LLMEngine.decide(context_prompt)
             state.llm_calls += 1
 
@@ -191,6 +190,8 @@ class ExecutionController:
                 return
 
             result = ToolExecutor.execute(tool_call)
+            if tool_call.tool_name == "get_screenshot" and result.success:
+                state.vision_active = bool(os.environ.get("DESKTOP_AGENT_VISION_MODEL"))
             state.action_history.append(
                 ActionRecord(
                     milestone_id=milestone.milestone_id,
@@ -232,7 +233,7 @@ class ExecutionController:
                 state.consecutive_failures = 0
 
             if len(tool_calls) > 1 and tool_call is not tool_calls[-1]:
-                obs_manager.refresh_if_stale(state, ObservationScope.UI_TREE)
+                obs_manager.refresh_if_stale(state, obs_manager.determine_required_scope(state))
                 current_window = (
                     state.current_observation.active_window.hwnd
                     if state.current_observation and state.current_observation.active_window

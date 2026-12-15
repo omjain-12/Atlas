@@ -1,4 +1,7 @@
 from typing import Optional
+import os
+import hashlib
+from pathlib import Path
 from .models import Observation, ObservationScope, DesktopAgentState, WindowRef, UIState
 
 from .tools.observation import ObservationTools
@@ -76,7 +79,14 @@ class ObservationManager:
             return ()
         active = observation.active_window
         tree = observation.ui_tree.tree if observation.ui_tree else []
+        image_digest = None
+        if observation.screenshot_path:
+            try:
+                image_digest = hashlib.sha256(Path(observation.screenshot_path).read_bytes()).hexdigest()
+            except OSError:
+                pass
         return (
+            image_digest,
             active.hwnd if active else None,
             active.title if active else None,
             tuple(
@@ -93,6 +103,8 @@ class ObservationManager:
         )
 
     def determine_required_scope(self, state: DesktopAgentState) -> ObservationScope:
+        if state.vision_active and os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
+            return ObservationScope.SCREENSHOT
         if not state.trajectory:
             return ObservationScope.UI_TREE
 

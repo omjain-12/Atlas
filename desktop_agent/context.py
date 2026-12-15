@@ -134,6 +134,10 @@ Prefer task_complete when evidence answers the original request. Respect explici
 actions and timing. A failed lookup can answer a question about visibility.
 Existing results do not prove you typed, calculated, inspected processes or waited
 in this run. Perform requested actions and verify their effects.
+When UI controls are missing and vision is available, call get_screenshot.
+In visual mode a fresh full-desktop image accompanies subsequent decisions.
+Use image pixel coordinates for mouse_click only when the target is clearly
+visible. Prefer observed element references. Reobserve after navigation.
 Report only what was observed. Otherwise gather the missing evidence.
 """
 

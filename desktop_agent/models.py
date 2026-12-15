@@ -176,6 +176,7 @@ class HumanInterventionState(BaseModel):
 
 
 class DesktopAgentState(BaseModel):
+    vision_active: bool = False
     initial_observation: Optional[Observation] = None
     answer: Optional[str] = None
     verification_evidence: Optional[str] = None

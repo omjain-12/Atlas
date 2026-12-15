@@ -25,6 +25,46 @@ from desktop_agent.tools.application import ApplicationTools
 
 
 class ReliabilityTests(unittest.TestCase):
+    def test_visual_mode_requests_fresh_screenshot(self):
+        from desktop_agent.observer import ObservationManager
+        state = DesktopAgentState(task=DesktopTask(objective="Inspect"), vision_active=True)
+        with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": "vision-model"}):
+            self.assertEqual(ObservationManager().determine_required_scope(state), ObservationScope.SCREENSHOT)
+        with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": ""}):
+            self.assertEqual(ObservationManager().determine_required_scope(state), ObservationScope.UI_TREE)
+
+    def test_verifier_uses_current_image_after_click(self):
+        from desktop_agent.models import ActionRecord
+        step = Milestone(description="Inspect", completion_condition="Visible")
+        current = Observation(scope=ObservationScope.SCREENSHOT, screenshot_path="new.png")
+        state = DesktopAgentState(
+            task=DesktopTask(objective="Inspect"),
+            trajectory=LocalTrajectory(objective="Inspect", milestones=[step]),
+            current_observation=current,
+            action_history=[ActionRecord(
+                milestone_id=step.milestone_id, observation=current, llm_intent="click",
+                tool_call=ToolCall(tool_name="mouse_click", arguments={"x": 1, "y": 1}),
+                tool_result=ToolResult(success=True),
+            )],
+        )
+        with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": "vision-model"}), patch.object(
+            LLMEngine, "call", return_value='{"milestone_satisfied": false, "evidence": "Keep looking"}'
+        ) as call:
+            VerificationManager.check_completion(state)
+        self.assertEqual(call.call_args.args[1], "new.png")
+
+    def test_visual_progress_detects_image_changes(self):
+        from desktop_agent.observer import ObservationManager
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = Path(directory) / "a.png", Path(directory) / "b.png"
+            first.write_bytes(b"same")
+            second.write_bytes(b"same")
+            a = Observation(scope=ObservationScope.SCREENSHOT, screenshot_path=str(first))
+            b = Observation(scope=ObservationScope.SCREENSHOT, screenshot_path=str(second))
+            self.assertEqual(ObservationManager.fingerprint(a), ObservationManager.fingerprint(b))
+            second.write_bytes(b"changed")
+            self.assertNotEqual(ObservationManager.fingerprint(a), ObservationManager.fingerprint(b))
+
     def test_explicit_action_cannot_complete_without_execution(self):
         state = DesktopAgentState(
             task=DesktopTask(objective="Type hello"),
