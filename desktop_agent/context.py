@@ -217,18 +217,40 @@ After verification rejects completion, address its feedback before retrying.
                 for element in obs.ui_tree.tree
                 if element.ref.name or element.ref.automation_id or element.value
             ]
-            for element in visible_elements[:80]:
-                name = element.ref.name or ""
-                ctype = element.ref.control_type or ""
-                automation_id = element.ref.automation_id or ""
-                focused = "(focused)" if element.is_focused else ""
-                enabled = "enabled" if element.is_enabled else "disabled"
-                res += (
-                    f" - {ctype} '{name}' automation_id='{automation_id}' "
-                    f"{enabled} {focused} value={element.value!r}\n"
-                )
-            if len(visible_elements) > 80:
-                res += f" - ... {len(visible_elements) - 80} more named elements\n"
+            if os.environ.get("DESKTOP_AGENT_UI_FORMAT") == "legacy":
+                for element in visible_elements[:80]:
+                    name = element.ref.name or ""
+                    ctype = element.ref.control_type or ""
+                    automation_id = element.ref.automation_id or ""
+                    focused = "(focused)" if element.is_focused else ""
+                    enabled = "enabled" if element.is_enabled else "disabled"
+                    res += (
+                        f" - {ctype} '{name}' automation_id='{automation_id}' "
+                        f"{enabled} {focused} value={element.value!r}\n"
+                    )
+                omitted = max(0, len(visible_elements) - 80)
+            else:
+                remaining = 6000
+                omitted = 0
+                for index, element in enumerate(visible_elements):
+                    ref = element.ref
+                    parts = [ref.control_type or "", repr(ref.name or "")]
+                    if ref.automation_id:
+                        parts.append(f"automation_id={ref.automation_id!r}")
+                    if element.is_focused:
+                        parts.append("focused")
+                    if not element.is_enabled:
+                        parts.append("disabled")
+                    if element.value is not None:
+                        parts.append(f"value={element.value!r}")
+                    row = " - " + " ".join(parts) + "\n"
+                    if len(row) > remaining:
+                        omitted = len(visible_elements) - index
+                        break
+                    res += row
+                    remaining -= len(row)
+            if omitted:
+                res += f" - ... {omitted} more named elements\n"
             if obs.ui_tree.truncated:
                 res += "UI traversal was truncated. Request a deeper tree if needed.\n"
         return res
