@@ -24,6 +24,7 @@ from desktop_agent.tools.registry import ToolRegistry
 from desktop_agent.tools.application import ApplicationTools
 from desktop_agent.observer import ObservationManager
 from desktop_agent.models import ActionRecord
+from desktop_agent.recovery import LoopGuard
 
 
 class VerificationRegressionTests(unittest.TestCase):
@@ -45,6 +46,7 @@ class VerificationRegressionTests(unittest.TestCase):
             initial_observation=self.observation,
             status=AgentStatus.EXECUTING,
         )
+
 
     def verify(self, response):
         with patch.object(LLMEngine, "call", return_value=json.dumps(response)) as call:
@@ -465,3 +467,49 @@ class CompletionTests(unittest.TestCase):
             trajectory = LocalPlanner.create_trajectory(self.state.task)
         self.assertEqual(len(trajectory.milestones), 1)
         self.assertIn("Monitor for three seconds", call.call_args.args[0])
+
+
+class LoopGuardRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.state = DesktopAgentState(
+            task=DesktopTask(objective="Search for files"),
+            current_observation=Observation(scope=ObservationScope.UI_TREE),
+            no_progress_steps=2,
+            total_actions=3,
+        )
+        self.manager = ObservationManager()
+        self.manager.current_observation = self.state.current_observation
+        self.manager.is_stale = True
+
+    def test_new_system_output_counts_as_progress_without_ui_change(self):
+        call = ToolCall(tool_name="run_powershell", arguments={"command": "search-a"})
+        result = ToolResult(success=True, output="found folder A")
+        LoopGuard.record_tool_progress(self.state, call, result)
+        with patch.object(self.manager, "acquire", return_value=self.state.current_observation):
+            self.manager.refresh_if_stale(self.state)
+        self.assertEqual(self.state.no_progress_steps, 0)
+        self.assertFalse(self.state.tool_progress)
+        self.assertIsNone(LoopGuard.detect_no_progress(self.state))
+
+    def test_repeated_system_result_counts_as_no_progress(self):
+        call = ToolCall(tool_name="run_powershell", arguments={"command": "search-a"})
+        result = ToolResult(success=True, output="no matches")
+        LoopGuard.record_tool_progress(self.state, call, result)
+        with patch.object(self.manager, "acquire", return_value=self.state.current_observation):
+            self.manager.refresh_if_stale(self.state)
+        self.state.no_progress_steps = 3
+        LoopGuard.record_tool_progress(self.state, call, result)
+        self.assertFalse(self.state.tool_progress)
+        self.assertEqual(
+            LoopGuard.detect_no_progress(self.state),
+            "No new desktop state or tool evidence after repeated actions",
+        )
+
+    def test_different_system_commands_reset_stagnation(self):
+        for command in ("search-desktop", "search-pictures", "search-downloads"):
+            call = ToolCall(tool_name="run_powershell", arguments={"command": command})
+            LoopGuard.record_tool_progress(
+                self.state, call, ToolResult(success=True, output="no matches")
+            )
+            self.assertTrue(self.state.tool_progress)
+            self.state.no_progress_steps = 3

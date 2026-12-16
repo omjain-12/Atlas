@@ -189,6 +189,7 @@ class ExecutionController:
                 return
 
             result = ToolExecutor.execute(tool_call)
+            LoopGuard.record_tool_progress(state, tool_call, result)
             if tool_call.tool_name == "get_screenshot" and tool_call.arguments.get("analyze") is True and result.success:
                 state.vision_active = bool(os.environ.get("DESKTOP_AGENT_VISION_MODEL"))
             state.action_history.append(

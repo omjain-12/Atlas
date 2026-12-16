@@ -1,6 +1,8 @@
 from typing import List, Optional
+import hashlib
+import json
 
-from .models import ActionRecord, AgentStatus, DesktopAgentState
+from .models import ActionRecord, AgentStatus, DesktopAgentState, ToolCall, ToolResult
 from .planner import LocalPlanner
 from .tracer import record_event
 
@@ -26,8 +28,27 @@ class LoopGuard:
     @staticmethod
     def detect_no_progress(state: DesktopAgentState) -> Optional[str]:
         if state.total_actions >= 3 and state.no_progress_steps >= 3:
-            return "No observable progress after repeated actions"
+            return "No new desktop state or tool evidence after repeated actions"
         return None
+
+    @staticmethod
+    def record_tool_progress(
+        state: DesktopAgentState, tool_call: ToolCall, result: ToolResult
+    ) -> None:
+        if not result.success:
+            state.tool_progress = False
+            return
+        payload = {
+            "tool": tool_call.tool_name,
+            "arguments": tool_call.arguments,
+            "status": result.status.value,
+            "output": result.output,
+        }
+        signature = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        state.tool_progress = signature != state.last_tool_progress_signature
+        state.last_tool_progress_signature = signature
 
 
 class RecoveryManager:

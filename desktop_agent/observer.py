@@ -62,7 +62,10 @@ class ObservationManager:
     ):
         if self.is_stale:
             obs = self.acquire(scope)
-            if self.current_observation and self.fingerprint(self.current_observation) == self.fingerprint(obs):
+            if state.tool_progress:
+                state.no_progress_steps = 0
+                state.tool_progress = False
+            elif self.current_observation and self.fingerprint(self.current_observation) == self.fingerprint(obs):
                 state.no_progress_steps += 1
             else:
                 state.no_progress_steps = 0
