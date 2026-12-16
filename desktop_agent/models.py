@@ -181,6 +181,8 @@ class DesktopAgentState(BaseModel):
     answer: Optional[str] = None
     verification_evidence: Optional[str] = None
     verification_feedback: Optional[str] = None
+    verification_failures: int = 0
+    verification_action_count: int = -1
     task: DesktopTask
     status: AgentStatus = AgentStatus.INITIALIZING
     trajectory: Optional[LocalTrajectory] = None

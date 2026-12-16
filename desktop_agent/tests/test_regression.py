@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from desktop_agent.agent import ResultManager
-from desktop_agent.llm import LLMEngine
+from desktop_agent.llm import LLMEngine, LLMResponseType
 from desktop_agent.models import (
     AgentStatus, DesktopAgentState, DesktopTask, LocalTrajectory, Milestone, MilestoneStatus,
 )
@@ -22,6 +22,158 @@ from desktop_agent.models import ToolCall, ToolResult, WindowRef
 from desktop_agent.tools.sync import SyncTools
 from desktop_agent.tools.registry import ToolRegistry
 from desktop_agent.tools.application import ApplicationTools
+from desktop_agent.observer import ObservationManager
+from desktop_agent.models import ActionRecord
+
+
+class VerificationRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.observation = Observation(
+            scope=ObservationScope.UI_TREE,
+            active_window=WindowRef(title="Visual Studio Code", process_name="Code.exe", process_id=4704),
+            windows=[WindowRef(title="Visual Studio Code", process_name="Code.exe", process_id=4704)],
+        )
+        self.step = Milestone(
+            description="Inspect the desktop and report open windows",
+            completion_condition="Report current windows",
+            requires_action=True,
+        )
+        self.state = DesktopAgentState(
+            task=DesktopTask(objective="Inspect the desktop and report the active and open windows"),
+            trajectory=LocalTrajectory(objective="Inspect", milestones=[self.step]),
+            current_observation=self.observation,
+            initial_observation=self.observation,
+            status=AgentStatus.EXECUTING,
+        )
+
+    def verify(self, response):
+        with patch.object(LLMEngine, "call", return_value=json.dumps(response)) as call:
+            VerificationManager.check_completion(self.state)
+        return call
+
+    def test_window_inspection_can_cite_automatic_observation(self):
+        call = self.verify({
+            "task_complete": True, "answer": "Active and open window: Visual Studio Code",
+            "evidence": "Current desktop lists Visual Studio Code.",
+            "observation_ids": [self.observation.observation_id], "action_ids": [],
+        })
+        self.assertEqual(self.state.status, AgentStatus.COMPLETED)
+        self.assertEqual(len(self.state.action_history), 0)
+        self.assertIn(self.observation.observation_id, call.call_args.args[0])
+        self.assertTrue(ResultManager.build(self.state).outcome.objective_achieved)
+
+    def test_process_inspection_accepts_qwen_evidence_list(self):
+        self.state.task.objective = "Inspect running processes and report VS Code's PID"
+        action = ToolCall(tool_name="list_processes", arguments={"name": "Code"})
+        self.state.action_history.append(ActionRecord(
+            milestone_id=self.step.milestone_id, observation=self.observation,
+            llm_intent="Inspect processes", tool_call=action,
+            tool_result=ToolResult(success=True, output=[{"name": "Code.exe", "pid": 4704}]),
+        ))
+        self.verify({
+            "task_complete": True, "answer": "Code.exe is running with PID 4704.",
+            "evidence": ["list_processes returned Code.exe PID 4704.", "The active window corroborates it."],
+            "action_ids": [action.call_id],
+        })
+        self.assertEqual(self.state.status, AgentStatus.COMPLETED)
+        self.assertIn("\n", self.state.verification_evidence)
+        self.assertIn("4704", ResultManager.build(self.state).answer)
+
+    def test_unknown_observation_id_is_rejected(self):
+        self.verify({
+            "task_complete": True, "answer": "Done", "evidence": "Desktop",
+            "observation_ids": ["invented"],
+        })
+        self.assertEqual(self.state.status, AgentStatus.EXECUTING)
+        self.assertIn("observation IDs", self.state.verification_feedback)
+
+    def test_parser_preserves_ids_and_normalizes_evidence(self):
+        response = LLMEngine.parse_response(json.dumps({
+            "task_complete": True, "answer": "Done", "evidence": [" one ", "", "two"],
+            "action_ids": ["call-1"],
+        }))
+        self.assertEqual(response.type, LLMResponseType.TASK_COMPLETE)
+        self.assertEqual(response.evidence, "one\ntwo")
+        self.assertEqual(response.action_ids, ["call-1"])
+
+    def test_parser_rejects_bad_evidence_without_coercing_it(self):
+        for evidence in ([{"claim": "unsupported"}], 42, {"claim": "unsupported"}):
+            with self.subTest(evidence=evidence):
+                response = LLMEngine.parse_response(json.dumps({
+                    "task_complete": True, "evidence": evidence, "answer": "Done",
+                }))
+                self.assertEqual(response.type, LLMResponseType.PARSE_ERROR)
+                self.assertIn("evidence must be", response.reason)
+        self.assertEqual(LLMEngine.parse_response("[]").type, LLMResponseType.PARSE_ERROR)
+
+    def test_repeated_parse_failure_preserves_actual_error(self):
+        self.state.task.budget.max_consecutive_failures = 2
+        invalid = {"task_complete": True, "answer": "Done", "evidence": {"bad": "value"}}
+        self.verify(invalid)
+        self.verify(invalid)
+        result = ResultManager.build(self.state)
+        self.assertEqual(self.state.status, AgentStatus.FAILED)
+        self.assertIn("evidence must be", result.summary)
+        self.assertIn("evidence must be", result.errors[-1].message)
+        self.assertIn("evidence must be", result.outcome.unmet_conditions[0])
+
+    def test_execution_stops_repeating_completion_without_tool_calls(self):
+        self.state.task.budget.max_consecutive_failures = 2
+        reply = {"task_complete": True, "answer": "Done", "evidence": "Visible"}
+        with patch("desktop_agent.executor.ObservationManager"), patch.object(
+            LLMEngine, "call", return_value=json.dumps(reply)
+        ) as call:
+            ExecutionController.run(self.state)
+        self.assertEqual(self.state.status, AgentStatus.FAILED)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual(self.state.llm_calls, 4)
+        self.assertIn("observation ID", call.call_args_list[2].args[0])
+
+    def test_new_tool_call_resets_completion_retry_count(self):
+        self.state.task.budget.max_consecutive_failures = 2
+        reply = {"milestone_satisfied": False, "evidence": "Need more evidence"}
+        self.verify(reply)
+        self.state.action_history.append(ActionRecord(
+            milestone_id=self.step.milestone_id, observation=self.observation,
+            llm_intent="Inspect", tool_call=ToolCall(tool_name="list_processes", arguments={}),
+            tool_result=ToolResult(success=True, output=[]),
+        ))
+        self.verify(reply)
+        self.assertEqual(self.state.verification_failures, 1)
+        self.assertEqual(self.state.status, AgentStatus.EXECUTING)
+
+    def test_keywords_never_select_vision(self):
+        with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": "vision-model"}):
+            for description in ("Inspect Visual Studio Code", "Report open windows", "Capture screenshot path"):
+                with self.subTest(description=description):
+                    self.step.description = description
+                    self.state.current_milestone_id = self.step.milestone_id
+                    self.assertEqual(
+                        ObservationManager().determine_required_scope(self.state), ObservationScope.UI_TREE,
+                    )
+
+    def test_screenshot_analysis_is_explicit(self):
+        with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": "vision-model"}):
+            for analyze in (False, True):
+                with self.subTest(analyze=analyze):
+                    self.state.vision_active = False
+                    tool = ToolCall(tool_name="get_screenshot", arguments={"analyze": analyze})
+                    with patch("desktop_agent.executor.ToolExecutor.execute", return_value=ToolResult(
+                        success=True, output="screen.png"
+                    )):
+                        ExecutionController._execute_calls(
+                            self.state, MagicMock(), self.step, [tool], "Capture",
+                        )
+                    self.assertEqual(self.state.vision_active, analyze)
+
+    def test_no_image_sent_without_visual_mode(self):
+        self.observation.screenshot_path = "old.png"
+        with patch.dict("os.environ", {"DESKTOP_AGENT_VISION_MODEL": "vision-model"}):
+            call = self.verify({
+                "task_complete": True, "answer": "VS Code is open", "evidence": "Window list",
+                "observation_ids": [self.observation.observation_id],
+            })
+        self.assertEqual(len(call.call_args.args), 1)
 
 
 class ReliabilityTests(unittest.TestCase):
@@ -41,6 +193,7 @@ class ReliabilityTests(unittest.TestCase):
             task=DesktopTask(objective="Inspect"),
             trajectory=LocalTrajectory(objective="Inspect", milestones=[step]),
             current_observation=current,
+            vision_active=True,
             action_history=[ActionRecord(
                 milestone_id=step.milestone_id, observation=current, llm_intent="click",
                 tool_call=ToolCall(tool_name="mouse_click", arguments={"x": 1, "y": 1}),

@@ -105,22 +105,4 @@ class ObservationManager:
     def determine_required_scope(self, state: DesktopAgentState) -> ObservationScope:
         if state.vision_active and os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
             return ObservationScope.SCREENSHOT
-        if not state.trajectory:
-            return ObservationScope.UI_TREE
-
-        current_milestone = None
-        for m in state.trajectory.milestones:
-            if m.milestone_id == state.current_milestone_id:
-                current_milestone = m
-                break
-
-        if not current_milestone:
-            return ObservationScope.UI_TREE
-
-        desc = current_milestone.description.lower()
-        if "window" in desc:
-            return ObservationScope.WINDOW_LIST
-        if "visual" in desc or "screenshot" in desc:
-            return ObservationScope.SCREENSHOT
-
         return ObservationScope.UI_TREE

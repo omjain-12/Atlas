@@ -11,7 +11,8 @@ from .references import describe_window
 
 
 class ObservationTools:
-    def get_screenshot(self, target: str = "full") -> str:
+    def get_screenshot(self, target: str = "full", analyze: bool = False) -> str:
+        """Capture a PNG path. Set analyze=true to request visual interpretation."""
         path = os.path.join(tempfile.gettempdir(), f"desktop_{uuid.uuid4().hex}.png")
         try:
             if target == "full":

@@ -89,11 +89,9 @@ class ExecutionController:
             context_prompt = ContextManager.build(state, ToolExecutor.registry)
             image_path = (
                 state.current_observation.screenshot_path
-                if state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
+                if state.vision_active and state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
                 else None
             )
-            if image_path:
-                state.vision_active = True
             response = LLMEngine.decide(context_prompt, image_path) if image_path else LLMEngine.decide(context_prompt)
             state.llm_calls += 1
 
@@ -154,6 +152,7 @@ class ExecutionController:
                 state.consecutive_failures += 1
 
             else:
+                state.verification_feedback = f"Decision response could not be parsed: {response.reason or 'Invalid response format'}"
                 state.consecutive_failures += 1
                 if state.consecutive_failures > 3:
                     ExecutionController._fail(state, "repeated_llm_parse_errors")
@@ -190,7 +189,7 @@ class ExecutionController:
                 return
 
             result = ToolExecutor.execute(tool_call)
-            if tool_call.tool_name == "get_screenshot" and result.success:
+            if tool_call.tool_name == "get_screenshot" and tool_call.arguments.get("analyze") is True and result.success:
                 state.vision_active = bool(os.environ.get("DESKTOP_AGENT_VISION_MODEL"))
             state.action_history.append(
                 ActionRecord(
@@ -250,4 +249,6 @@ class ExecutionController:
     @staticmethod
     def _fail(state, reason):
         state.status = AgentStatus.FAILED
+        if not state.verification_feedback:
+            state.verification_feedback = reason
         record_event("STATE", "status_changed", status=state.status, reason=reason)

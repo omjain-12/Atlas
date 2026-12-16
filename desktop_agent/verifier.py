@@ -11,6 +11,8 @@ from .models import (
     MilestoneStatus,
     Observation,
     OutcomeEvaluation,
+    ExecutionError,
+    ErrorType,
 )
 from .tracer import record_event
 
@@ -84,6 +86,11 @@ class VerificationManager:
              "arguments": r.tool_call.arguments, "status": r.tool_result.status.value}
             for r in state.action_history
         ]
+        observation_ids = {
+            observation.observation_id
+            for observation in (state.initial_observation, state.current_observation)
+            if observation is not None
+        }
         prompt = f"""Verify the original objective against recorded facts.
 Objective: {task.objective}
 Expected outcome: {task.expected_outcome}
@@ -98,11 +105,16 @@ A single snapshot cannot establish an interval. Never infer installation from vi
 Explicit actions (type, calculate, inspect processes, wait) require matching actions
 in THIS run and resulting observations. Pre-existing results do not prove execution.
 Existing state can satisfy desired-state requests.
+The automatic desktop observations are real inspection evidence. They can satisfy
+an active/open-window report even if the planner mistakenly requires an action.
+They do not establish that text was typed, a calculation was performed, a process
+list was inspected, or an interval was monitored. Those require matching tool calls.
 Action ledger: {json.dumps(actions)}
 Initial state: {initial}
-If proven, return {{"task_complete":true,"answer":"complete answer for the user","evidence":"specific observed facts","action_ids":["matching action IDs from the ledger"]}}.
+If proven, return {{"task_complete":true,"answer":"complete answer for the user","evidence":"specific observed facts","action_ids":[],"observation_ids":[]}}.
 For action goals cite the actions that actually performed the request. Focus and
-screenshots alone cannot prove typing or calculation. For observation goals use [].
+screenshots alone cannot prove typing or calculation. For observation goals cite
+the observation ID from the relevant desktop state and leave action_ids empty.
 Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs checking"}}.
 
 {ContextManager.format_observation(state.current_observation)}
@@ -111,28 +123,40 @@ Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs chec
         state.llm_calls += 1
         image_path = (
             state.current_observation.screenshot_path
-            if state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
+            if state.vision_active and state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
             else None
         )
         decision = LLMEngine.decide(prompt, image_path) if image_path else LLMEngine.decide(prompt)
         answer = (decision.answer or "").strip()
         evidence = (decision.evidence or "").strip()
         verified = bool(decision.type == LLMResponseType.TASK_COMPLETE and answer and evidence)
+        rejection = None
+        if decision.type == LLMResponseType.PARSE_ERROR:
+            rejection = f"Verification response could not be parsed: {decision.reason or 'Invalid response format'}"
+        elif not verified:
+            rejection = evidence or "Supply missing evidence and a complete answer."
         valid_ids = {
             r.tool_call.call_id for r in state.action_history
             if r.tool_result.success or r.tool_result.status.value in ("TIMED_OUT", "NOT_FOUND", "UNVERIFIED")
         }
-        if any(m.requires_action for m in state.trajectory.milestones) and (
-            not decision.action_ids or not set(decision.action_ids) <= valid_ids
-        ):
-            verified = False
-            evidence = "Perform the requested action and cite its recorded action ID."
-        record_event("TASK", "objective_checked", verified=verified, answer=answer, evidence=evidence)
+        if verified:
+            if not set(decision.action_ids) <= valid_ids or not set(decision.observation_ids) <= observation_ids:
+                rejection = "Cite only successful or conclusive tool IDs and observation IDs from the supplied records."
+            elif any(m.requires_action for m in state.trajectory.milestones) and not (
+                decision.action_ids or decision.observation_ids
+            ):
+                rejection = "Cite the observation ID for desktop inspection, or perform the required tool action and cite its ID."
+        verified = verified and rejection is None
+        record_event(
+            "TASK", "objective_checked", verified=verified, answer=answer, evidence=evidence,
+            reason=rejection, action_ids=decision.action_ids, observation_ids=decision.observation_ids,
+        )
         milestones = state.trajectory.milestones
         if verified:
             state.answer = answer
             state.verification_evidence = evidence
             state.verification_feedback = None
+            state.verification_failures = 0
             state.status = AgentStatus.COMPLETED
             state.current_milestone_id = None
             for milestone in milestones:
@@ -141,7 +165,22 @@ Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs chec
                     milestone.satisfaction_evidence = "Superseded by verified objective."
             return
 
-        state.verification_feedback = evidence or "Supply missing evidence and a complete answer."
+        state.verification_feedback = rejection
+        action_count = len(state.action_history)
+        state.verification_failures = (
+            state.verification_failures + 1
+            if state.verification_action_count == action_count else 1
+        )
+        state.verification_action_count = action_count
+        if state.verification_failures >= state.task.budget.max_consecutive_failures:
+            state.status = AgentStatus.FAILED
+            state.errors.append(ExecutionError(
+                type=ErrorType.LLM_ERROR,
+                message=f"Completion rejected {state.verification_failures} times without another tool call. {rejection}",
+                is_retriable=False,
+            ))
+            record_event("STATE", "status_changed", status=state.status, reason="repeated_completion_rejections")
+            return
         if not any(m.status in (MilestoneStatus.ACTIVE, MilestoneStatus.PENDING) for m in milestones):
             last = milestones[-1]
             last.status = MilestoneStatus.ACTIVE

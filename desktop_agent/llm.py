@@ -4,7 +4,7 @@ import base64
 from pathlib import Path
 from typing import List, Optional
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from openai import OpenAI
 from dotenv import load_dotenv
 from .models import ToolCall, ExecutionError, ErrorType
@@ -26,6 +26,7 @@ class LLMResponseType(str, Enum):
 
 class LLMResponse(BaseModel):
     action_ids: List[str] = Field(default_factory=list)
+    observation_ids: List[str] = Field(default_factory=list)
     type: LLMResponseType
     raw: Optional[str] = None
     tool_call: Optional[ToolCall] = None
@@ -70,12 +71,19 @@ class LLMEngine:
                 error_type=type(e).__name__,
                 error=str(e),
             )
-            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(e))
+            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(e), reason=str(e))
 
     @classmethod
     def parse_response(cls, raw: str) -> LLMResponse:
         try:
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Response must be a JSON object")
+            evidence = data.get("evidence")
+            if isinstance(evidence, list) and all(isinstance(item, str) for item in evidence):
+                data["evidence"] = "\n".join(item.strip() for item in evidence if item.strip())
+            elif evidence is not None and not isinstance(evidence, str):
+                raise ValueError("evidence must be a string or a list of strings")
             if "tool_call" in data:
                 return LLMResponse(
                     type=LLMResponseType.TOOL_CALL,
@@ -107,6 +115,7 @@ class LLMEngine:
                 return LLMResponse(
                     type=LLMResponseType.TASK_COMPLETE,
                     action_ids=data.get("action_ids", []),
+                    observation_ids=data.get("observation_ids", []),
                     answer=data.get("answer", ""),
                     evidence=data.get("evidence", ""),
                 )
@@ -115,9 +124,15 @@ class LLMEngine:
                     type=LLMResponseType.NEEDS_HUMAN, reason=data.get("reason", "")
                 )
             else:
-                return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw)
-        except (ValueError, TypeError, KeyError):
-            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw)
+                raise ValueError("Response has no supported decision")
+        except (ValueError, TypeError, KeyError) as error:
+            reason = str(error)
+            if isinstance(error, ValidationError):
+                reason = "; ".join(
+                    f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
+                    for item in error.errors()
+                )
+            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw, reason=reason)
 
     @classmethod
     def call(cls, prompt: str, image_path: Optional[str] = None) -> str:

@@ -26,6 +26,8 @@ Use one milestone for a simple task. Add only meaningful intermediate outcomes.
 Set requires_action=true for explicit actions such as typing, calculating,
 inspecting processes or monitoring an interval. Existing state cannot prove those
 actions occurred in this run. Use false for observation and desired-state goals.
+Desktop observation already inspects active and open windows, so reporting those
+uses requires_action=false. Inspecting a process list still requires a tool call.
 Preserve required actions, timing and constraints. Otherwise accept direct tool
 results without requiring a particular interface. A supported negative finding
 can answer a question. Describe observable evidence for each outcome."""

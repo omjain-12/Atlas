@@ -112,7 +112,9 @@ Respond ONLY with one JSON object. Choose exactly one of these schemas:
 {{
   "task_complete": true,
   "answer": "A concise answer for the user",
-  "evidence": "Explain how the observation proves the objective"
+  "evidence": "Explain how the observation proves the objective",
+  "action_ids": [],
+  "observation_ids": []
 }}
 
 5. For a short sequence of safe actions in the same application:
@@ -134,11 +136,15 @@ Prefer task_complete when evidence answers the original request. Respect explici
 actions and timing. A failed lookup can answer a question about visibility.
 Existing results do not prove you typed, calculated, inspected processes or waited
 in this run. Perform requested actions and verify their effects.
-When UI controls are missing and vision is available, call get_screenshot.
+When UI controls are missing and vision is available, call get_screenshot(analyze=true).
+For a screenshot file/path request, use analyze=false (the default).
 In visual mode a fresh full-desktop image accompanies subsequent decisions.
 Use image pixel coordinates for mouse_click only when the target is clearly
 visible. Prefer observed element references. Reobserve after navigation.
 Report only what was observed. Otherwise gather the missing evidence.
+Cite the recorded IDs supporting completion. For a window report, cite the
+observation ID. For explicit actions, cite the relevant tool call IDs.
+After verification rejects completion, address its feedback before retrying.
 """
 
     @staticmethod
@@ -199,7 +205,7 @@ Report only what was observed. Otherwise gather the missing evidence.
             active_window = ContextManager.format_window_ref(obs.active_window)
         else:
             active_window = "None"
-        res = f"Active Window: {active_window}\n"
+        res = f"Observation ID: {obs.observation_id}\nActive Window: {active_window}\n"
         if obs.windows:
             res += "Open Windows:\n"
             for window in obs.windows:
@@ -270,6 +276,7 @@ Report only what was observed. Otherwise gather the missing evidence.
                 status += f" ({elapsed:.3f}s)"
             lines.append(
                 f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}\n"
+                f"  Action ID: {record.tool_call.call_id}\n"
                 f"  Output: {output}\n"
                 f"  Error: {error}"
             )
