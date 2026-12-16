@@ -70,6 +70,10 @@ def run_suite(
                     "evidence": result.outcome.evidence,
                     "unmet_conditions": result.outcome.unmet_conditions,
                     "trace_path": result.execution_metadata.trace_path,
+                    "trace_html_path": (
+                        str(Path(result.execution_metadata.trace_path).with_suffix(".html"))
+                        if result.execution_metadata.trace_path else None
+                    ),
                     "total_actions": result.execution_metadata.total_actions,
                     "total_time_seconds": result.execution_metadata.total_time_seconds,
                 }

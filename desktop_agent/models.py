@@ -213,6 +213,7 @@ class ExecutionMetadata(BaseModel):
     replans: int = 0
     human_interventions: int = 0
     trace_path: Optional[str] = None
+    trace_html_path: Optional[str] = None
 
 
 class OutcomeEvaluation(BaseModel):

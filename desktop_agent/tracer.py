@@ -68,6 +68,7 @@ class TraceRecorder:
         self._lock = threading.Lock()
         self._file = None
         self.path: Optional[Path] = None
+        self.html_path: Optional[Path] = None
         self.enabled = _is_enabled()
 
         if not self.enabled:
@@ -123,6 +124,13 @@ class TraceRecorder:
                 pass
             finally:
                 self._file = None
+        if self.path is not None and self.html_path is None:
+            try:
+                from .trace_viewer import write_html
+
+                self.html_path = write_html(str(self.path))
+            except (OSError, ValueError):
+                self.html_path = None
 
 
 def get_active_recorder() -> Optional[TraceRecorder]:
