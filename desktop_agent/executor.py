@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from time import monotonic
 import os
+import re
 
 from .models import (
     ActionRecord,
@@ -9,6 +10,7 @@ from .models import (
     ObservationScope,
     ToolCall,
     ToolResult,
+    ErrorType,
 )
 from .observer import ObservationManager
 from .context import ContextManager
@@ -87,12 +89,20 @@ class ExecutionController:
                 continue
 
             context_prompt = ContextManager.build(state, ToolExecutor.registry)
+            remaining_seconds = max(
+                1.0,
+                state.task.budget.max_time_seconds - elapsed,
+            )
             image_path = (
                 state.current_observation.screenshot_path
                 if state.vision_active and state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
                 else None
             )
-            response = LLMEngine.decide(context_prompt, image_path) if image_path else LLMEngine.decide(context_prompt)
+            response = (
+                LLMEngine.decide(context_prompt, image_path, timeout=remaining_seconds)
+                if image_path
+                else LLMEngine.decide(context_prompt, timeout=remaining_seconds)
+            )
             state.llm_calls += 1
 
             if response.type == LLMResponseType.TOOL_CALL:
@@ -160,18 +170,103 @@ class ExecutionController:
 
     @staticmethod
     def _execute_calls(state, obs_manager, milestone, tool_calls, intent):
-        if len(tool_calls) > 1 and any(
-            c.tool_name not in {"click_element", "keyboard_type", "keyboard_shortcut", "mouse_scroll", "type_in_element"}
-            for c in tool_calls
-        ):
-            state.verification_feedback = "Batch only input actions. Use a single call for other tools."
-            return
+        is_batch = len(tool_calls) > 1
+        batch_policy = None
+        if is_batch:
+            batch_policies = [ToolExecutor.registry.batch_policy(call) for call in tool_calls]
+            batch_policy = batch_policies[0] if len(set(batch_policies)) == 1 else None
+            rejection_reason = None
+            if batch_policy not in {ToolRegistry.READ_ONLY, ToolRegistry.INPUT_SEQUENCE}:
+                rejection_reason = (
+                    "Batch only independent read-only calls or predictable input actions "
+                    "in one foreground window. State-changing and ambiguous calls must run alone."
+                )
+            elif any(
+                call.tool_name == "get_screenshot" and index != len(tool_calls) - 1
+                for index, call in enumerate(tool_calls)
+            ):
+                rejection_reason = "get_screenshot must be the final action in a batch."
+
+            if rejection_reason:
+                state.verification_feedback = rejection_reason
+                record_event(
+                    "TOOL",
+                    "tool_sequence_rejected",
+                    reason=rejection_reason,
+                    tool_names=[call.tool_name for call in tool_calls],
+                    policies=batch_policies,
+                )
+                return
+
+            record_event(
+                "TOOL",
+                "tool_sequence_started",
+                policy=batch_policy,
+                tool_names=[call.tool_name for call in tool_calls],
+                call_ids=[call.call_id for call in tool_calls],
+            )
+
+        def stop_sequence(reason):
+            if is_batch:
+                record_event(
+                    "TOOL",
+                    "tool_sequence_stopped",
+                    reason=reason,
+                    policy=batch_policy,
+                )
+
         initial_window = (
             state.current_observation.active_window.hwnd
             if state.current_observation and state.current_observation.active_window
             else None
         )
-        for tool_call in tool_calls:
+        for index, tool_call in enumerate(tool_calls):
+            objective = state.task.objective.lower()
+            creating_document = re.search(r"\b(create|start|make)\b.*\b(new|document|note|file)\b", objective)
+            keys = [str(key).lower() for key in tool_call.arguments.get("keys", [])]
+            pasting = tool_call.tool_name == "keyboard_shortcut" and "ctrl" in keys and "v" in keys
+            if creating_document and (tool_call.tool_name in {"keyboard_type", "type_in_element"} or pasting):
+                tree = state.current_observation.ui_tree.tree if state.current_observation and state.current_observation.ui_tree else []
+                editing_existing = any(
+                    element.is_focused
+                    and element.ref.control_type == "DocumentControl"
+                    and bool((element.value or "").strip())
+                    for element in tree
+                )
+                element_ref = tool_call.arguments.get("element_ref")
+                control_type = (
+                    element_ref.get("control_type") if isinstance(element_ref, dict)
+                    else getattr(element_ref, "control_type", None)
+                )
+                target_document = (
+                    tool_call.tool_name in {"keyboard_type", "keyboard_shortcut"}
+                    or control_type == "DocumentControl"
+                )
+                if editing_existing and target_document:
+                    state.verification_feedback = "The focused document contains existing content. Create a new document before typing."
+                    state.consecutive_failures += 1
+                    if state.consecutive_failures >= state.task.budget.max_consecutive_failures:
+                        ExecutionController._fail(state, state.verification_feedback)
+                    stop_sequence("existing_document_protected")
+                    return
+            if state.action_history:
+                previous = state.action_history[-1]
+                if (
+                    not previous.tool_result.success
+                    and previous.tool_result.error
+                    and previous.tool_result.error.type == ErrorType.VALIDATION_ERROR
+                    and previous.tool_call.tool_name == tool_call.tool_name
+                    and previous.tool_call.arguments == tool_call.arguments
+                ):
+                    state.verification_feedback = (
+                        f"Repeated invalid tool call {tool_call.tool_name}. "
+                        f"{previous.tool_result.error.message}"
+                    )
+                    state.consecutive_failures += 1
+                    if state.consecutive_failures >= state.task.budget.max_consecutive_failures:
+                        ExecutionController._fail(state, state.verification_feedback)
+                    stop_sequence("repeated_invalid_tool_call")
+                    return
             if (
                 tool_call.tool_name == "get_screenshot"
                 and not os.environ.get("DESKTOP_AGENT_VISION_MODEL")
@@ -179,12 +274,15 @@ class ExecutionController:
                 and state.action_history[-1].tool_call.tool_name == "get_screenshot"
             ):
                 state.verification_feedback = "Repeated screenshots provide no visual evidence without DESKTOP_AGENT_VISION_MODEL. Use UI tools or report the limitation."
+                stop_sequence("repeated_screenshot_without_vision")
                 return
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
             if elapsed >= state.task.budget.max_time_seconds:
+                stop_sequence("time_budget_exhausted")
                 ExecutionController._fail(state, "time_budget_exhausted")
                 return
             if state.total_actions >= state.task.budget.max_actions:
+                stop_sequence("action_budget_exhausted")
                 ExecutionController._fail(state, "action_budget_exhausted")
                 return
 
@@ -214,10 +312,13 @@ class ExecutionController:
                     reason=loop_warning,
                 )
                 RecoveryManager.attempt_recovery(state, loop_warning)
+                stop_sequence(loop_warning)
                 return
 
             if not result.success:
                 state.consecutive_failures += 1
+                if batch_policy == ToolRegistry.READ_ONLY and index < len(tool_calls) - 1:
+                    continue
                 if state.consecutive_failures > state.task.budget.max_consecutive_failures:
                     state.status = AgentStatus.RECOVERING
                     record_event(
@@ -227,29 +328,52 @@ class ExecutionController:
                         reason="repeated_tool_failures",
                     )
                     RecoveryManager.attempt_recovery(state, "Repeated tool failures")
+                    stop_sequence("repeated_tool_failures")
                     return
+                stop_sequence("tool_failed")
                 return
             else:
                 state.consecutive_failures = 0
+                state.verification_feedback = None
 
-            if len(tool_calls) > 1 and tool_call is not tool_calls[-1]:
+            if state.read_only_repeat_count >= 3:
+                state.read_only_repeat_count = 0
+                record_event(
+                    "VERIFY",
+                    "repeated_read_observation",
+                    tool_name=tool_call.tool_name,
+                )
+                VerificationManager.check_completion(state)
+                if state.status != AgentStatus.EXECUTING:
+                    stop_sequence(f"status_changed:{state.status.value}")
+                    return
+
+            if is_batch and index < len(tool_calls) - 1:
                 obs_manager.refresh_if_stale(state, obs_manager.determine_required_scope(state))
                 current_window = (
                     state.current_observation.active_window.hwnd
                     if state.current_observation and state.current_observation.active_window
                     else None
                 )
-                if initial_window is not None and current_window != initial_window:
-                    record_event(
-                        "TOOL",
-                        "tool_sequence_stopped",
-                        reason="active_window_changed",
-                    )
+                if (
+                    batch_policy == ToolRegistry.INPUT_SEQUENCE
+                    and initial_window is not None
+                    and current_window != initial_window
+                ):
+                    stop_sequence("active_window_changed")
                     return
+
+        if is_batch:
+            record_event(
+                "TOOL",
+                "tool_sequence_completed",
+                policy=batch_policy,
+                count=len(tool_calls),
+            )
 
     @staticmethod
     def _fail(state, reason):
         state.status = AgentStatus.FAILED
-        if not state.verification_feedback:
-            state.verification_feedback = reason
+        state.terminal_reason = reason
+        state.verification_feedback = reason
         record_event("STATE", "status_changed", status=state.status, reason=reason)

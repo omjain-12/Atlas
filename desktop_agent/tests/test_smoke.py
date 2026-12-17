@@ -1,21 +1,29 @@
 import unittest
 import json
+import re
+from unittest.mock import patch
 from desktop_agent.models import DesktopTask
 from desktop_agent.agent import DesktopAgent
 from desktop_agent.llm import LLMEngine
-from desktop_agent.models import TaskStatus
+from desktop_agent.executor import ToolExecutor
+from desktop_agent.models import TaskStatus, ToolResult
 
 
 class MockLLMEngineCall:
     def __init__(self):
         self.call_count = 0
 
-    def __call__(self, prompt: str) -> str:
+    def __call__(self, prompt: str, **kwargs) -> str:
         self.call_count += 1
 
         # Planning phase
         if "Verify the original objective" in prompt:
-            return json.dumps({"task_complete": True, "answer": "Done", "evidence": "Observed it."})
+            ledger = re.search(r"Action ledger: (\[.*?\])\nInitial state:", prompt, re.S)
+            actions = json.loads(ledger.group(1)) if ledger else []
+            return json.dumps({
+                "task_complete": True, "answer": "Done", "evidence": "Typed hello.",
+                "action_ids": [action["id"] for action in actions if action["tool"] == "keyboard_type"],
+            })
         if "You are planning a desktop task" in prompt:
             return json.dumps(
                 {
@@ -50,8 +58,8 @@ class MockLLMEngineCall:
         return json.dumps(
             {
                 "tool_call": {
-                    "tool_name": "click_element",
-                    "arguments": {"name": "Button"},
+                    "tool_name": "keyboard_type",
+                    "arguments": {"text": "hello"},
                 },
                 "intent": "Clicking button",
             }
@@ -65,7 +73,8 @@ class TestDesktopAgentSmoke(unittest.TestCase):
         LLMEngine.call = MockLLMEngineCall()
 
         try:
-            result = DesktopAgent.execute_task("Open notepad and write hello")
+            with patch.object(ToolExecutor, "execute", return_value=ToolResult(success=True)):
+                result = DesktopAgent.execute_task("Open notepad and write hello")
 
             self.assertEqual(result.status, TaskStatus.COMPLETED)
             self.assertTrue(result.outcome.objective_achieved)

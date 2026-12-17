@@ -1,23 +1,98 @@
 import subprocess
 import psutil
+import re
 from typing import List, Dict
+
+from ..models import ErrorType, ExecutionError, ToolResult, ToolStatus
+
+
+def is_read_only_powershell(command: str) -> bool:
+    if re.search(
+        r"\b(?:Set|New|Remove|Add|Clear|Move|Copy|Rename|Start|Stop|Restart|Invoke|Enable|Disable|Register|Unregister)-\w+"
+        r"|\b(?:Out-File|Set-Content|Add-Content|Clear-Content|Export-Csv)\b"
+        r"|SystemParametersInfo|RUNDLL32|\bAdd-Type\b",
+        command,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:Get|Test|Select|Where|Measure|Format|Compare|Resolve|Find|Group|Sort|ForEach)-\w+"
+            r"|\[Environment\]::Get\w+|\$env:\w+",
+            command,
+            re.IGNORECASE,
+        )
+    )
 
 
 class SystemTools:
     # These must pass through a security/policy layer before execution
-    def run_powershell(self, command: str) -> str:
+    def run_powershell(self, command: str) -> ToolResult:
+        """Run a PowerShell command and return stdout, stderr, exit code, and status."""
         try:
             result = subprocess.run(
-                ["powershell.exe", "-Command", command],
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; " + command,
+                ],
                 capture_output=True,
                 text=True,
-                check=True,
+                timeout=30,
             )
-            return result.stdout.strip()
+            output = result.stdout.strip()
+            error_output = result.stderr.strip()
+            if error_output:
+                output = "\n".join(part for part in (output, error_output) if part)
+            if result.returncode != 0:
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    output=output,
+                    error=ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message=error_output or output or f"PowerShell exited with code {result.returncode}.",
+                    ),
+                    execution_method="powershell",
+                    metadata={"returncode": result.returncode, "stderr": error_output},
+                )
+            return ToolResult(
+                success=True,
+                status=ToolStatus.SUCCEEDED,
+                output=output,
+                execution_method="powershell",
+                metadata={"returncode": result.returncode, "stderr": error_output},
+            )
+        except subprocess.TimeoutExpired as error:
+            output = (error.stdout or error.stderr or "PowerShell command timed out.")
+            return ToolResult(
+                success=False,
+                status=ToolStatus.TIMED_OUT,
+                output=output,
+                error=ExecutionError(
+                    type=ErrorType.SYSTEM_ERROR,
+                    message="PowerShell command timed out after 30 seconds.",
+                ),
+                execution_method="powershell",
+            )
         except subprocess.CalledProcessError as e:
-            return f"Error: {e.stderr.strip()}"
+            message = e.stderr.strip() or str(e)
+            return ToolResult(
+                success=False,
+                status=ToolStatus.FAILED,
+                output=e.stdout.strip() if e.stdout else None,
+                error=ExecutionError(type=ErrorType.SYSTEM_ERROR, message=message),
+                execution_method="powershell",
+            )
         except Exception as e:
-            return f"Error: {str(e)}"
+            return ToolResult(
+                success=False,
+                status=ToolStatus.FAILED,
+                error=ExecutionError(type=ErrorType.SYSTEM_ERROR, message=str(e)),
+                execution_method="powershell",
+            )
 
     def read_file(self, path: str, offset: int = 0, limit: int = -1) -> str:
         """Read UTF-8 text from a zero-based character offset. Limit -1 reads to EOF."""
@@ -32,6 +107,7 @@ class SystemTools:
             return f"Error reading file: {str(e)}"
 
     def write_file(self, path: str, content: str) -> bool:
+        """Write UTF-8 text, creating the file or replacing all existing contents."""
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(content)

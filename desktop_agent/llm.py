@@ -9,6 +9,7 @@ from openai import OpenAI
 from dotenv import load_dotenv
 from .models import ToolCall, ExecutionError, ErrorType
 from .tracer import record_event
+from .prompts import SYSTEM_PROMPT
 
 
 load_dotenv()
@@ -50,9 +51,17 @@ class LLMEngine:
         return cls._client
 
     @classmethod
-    def decide(cls, context: str, image_path: Optional[str] = None) -> LLMResponse:
+    def decide(
+        cls,
+        context: str,
+        image_path: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> LLMResponse:
         try:
-            raw = cls.call(context, image_path) if image_path else cls.call(context)
+            if image_path:
+                raw = cls.call(context, image_path, timeout=timeout) if timeout else cls.call(context, image_path)
+            else:
+                raw = cls.call(context, timeout=timeout) if timeout else cls.call(context)
             response = cls.parse_response(raw)
             record_event(
                 "LLM",
@@ -135,7 +144,12 @@ class LLMEngine:
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw, reason=reason)
 
     @classmethod
-    def call(cls, prompt: str, image_path: Optional[str] = None) -> str:
+    def call(
+        cls,
+        prompt: str,
+        image_path: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> str:
         model_name = os.environ.get("EXECUTION_MODELS_FULL", "qwen.qwen3-235b-a22b-2507").split(",")[0].strip()
         if model_name.startswith("openai/"):
             model_name = model_name[7:]
@@ -150,13 +164,22 @@ class LLMEngine:
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
             ]
 
-        record_event("LLM", "request_started", model=model_name, prompt=prompt, image_path=image_path)
+        record_event(
+            "LLM", "request_started", model=model_name, system_prompt=SYSTEM_PROMPT,
+            prompt=prompt, image_path=image_path,
+        )
         try:
-            response = cls.get_client().chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": content}],
-                response_format={"type": "json_object"},
-            )
+            request = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": content},
+                ],
+                "response_format": {"type": "json_object"},
+            }
+            if timeout:
+                request["timeout"] = timeout
+            response = cls.get_client().chat.completions.create(**request)
             raw = response.choices[0].message.content
             record_event("LLM", "response_received", model=model_name, raw=raw)
             return raw

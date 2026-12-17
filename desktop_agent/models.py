@@ -74,6 +74,12 @@ class TaskBudget(BaseModel):
 
 
 class DesktopTask(BaseModel):
+    """Task requirements; shared operating defaults are supplied by the system prompt.
+
+    Empty instructions/constraints inherit that guidance. Keep these fields specific
+    to the task so generic guidance is not interpreted as an additional user goal.
+    """
+
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     objective: str
     instructions: List[str] = Field(default_factory=list)
@@ -196,7 +202,10 @@ class DesktopAgentState(BaseModel):
     no_progress_steps: int = 0
     tool_progress: bool = False
     last_tool_progress_signature: Optional[str] = None
+    last_action_read_only: bool = False
+    read_only_repeat_count: int = 0
     total_replans: int = 0
+    terminal_reason: Optional[str] = None
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     human_intervention: Optional[HumanInterventionState] = None
     trace_path: Optional[str] = None

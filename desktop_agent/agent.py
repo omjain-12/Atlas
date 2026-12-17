@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from openai import APIConnectionError, APITimeoutError
 
 from .models import (
     AgentStatus,
@@ -37,7 +38,7 @@ class ResultManager:
             task_id=state.task.task_id,
             status=status,
             answer=state.answer,
-            summary=state.answer or state.verification_feedback or f"Task ended with status {status.value}",
+            summary=state.answer or state.terminal_reason or state.verification_feedback or f"Task ended with status {status.value}",
             outcome=outcome,
             artifacts=[],
             errors=state.errors,
@@ -107,6 +108,16 @@ class TaskManager:
                     answer=result.answer,
                     outcome=result.outcome,
                     total_actions=state.total_actions,
+                )
+                return result
+            except (APIConnectionError, APITimeoutError) as error:
+                state.status = AgentStatus.FAILED
+                state.terminal_reason = f"Model request failed: {type(error).__name__}: {error}"
+                result = ResultManager.build(state)
+                recorder.emit(
+                    "TASK", "task_finished", status=result.status,
+                    summary=result.summary, answer=result.answer,
+                    outcome=result.outcome, total_actions=state.total_actions,
                 )
                 return result
             except Exception as error:

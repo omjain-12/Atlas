@@ -3,11 +3,34 @@ from ..models import ToolCall, ToolResult, ExecutionError, ErrorType, ToolStatus
 from .observation import ObservationTools
 from .interaction import InteractionTools
 from .application import ApplicationTools
-from .system import SystemTools
+from .system import SystemTools, is_read_only_powershell
 from .sync import SyncTools
 
 
 class ToolRegistry:
+    READ_ONLY = "READ_ONLY"
+    INPUT_SEQUENCE = "INPUT_SEQUENCE"
+    SINGLE_ONLY = "SINGLE_ONLY"
+
+    _read_only_tools = {
+        "get_active_window_info",
+        "get_clipboard_content",
+        "get_cursor_position",
+        "get_screenshot",
+        "get_ui_tree",
+        "list_all_windows",
+        "find_applications",
+        "list_processes",
+        "read_file",
+    }
+    _input_tools = {
+        "click_element",
+        "keyboard_type",
+        "keyboard_shortcut",
+        "mouse_scroll",
+        "type_in_element",
+    }
+
     def __init__(self):
         self.obs_tools = ObservationTools()
         self.interact_tools = InteractionTools()
@@ -21,6 +44,16 @@ class ToolRegistry:
         self._register_tools(self.app_tools)
         self._register_tools(self.system_tools)
         self._register_tools(self.sync_tools)
+
+    def batch_policy(self, tool_call: ToolCall) -> str:
+        if tool_call.tool_name == "run_powershell":
+            command = tool_call.arguments.get("command", "")
+            return self.READ_ONLY if is_read_only_powershell(command) else self.SINGLE_ONLY
+        if tool_call.tool_name in self._read_only_tools:
+            return self.READ_ONLY
+        if tool_call.tool_name in self._input_tools:
+            return self.INPUT_SEQUENCE
+        return self.SINGLE_ONLY
 
     def _register_tools(self, tool_group: Any):
         for attr_name in dir(tool_group):

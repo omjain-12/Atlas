@@ -5,8 +5,10 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from types import SimpleNamespace
 from unittest.mock import patch
+from openai import APITimeoutError
 
 from desktop_agent.agent import ResultManager
+from desktop_agent.agent import DesktopAgent
 from desktop_agent.llm import LLMEngine, LLMResponseType
 from desktop_agent.models import (
     AgentStatus, DesktopAgentState, DesktopTask, LocalTrajectory, Milestone, MilestoneStatus,
@@ -16,15 +18,80 @@ from desktop_agent.planner import LocalPlanner
 from desktop_agent.context import ContextManager
 from desktop_agent.tools.system import SystemTools
 from desktop_agent.evaluation.evaluator import assess, evaluate_trace
-from desktop_agent.executor import ExecutionController
-from desktop_agent.models import Observation, ObservationScope
-from desktop_agent.models import ToolCall, ToolResult, WindowRef
+from desktop_agent.executor import ExecutionController, ToolExecutor
+from desktop_agent.models import Observation, ObservationScope, UIState, UIElement, ElementRef
+from desktop_agent.models import ToolCall, ToolResult, WindowRef, ExecutionError, ErrorType, ToolStatus
 from desktop_agent.tools.sync import SyncTools
 from desktop_agent.tools.registry import ToolRegistry
 from desktop_agent.tools.application import ApplicationTools
 from desktop_agent.observer import ObservationManager
 from desktop_agent.models import ActionRecord
 from desktop_agent.recovery import LoopGuard
+from desktop_agent.prompts import SYSTEM_PROMPT, DEFAULT_INSTRUCTIONS, DEFAULT_CONSTRAINTS
+
+
+class PromptContractTests(unittest.TestCase):
+    def test_every_phase_receives_system_defaults_without_extra_calls(self):
+        client = MagicMock()
+        observation = Observation(scope=ObservationScope.UI_TREE)
+        task = DesktopTask(
+            objective="Report open windows", instructions=[],
+            constraints=["Do not launch applications."],
+        )
+        snapshot = task.model_dump()
+        plan = {"milestones": [{
+            "description": "Report windows", "completion_condition": "Window list reported",
+        }]}
+        complete = {
+            "task_complete": True, "answer": "No open windows observed.",
+            "evidence": "Current window list is empty.",
+            "observation_ids": [observation.observation_id],
+        }
+        replies = [plan, plan, complete, complete]
+        client.chat.completions.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(reply)))])
+            for reply in replies
+        ]
+        with patch.object(LLMEngine, "get_client", return_value=client), patch(
+            "desktop_agent.llm.record_event"
+        ) as event:
+            trajectory = LocalPlanner.create_trajectory(task)
+            state = DesktopAgentState(
+                task=task, trajectory=trajectory, status=AgentStatus.EXECUTING,
+                current_observation=observation, initial_observation=observation,
+            )
+            self.assertIsNotNone(LocalPlanner.replan(state, "Use available observations"))
+            LLMEngine.decide(ContextManager.build(state))
+            VerificationManager.check_completion(state)
+
+        self.assertEqual(state.status, AgentStatus.COMPLETED)
+        self.assertEqual(client.chat.completions.create.call_count, 4)
+        for sent in client.chat.completions.create.call_args_list:
+            messages = sent.kwargs["messages"]
+            self.assertEqual([message["role"] for message in messages], ["system", "user"])
+            self.assertEqual(messages[0]["content"], SYSTEM_PROMPT)
+            self.assertIn(task.constraints[0], messages[1]["content"])
+            for default in (*DEFAULT_INSTRUCTIONS, *DEFAULT_CONSTRAINTS):
+                self.assertEqual(messages[0]["content"].count(default), 1)
+                self.assertNotIn(default, messages[1]["content"])
+        requests = [call for call in event.call_args_list if call.args[1] == "request_started"]
+        self.assertEqual(len(requests), 4)
+        self.assertTrue(all(call.kwargs["system_prompt"] == SYSTEM_PROMPT for call in requests))
+        self.assertEqual(task.model_dump(), snapshot)
+        self.assertIsNone(VerificationManager.required_action_ids(state))
+
+    def test_tool_batch_labels_match_runtime_policy(self):
+        registry = ToolRegistry()
+        formatted = ContextManager.format_tools(registry)
+        for name, expected in (
+            ("read_file", ToolRegistry.READ_ONLY),
+            ("keyboard_type", ToolRegistry.INPUT_SEQUENCE),
+            ("double_click_element", ToolRegistry.SINGLE_ONLY),
+            ("run_powershell", ToolRegistry.SINGLE_ONLY),
+        ):
+            row = next(line for line in formatted.splitlines() if line.startswith(f"- {name}("))
+            self.assertEqual(registry.batch_policy(ToolCall(tool_name=name, arguments={})), expected)
+            self.assertIn(f"[{expected}]", row)
 
 
 class VerificationRegressionTests(unittest.TestCase):
@@ -80,6 +147,88 @@ class VerificationRegressionTests(unittest.TestCase):
         self.assertEqual(self.state.status, AgentStatus.COMPLETED)
         self.assertIn("\n", self.state.verification_evidence)
         self.assertIn("4704", ResultManager.build(self.state).answer)
+
+    def test_process_snapshot_does_not_prove_requested_inspection(self):
+        self.state.task.objective = "Inspect running processes and report VS Code's PID"
+        self.verify({
+            "task_complete": True, "answer": "Code.exe PID 4704",
+            "evidence": "The window shows Code.exe PID 4704.",
+            "observation_ids": [self.observation.observation_id],
+        })
+        self.assertEqual(self.state.status, AgentStatus.EXECUTING)
+        self.assertIn("Perform the requested operation", self.state.verification_feedback)
+
+    def test_planning_timeout_returns_failed_result(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"DESKTOP_AGENT_TRACE_DIR": directory}
+        ), patch.object(LLMEngine, "call", side_effect=APITimeoutError(request=MagicMock())):
+            result = DesktopAgent.run(DesktopTask(objective="Open an app"))
+        self.assertEqual(result.status.value, "FAILED")
+        self.assertIn("APITimeoutError", result.summary)
+
+    def test_compact_observation_bounds_long_values(self):
+        observation = Observation(scope=ObservationScope.UI_TREE, ui_tree=UIState(tree=[
+            UIElement(ref=ElementRef(name="Editor", control_type="DocumentControl"), value="x" * 12000),
+            UIElement(ref=ElementRef(name="Continue", control_type="ButtonControl")),
+        ]))
+        with patch.dict("os.environ", {"DESKTOP_AGENT_UI_FORMAT": "compact"}):
+            formatted = ContextManager.format_observation(observation)
+        self.assertIn("value truncated", formatted)
+        self.assertIn("Continue", formatted)
+        self.assertLess(len(formatted), 1000)
+
+    def test_existing_calculator_result_does_not_prove_calculation(self):
+        self.state.task.objective = "Use Calculator to compute 13 + 29"
+        self.state.task.instructions = ["Clear Calculator and enter the full expression during this run."]
+        self.verify({
+            "task_complete": True, "answer": "42", "evidence": "Calculator displays 42.",
+            "observation_ids": [self.observation.observation_id],
+        })
+        self.assertEqual(self.state.status, AgentStatus.EXECUTING)
+
+    def test_repeated_invalid_tool_is_rejected_without_dispatch(self):
+        invalid = ToolCall(tool_name="double_click_element", arguments={"element_ref": {"name": "file"}})
+        self.state.action_history.append(ActionRecord(
+            milestone_id=self.step.milestone_id, observation=self.observation,
+            llm_intent="Open file", tool_call=invalid,
+            tool_result=ToolResult(
+                success=False, status=ToolStatus.FAILED,
+                error=ExecutionError(type=ErrorType.VALIDATION_ERROR, message="Tool not found"),
+            ),
+        ))
+        with patch.object(ToolExecutor, "execute") as execute:
+            ExecutionController._execute_calls(
+                self.state, MagicMock(), self.step,
+                [ToolCall(tool_name=invalid.tool_name, arguments=invalid.arguments)],
+                "Retry",
+            )
+        execute.assert_not_called()
+        self.assertEqual(len(self.state.action_history), 1)
+        self.assertIn("Repeated invalid tool", self.state.verification_feedback)
+
+    def test_create_request_protects_populated_document(self):
+        self.state.task.objective = "Create a new note containing hello"
+        self.state.current_observation.ui_tree = UIState(tree=[UIElement(
+            ref=ElementRef(name="Text editor", control_type="DocumentControl"),
+            value="Existing note", is_focused=True,
+        )])
+        with patch.object(ToolExecutor, "execute") as execute:
+            ExecutionController._execute_calls(
+                self.state, MagicMock(), self.step,
+                [ToolCall(tool_name="keyboard_type", arguments={"text": "hello"})],
+                "Create note",
+            )
+        execute.assert_not_called()
+        self.assertIn("Create a new document", self.state.verification_feedback)
+
+        self.state.task.objective = "Edit this note to contain hello"
+        with patch.object(ToolExecutor, "execute", return_value=ToolResult(success=True)) as execute:
+            ExecutionController._execute_calls(
+                self.state, MagicMock(), self.step,
+                [ToolCall(tool_name="keyboard_type", arguments={"text": "hello"})],
+                "Edit note",
+            )
+        execute.assert_called_once()
 
     def test_unknown_observation_id_is_rejected(self):
         self.verify({
@@ -349,7 +498,9 @@ class ReliabilityTests(unittest.TestCase):
                 LLMEngine.call("inspect", str(image))
         sent = client.chat.completions.create.call_args.kwargs
         self.assertEqual(sent["model"], "vision-model")
-        self.assertEqual(sent["messages"][0]["content"][1]["type"], "image_url")
+        self.assertEqual(sent["messages"][0], {"role": "system", "content": SYSTEM_PROMPT})
+        self.assertEqual(sent["messages"][1]["role"], "user")
+        self.assertEqual(sent["messages"][1]["content"][1]["type"], "image_url")
 
 
 class EvaluationTests(unittest.TestCase):
@@ -402,6 +553,75 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(failure["classification"], "FALSE_SUCCESS")
 
 
+class BatchPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.step = Milestone(description="Inspect", completion_condition="Report results")
+        self.state = DesktopAgentState(
+            task=DesktopTask(objective="Inspect the desktop"),
+            trajectory=LocalTrajectory(objective="Inspect", milestones=[self.step]),
+            current_observation=Observation(
+                scope=ObservationScope.UI_TREE,
+                active_window=WindowRef(hwnd=100, title="Terminal"),
+            ),
+            status=AgentStatus.EXECUTING,
+        )
+
+    def execute(self, calls, results, manager=None):
+        manager = manager or MagicMock()
+        with patch.object(ToolExecutor, "execute", side_effect=results) as execute:
+            ExecutionController._execute_calls(self.state, manager, self.step, calls, "Inspect")
+        return execute
+
+    def test_read_only_batch_continues_after_independent_failure(self):
+        calls = [
+            ToolCall(tool_name="run_powershell", arguments={"command": "Get-Process"}),
+            ToolCall(tool_name="run_powershell", arguments={"command": "Get-Date"}),
+        ]
+        execute = self.execute(
+            calls,
+            [ToolResult(success=False), ToolResult(success=True, output="date")],
+        )
+        self.assertEqual(execute.call_count, 2)
+        self.assertEqual(len(self.state.action_history), 2)
+
+    def test_state_changing_batch_is_rejected(self):
+        calls = [
+            ToolCall(tool_name="run_powershell", arguments={"command": "Set-ItemProperty -Path HKCU:\\Demo"}),
+            ToolCall(tool_name="list_processes", arguments={}),
+        ]
+        execute = self.execute(calls, [ToolResult(success=True)])
+        execute.assert_not_called()
+        self.assertIn("State-changing", self.state.verification_feedback)
+
+    def test_screenshot_must_be_last_in_read_only_batch(self):
+        calls = [
+            ToolCall(tool_name="get_screenshot", arguments={}),
+            ToolCall(tool_name="list_processes", arguments={}),
+        ]
+        execute = self.execute(calls, [ToolResult(success=True)])
+        execute.assert_not_called()
+        self.assertIn("get_screenshot must be the final", self.state.verification_feedback)
+
+    def test_input_batch_stops_when_active_window_changes(self):
+        calls = [
+            ToolCall(tool_name="keyboard_type", arguments={"text": "a"}),
+            ToolCall(tool_name="keyboard_type", arguments={"text": "b"}),
+        ]
+
+        def refresh(state, _scope):
+            state.current_observation.active_window = WindowRef(hwnd=200, title="Other")
+
+        manager = MagicMock()
+        manager.refresh_if_stale.side_effect = refresh
+        execute = self.execute(
+            calls,
+            [ToolResult(success=True), ToolResult(success=True)],
+            manager,
+        )
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(len(self.state.action_history), 1)
+
+
 class ContextTests(unittest.TestCase):
     def test_file_offset_and_continuation(self):
         tools = SystemTools()
@@ -417,12 +637,36 @@ class ContextTests(unittest.TestCase):
         with patch("desktop_agent.tools.system.psutil.process_iter", return_value=processes):
             self.assertEqual(SystemTools().list_processes("code"), [{"name": "Code.exe"}])
 
+    def test_context_preserves_unique_earlier_evidence(self):
+        observation = Observation(scope=ObservationScope.UI_TREE)
+        state = DesktopAgentState(
+            task=DesktopTask(objective="Complete a state change"),
+            current_observation=observation,
+        )
+        state.action_history.append(ActionRecord(
+            milestone_id="milestone",
+            observation=observation,
+            llm_intent="Apply target",
+            tool_call=ToolCall(tool_name="run_powershell", arguments={"command": "set-target"}),
+            tool_result=ToolResult(success=True, output="target applied"),
+        ))
+        for index in range(5):
+            state.action_history.append(ActionRecord(
+                milestone_id="milestone",
+                observation=observation,
+                llm_intent="Check state",
+                tool_call=ToolCall(tool_name="run_powershell", arguments={"command": f"check-{index}"}),
+                tool_result=ToolResult(success=True, output=f"state {index}"),
+            ))
+
+        self.assertIn("target applied", ContextManager.format_evidence(state))
+
 
 class CompletionTests(unittest.TestCase):
     def setUp(self):
         self.step = Milestone(description="Calculate", completion_condition="Result visible")
         self.state = DesktopAgentState(
-            task=DesktopTask(objective="Calculate 2+2"),
+            task=DesktopTask(objective="Report the Calculator display"),
             trajectory=LocalTrajectory(objective="Calculate", milestones=[self.step]),
             status=AgentStatus.EXECUTING,
         )
@@ -513,3 +757,25 @@ class LoopGuardRegressionTests(unittest.TestCase):
             )
             self.assertTrue(self.state.tool_progress)
             self.state.no_progress_steps = 3
+
+    def test_repeated_successful_read_does_not_trigger_recovery(self):
+        call = ToolCall(
+            tool_name="run_powershell",
+            arguments={"command": "Get-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop'"},
+        )
+        result = ToolResult(success=True, output="wallpaper.jpg")
+        for _ in range(3):
+            LoopGuard.record_tool_progress(self.state, call, result)
+            self.state.action_history.append(ActionRecord(
+                milestone_id="milestone",
+                observation=self.state.current_observation,
+                llm_intent="Verify state",
+                tool_call=call,
+                tool_result=result,
+            ))
+            self.state.total_actions += 1
+
+        self.state.no_progress_steps = 3
+        self.assertTrue(self.state.last_action_read_only)
+        self.assertIsNone(LoopGuard.detect_loop(self.state.action_history))
+        self.assertIsNone(LoopGuard.detect_no_progress(self.state))

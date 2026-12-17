@@ -1,12 +1,15 @@
 from typing import List, Optional, Any
 import inspect
+import json
 import os
+from datetime import datetime, timezone
 from .models import (
     DesktopAgentState,
     ActionRecord,
     LocalTrajectory,
     Observation,
     MilestoneStatus,
+    ToolCall,
 )
 
 
@@ -37,14 +40,19 @@ class ContextManager:
             recent_errors=ContextManager.format_last_n_errors(state.errors, n=3),
             warnings=ContextManager.get_warnings(state),
             budget_remaining=state.task.budget.max_actions - state.total_actions,
+            llm_calls_remaining=max(0, state.task.budget.max_llm_calls - state.llm_calls),
+            seconds_remaining=max(0, int(state.task.budget.max_time_seconds - (
+                datetime.now(timezone.utc) - state.start_time
+            ).total_seconds())),
             tools=ContextManager.format_tools(registry) if registry else "No tools available.",
         )
 
     @staticmethod
     def format_prompt(**kwargs) -> str:
         return f"""
-[System Prompt]
-You are a Desktop Agent.
+[Execution Phase]
+Choose the next useful action from the current evidence. The shared Atlas system
+instructions apply. Prefer task_complete as soon as the original objective is proven.
 
 # Available Tools
 You have access to the following tools. To perform an action, use one of these tools EXACTLY as named and provide the correct arguments.
@@ -56,12 +64,20 @@ Window tools use the agent's WindowRef schema. Use the lowercase keys shown here
 {{"hwnd": 123456, "title": "Calculator", "process_id": 1234, "process_name": "CalculatorApp.exe", "automation_id": ""}}
 Prefer the exact `hwnd` from the current observation. Do not use UI Automation keys such as `Name` or `AutomationId` inside `window_ref`.
 For element tools, use lowercase ElementRef keys such as `name`, `control_type`, `automation_id`, and optionally `window_ref`.
+Copy reference values exactly from the observation, including control_type (for
+example ButtonControl, not Button). Scope ambiguous elements with their window_ref.
+Use the observed foreground window and focus to route keyboard input. Focus the
+intended window or control only when it is not already established by the observation.
+keyboard_type sends text to the current focus; it does not focus a field, replace
+existing text or submit it automatically. Use the appropriate shortcut when needed.
+After navigation or a window transition, use the refreshed observation before
+choosing a new target. Use double_click_element when the observed item needs a double-click.
 
 [Task]
 Objective: {kwargs.get('task_objective')}
 Expected Outcome: {kwargs.get('expected_outcome')}
-Constraints: {kwargs.get('constraints')}
-Instructions: {kwargs.get('instructions')}
+Task-specific constraints: {kwargs.get('constraints')}
+Task-specific instructions: {kwargs.get('instructions')}
 
 [Trajectory Overview]
 {kwargs.get('trajectory')}
@@ -82,7 +98,9 @@ Completion Condition: {kwargs.get('milestone_condition')}
 [Warnings]
 {kwargs.get('warnings')}
 
-Budget Remaining: {kwargs.get('budget_remaining')} actions
+Budget Remaining: {kwargs.get('budget_remaining')} actions,
+{kwargs.get('llm_calls_remaining', 'unknown')} decision/verification calls,
+{kwargs.get('seconds_remaining', 'unknown')} seconds. Leave room for final verification.
 
 # Output Format
 Respond ONLY with one JSON object. Choose exactly one of these schemas:
@@ -93,7 +111,7 @@ Respond ONLY with one JSON object. Choose exactly one of these schemas:
     "tool_name": "name_of_tool_from_available_tools",
     "arguments": {{"argument_name": "value"}}
   }},
-  "intent": "Explain what you are trying to do"
+  "intent": "Short purpose of this action"
 }}
 
 2. If the current milestone is satisfied:
@@ -122,26 +140,29 @@ Respond ONLY with one JSON object. Choose exactly one of these schemas:
   "tool_calls": [
     {{"tool_name": "name_of_tool", "arguments": {{"argument_name": "value"}}}}
   ],
-  "intent": "Explain the sequence"
+  "intent": "Short purpose of this sequence"
 }}
-Use at most four actions in one sequence. Keep all actions in the current
-foreground application and stop when an action changes the active window.
-Batch predictable input steps when their targets are already observed. Check the
-result after the sequence. Keep launches, waits and observations as single calls.
+Use at most four actions in one sequence, all with the same batch policy:
+- READ_ONLY: independent reads whose arguments are already known. A later call
+  cannot use an earlier result within the same sequence.
+- INPUT_SEQUENCE: predictable input within the current foreground application,
+  with established targets. End the sequence at a navigation, submission or
+  window transition that requires observing the result before choosing another action.
+- SINGLE_ONLY: run alone. This includes launching, focusing, double-clicking,
+  waiting and direct mutations. run_powershell is READ_ONLY only for commands
+  the registry recognizes as clearly read-only; otherwise run it alone.
+Do not mix policies. Put get_screenshot last. Read-only sequences continue through
+independent failures; input sequences stop on failure or active-window change.
+Use recorded results to identify which actions actually ran before continuing.
 
 The JSON keys above are parsed exactly by desktop_agent.llm.LLMEngine.parse_response.
 
 [Your Turn]
-Prefer task_complete when evidence answers the original request. Respect explicit
-actions and timing. A failed lookup can answer a question about visibility.
-Existing results do not prove you typed, calculated, inspected processes or waited
-in this run. Perform requested actions and verify their effects.
 When UI controls are missing and vision is available, call get_screenshot(analyze=true).
 For a screenshot file/path request, use analyze=false (the default).
 In visual mode a fresh full-desktop image accompanies subsequent decisions.
 Use image pixel coordinates for mouse_click only when the target is clearly
-visible. Prefer observed element references. Reobserve after navigation.
-Report only what was observed. Otherwise gather the missing evidence.
+visible. Prefer observed element references.
 Cite the recorded IDs supporting completion. For a window report, cite the
 observation ID. For explicit actions, cite the relevant tool call IDs.
 After verification rejects completion, address its feedback before retrying.
@@ -179,7 +200,11 @@ After verification rejects completion, address its feedback before retrying.
             signature_text = ", ".join(
                 argument.strip().lstrip("- ") for argument in args
             ) or "no arguments"
-            lines.append(f"- {name}({signature_text}) — {doc}")
+            policy = (
+                registry.batch_policy(ToolCall(tool_name=name, arguments={}))
+                if callable(getattr(registry, "batch_policy", None)) else "SINGLE_ONLY"
+            )
+            lines.append(f"- {name}({signature_text}) [{policy}] — {doc}")
 
         return "\n\n".join(lines)
 
@@ -242,7 +267,10 @@ After verification rejects completion, address its feedback before retrying.
                     if not element.is_enabled:
                         parts.append("disabled")
                     if element.value is not None:
-                        parts.append(f"value={element.value!r}")
+                        value = str(element.value)
+                        if len(value) > 500:
+                            value = value[:500] + "... [value truncated]"
+                        parts.append(f"value={value!r}")
                     row = " - " + " ".join(parts) + "\n"
                     if len(row) > remaining:
                         omitted = len(visible_elements) - index
@@ -268,12 +296,34 @@ After verification rejects completion, address its feedback before retrying.
     @staticmethod
     def format_evidence(state: DesktopAgentState) -> str:
         history = state.action_history
-        retained = [
-            record for record in history[:-5]
-            if record.tool_call.tool_name in {"read_file", "list_processes", "wait_until", "get_screenshot"}
-        ]
-        records = retained[-4:] + history[-5:]
+        recent = history[-5:]
+        recent_keys = {
+            ContextManager.action_key(record)
+            for record in recent
+        }
+        retained = []
+        seen = set(recent_keys)
+        for record in reversed(history[:-5]):
+            key = ContextManager.action_key(record)
+            if key in seen or not record.tool_result.success:
+                continue
+            retained.append(record)
+            seen.add(key)
+            if len(retained) == 4:
+                break
+        records = list(reversed(retained)) + recent
         return ContextManager.format_last_n_actions(records, len(records))
+
+    @staticmethod
+    def action_key(record: ActionRecord) -> str:
+        return json.dumps(
+            {
+                "tool": record.tool_call.tool_name,
+                "arguments": record.tool_call.arguments,
+            },
+            sort_keys=True,
+            default=str,
+        )
 
     @staticmethod
     def format_last_n_actions(history: List[ActionRecord], n: int) -> str:
@@ -296,11 +346,15 @@ After verification rejects completion, address its feedback before retrying.
             elapsed = record.tool_result.metadata.get("elapsed_seconds")
             if elapsed is not None:
                 status += f" ({elapsed:.3f}s)"
+            stderr = record.tool_result.metadata.get("stderr")
+            error_text = str(error) if error else "None"
+            if stderr:
+                error_text = f"{error_text}\n  stderr: {stderr}"
             lines.append(
                 f"Action -{i+1}: {record.tool_call.tool_name}({record.tool_call.arguments}) -> {status}\n"
                 f"  Action ID: {record.tool_call.call_id}\n"
                 f"  Output: {output}\n"
-                f"  Error: {error}"
+                f"  Error: {error_text}"
             )
         return "\n".join(lines)
 
@@ -333,4 +387,9 @@ After verification rejects completion, address its feedback before retrying.
     @staticmethod
     def get_warnings(state: DesktopAgentState) -> str:
         vision = "available" if os.environ.get("DESKTOP_AGENT_VISION_MODEL") else "unavailable"
-        return f"Screenshot vision is {vision}. " + (state.verification_feedback or "")
+        warning = f"Screenshot vision is {vision}."
+        if state.read_only_repeat_count >= 2:
+            warning += " The latest read-only result is unchanged. Use the existing result or choose a different check."
+        if state.verification_feedback:
+            warning += f" {state.verification_feedback}"
+        return warning

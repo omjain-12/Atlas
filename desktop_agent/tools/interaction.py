@@ -8,6 +8,7 @@ from .references import normalize_element_locator
 class InteractionTools:
     # --- Semantic Actions (Preferred) ---
     def click_element(self, element_ref: ElementRef) -> bool:
+        """Invoke an observed control, falling back to a single mouse click."""
         try:
             parent, locator = normalize_element_locator(element_ref)
             ctrl = auto.Control(searchFromControl=parent, **locator)
@@ -21,7 +22,20 @@ class InteractionTools:
         except Exception:
             return False
 
+    def double_click_element(self, element_ref: ElementRef) -> bool:
+        """Double-click an observed element, such as a file or folder, to open it."""
+        try:
+            parent, locator = normalize_element_locator(element_ref)
+            ctrl = auto.Control(searchFromControl=parent, **locator)
+            if not ctrl.Exists(0, 0):
+                return False
+            ctrl.DoubleClick()
+            return True
+        except Exception:
+            return False
+
     def type_in_element(self, text: str, element_ref: ElementRef) -> bool:
+        """Focus a control and replace its value; fallback SendKeys types at its caret."""
         try:
             parent, locator = normalize_element_locator(element_ref)
             ctrl = auto.Control(searchFromControl=parent, **locator)
@@ -37,6 +51,7 @@ class InteractionTools:
             return False
 
     def focus_element(self, element_ref: ElementRef) -> bool:
+        """Set keyboard focus to an observed control without entering text."""
         try:
             parent, locator = normalize_element_locator(element_ref)
             ctrl = auto.Control(searchFromControl=parent, **locator)
@@ -48,6 +63,7 @@ class InteractionTools:
             return False
 
     def select_element(self, element_ref: ElementRef) -> bool:
+        """Select an observed item, falling back to a single click; does not double-click."""
         try:
             parent, locator = normalize_element_locator(element_ref)
             ctrl = auto.Control(searchFromControl=parent, **locator)
@@ -89,6 +105,7 @@ class InteractionTools:
             return False
 
     def keyboard_type(self, text: str) -> bool:
+        """Type text at the current keyboard focus without first clearing the field."""
         try:
             if not text:
                 return True
@@ -111,6 +128,7 @@ class InteractionTools:
             return False
 
     def keyboard_shortcut(self, keys: List[str]) -> bool:
+        """Press a key or key combination in the foreground app, e.g. ['ctrl', 's']."""
         try:
             pyautogui.hotkey(*keys)
             return True

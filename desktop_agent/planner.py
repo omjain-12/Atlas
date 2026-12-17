@@ -1,4 +1,6 @@
 import json
+from openai import APIConnectionError, APITimeoutError
+from datetime import datetime, timezone
 from typing import Optional, List
 from .models import (
     DesktopTask,
@@ -9,6 +11,7 @@ from .models import (
 )
 from .llm import LLMEngine
 from .tracer import record_event
+from .context import ContextManager
 
 
 class PlanningError(ValueError):
@@ -23,6 +26,9 @@ Expected outcome: {task.expected_outcome}
 Constraints: {task.constraints}
 Instructions: {task.instructions}
 Use one milestone for a simple task. Add only meaningful intermediate outcomes.
+Return at most seven milestones. Plan results, not individual clicks or tool calls.
+Do not add default operating guidance as milestones or invent application workflows
+when the task leaves the method open. Keep required ordering in the completion conditions.
 Set requires_action=true for explicit actions such as typing, calculating,
 inspecting processes or monitoring an interval. Existing state cannot prove those
 actions occurred in this run. Use false for observation and desired-state goals.
@@ -45,7 +51,10 @@ Respond with JSON: {{"milestones": [{{"description": "...", "completion_conditio
             prompt = planning_prompt
             if attempt:
                 prompt += "\nPrevious output was invalid. Return valid JSON with non-empty milestones."
-            response_raw = LLMEngine.call(prompt)
+            response_raw = LLMEngine.call(
+                prompt,
+                timeout=max(1.0, task.budget.max_time_seconds),
+            )
             try:
                 milestones = LocalPlanner._parse_milestones(response_raw)
                 break
@@ -90,14 +99,24 @@ The previous execution trajectory has become invalid.
 {LocalPlanner.requirements(state.task)}
 Reason for replanning: {reason}
 Completed milestones: {satisfied}
+Recent execution evidence:
+{ContextManager.format_evidence(state)}
+Current desktop state:
+{ContextManager.format_observation(state.current_observation)}
 
 Produce a revised list of milestones to complete the remaining objective.
+Keep proven outcomes and task constraints. Change the failed approach using the
+error and latest evidence; do not repeat completed work or add speculative setup.
 Respond with JSON: {{"milestones": [{{"description": "...", "completion_condition": "...", "requires_action": false}}]}}
 """
         try:
-            response_raw = LLMEngine.call(replan_prompt)
+            elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
+            response_raw = LLMEngine.call(
+                replan_prompt,
+                timeout=max(1.0, state.task.budget.max_time_seconds - elapsed),
+            )
             new_milestones = LocalPlanner._parse_milestones(response_raw)
-        except PlanningError as error:
+        except (PlanningError, APIConnectionError, APITimeoutError) as error:
             record_event(
                 "PLANNING",
                 "replan_validation_failed",

@@ -65,6 +65,8 @@ class ObservationManager:
             if state.tool_progress:
                 state.no_progress_steps = 0
                 state.tool_progress = False
+            elif state.last_action_read_only and state.consecutive_failures == 0:
+                state.no_progress_steps = 0
             elif self.current_observation and self.fingerprint(self.current_observation) == self.fingerprint(obs):
                 state.no_progress_steps += 1
             else:
