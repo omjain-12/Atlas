@@ -25,7 +25,8 @@ class TestDesktopAgentMultiTask(unittest.TestCase):
 
         result = DesktopAgent.execute_task(
             objective=(
-                r"In Public Documents, create a folder called Atlas Expense Review. Make a text file inside it listing three expenses: travel 840, food 275, and supplies 185. Calculate the total and a 15% discount on the total using Calculator. Add both results to the file, save it, close it, then reopen it from File Explorer."
+                r"I want you to create a frontend or backend kind of thing, very easy, maybe streamlined, with minimal code. What I actually want is: in my frontend, I want a prompt thing, and when I hit Enter, that prompt should go to `DesktopAgent.execute_task`, and it should execute the task by `DesktopAgent`. In the frontend, just revert back the terminal things. Whatever the output terminals give, that is it. Just a very quick and very easy frontend. No complexities in code as well as in frontend. Project folder = C:\d\Codes\Atlas"
+                ""
             ),
             expected_outcome=(""),
             # Shared efficiency, preservation and evidence rules apply automatically.
