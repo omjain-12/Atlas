@@ -1,49 +1,113 @@
-import time
-from typing import Dict, Any
-from ..session import BrowserSessionManager
+from typing import Literal
+from urllib.parse import quote_plus, urlparse
+
+from ..models import InteractionMethod, VerificationLevel
+from .base import action
 
 
 class CoreTools:
-    def __init__(self, session: BrowserSessionManager):
-        self.session = session
+    def __init__(self, runtime):
+        self.runtime = runtime
 
-    def get_page_info(self) -> Dict[str, Any]:
-        """Returns lightweight metadata about the page without pulling the full DOM."""
-        page = self.session.get_active_page()
-        try:
-            ready_state = page.evaluate("document.readyState")
-        except Exception:
-            ready_state = "unknown"
-        return {"url": page.url, "title": page.title(), "ready_state": ready_state}
+    @action(
+        ends_batch=True,
+        timeout_ms=20000,
+        interaction_method=InteractionMethod.NAVIGATION,
+    )
+    def navigate(self, url: str, new_tab: bool = False):
+        """Open an HTTP(S) URL. This ends the action batch; inspect the new page next."""
+        if urlparse(url).scheme not in {"http", "https"}:
+            raise ValueError("Navigation requires an HTTP(S) URL.")
+        page = self.runtime.session.navigate(url, new_tab)
+        evidence = self.runtime.remember_evidence(
+            "navigation",
+            {"url": page.url, "title": page.title()},
+            verification_level=VerificationLevel.OBSERVED,
+        )
+        return {
+            "url": page.url,
+            "title": page.title(),
+            "evidence_id": evidence,
+            "verification_level": VerificationLevel.OBSERVED.value,
+        }
 
-    def navigate(self, url: str, new_tab: bool = False) -> Dict[str, Any]:
-        """Navigates the browser to a URL. Optionally opens it in a new tab."""
-        page = self.session.navigate(url, new_tab)
-        return {"status": "success", "url": page.url}
+    @action(
+        ends_batch=True,
+        timeout_ms=20000,
+        interaction_method=InteractionMethod.NAVIGATION,
+    )
+    def search(
+        self, query: str, engine: Literal["google", "bing", "duckduckgo"] = "google"
+    ):
+        """Search the web using the selected engine."""
+        urls = {
+            "google": "https://www.google.com/search?q=",
+            "bing": "https://www.bing.com/search?q=",
+            "duckduckgo": "https://duckduckgo.com/?q=",
+        }
+        return self.navigate(urls[engine] + quote_plus(query))
 
-    def search(self, query: str, engine: str = "google") -> Dict[str, Any]:
-        """Convenience method to search using a search engine."""
-        url = f"https://www.google.com/search?q={query}"
-        self.session.navigate(url)
-        return {"status": "success", "message": f"Searched {engine} for {query}"}
+    @action(ends_batch=True, interaction_method=InteractionMethod.NAVIGATION)
+    def go_back(self):
+        """Go back in browser history."""
+        page = self.runtime.session.get_active_page()
+        page.go_back(wait_until="domcontentloaded", timeout=10000)
+        return {"url": page.url}
 
-    def go_back(self) -> Dict[str, Any]:
-        """Standard browser history control - Back."""
-        self.session.get_active_page().go_back()
-        return {"status": "success", "message": "Navigated back"}
+    @action(ends_batch=True, interaction_method=InteractionMethod.NAVIGATION)
+    def go_forward(self):
+        """Go forward in browser history."""
+        page = self.runtime.session.get_active_page()
+        page.go_forward(wait_until="domcontentloaded", timeout=10000)
+        return {"url": page.url}
 
-    def go_forward(self) -> Dict[str, Any]:
-        """Standard browser history control - Forward."""
-        self.session.get_active_page().go_forward()
-        return {"status": "success", "message": "Navigated forward"}
+    @action(ends_batch=True, interaction_method=InteractionMethod.NAVIGATION)
+    def reload(self):
+        """Reload the current page."""
+        page = self.runtime.session.get_active_page()
+        page.reload(wait_until="domcontentloaded", timeout=10000)
+        return {"url": page.url}
 
-    def refresh(self) -> Dict[str, Any]:
-        """Standard browser history control - Refresh."""
-        self.session.get_active_page().reload()
-        return {"status": "success", "message": "Refreshed page"}
-
-    def wait(self, seconds: float) -> Dict[str, Any]:
-        """Pauses the agent to wait for animations or network requests to settle."""
-        # Using synchronous sleep since the controller is synchronous
-        time.sleep(min(seconds, 30))
-        return {"status": "success", "message": f"Waited {seconds} seconds"}
+    @action(
+        ends_batch=True,
+        mutating=False,
+        interaction_method=InteractionMethod.INSPECTION,
+    )
+    def wait_for(
+        self,
+        condition: Literal[
+            "text", "selector", "url", "ready", "network_idle", "editor_ready"
+        ],
+        value: str = "",
+        timeout_ms: int = 10000,
+    ):
+        """Wait for text, selector, URL, document readiness, network idle, or editor stability."""
+        timeout_ms = min(max(timeout_ms, 100), 15000)
+        page = self.runtime.session.get_active_page()
+        if condition == "selector":
+            page.locator(value).first.wait_for(state="visible", timeout=timeout_ms)
+        elif condition == "text":
+            page.get_by_text(value, exact=False).first.wait_for(
+                state="visible", timeout=timeout_ms
+            )
+        elif condition == "url":
+            page.wait_for_url(lambda url: value in url, timeout=timeout_ms)
+        elif condition == "network_idle":
+            page.wait_for_load_state("networkidle", timeout=timeout_ms)
+        elif condition == "editor_ready":
+            page.wait_for_function(
+                """() => Boolean(
+                    document.querySelector('[contenteditable="true"], textarea, .ace_editor, .monaco-editor, .cm-editor, .CodeMirror, iframe.docs-texteventtarget-iframe')
+                )""",
+                timeout=timeout_ms,
+            )
+        else:
+            page.wait_for_function(
+                "document.readyState !== 'loading'", timeout=timeout_ms
+            )
+        return {
+            "condition_met": True,
+            "condition": condition,
+            "url": page.url,
+            "verification_level": VerificationLevel.OBSERVED.value,
+        }

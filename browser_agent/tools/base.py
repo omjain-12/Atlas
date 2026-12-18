@@ -1,0 +1,393 @@
+import base64
+import json
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import urlparse
+
+from ..models import (
+    InteractionMethod,
+    RiskLevel,
+    ScreenshotRef,
+    VerificationLevel,
+)
+
+
+def action(
+    *,
+    ends_batch: bool = False,
+    domains: tuple = (),
+    capabilities: tuple = (),
+    timeout_ms: int = 10000,
+    mutating: bool = True,
+    risk_level: RiskLevel = RiskLevel.LOW,
+    interaction_method: Optional[InteractionMethod] = None,
+):
+    def decorate(function):
+        function.tool_options = {
+            "ends_batch": ends_batch,
+            "domains": domains,
+            "capabilities": capabilities,
+            "timeout_ms": timeout_ms,
+            "mutating": mutating,
+            "risk_level": risk_level,
+            "interaction_method": interaction_method,
+        }
+        return function
+
+    return decorate
+
+
+class ToolRuntime:
+    SCREENSHOT_TTL_SECONDS = 30.0
+
+    def __init__(self, session):
+        self.session = session
+        self.observation = None
+        self.page = None
+        self.handles = {}
+        self.tabs = {}
+        self.protected_tabs = set()
+        self.pending_image = None
+        self.screenshots = {}
+        self.evidence = {}
+        self.saved = {}
+        self.completion = None
+        self.artifacts = []
+        self.directory = (
+            Path(__file__).resolve().parents[2]
+            / "data"
+            / "browser-runs"
+            / uuid.uuid4().hex
+        )
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def screenshots_dir(self) -> Path:
+        return self.directory / "screenshots"
+
+    @property
+    def retained_dir(self) -> Path:
+        return self.directory / "retained"
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.directory / "artifacts"
+
+    def _register_artifact(self, path: Path) -> None:
+        text = str(path)
+        if text not in self.artifacts:
+            self.artifacts.append(text)
+
+    def trace_observation(self, observation) -> None:
+        path = self.directory / "observations.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot = {
+            "observation_id": observation.observation_id,
+            "timestamp": observation.timestamp.isoformat(),
+            "url": observation.url,
+            "title": observation.title,
+            "page_identity": observation.page_identity,
+            "active_tab_id": observation.active_tab_id,
+            "page_fingerprint": observation.page_fingerprint,
+            "page_capability": observation.page_capability.value,
+            "capability_confidence": observation.capability_confidence,
+            "capability_signals": observation.capability_signals,
+            "observation_confidence": observation.observation_confidence,
+            "total_interactive_elements": observation.total_interactive_elements,
+            "included_interactive_elements": observation.included_interactive_elements,
+            "observation_truncated": observation.observation_truncated,
+            "frames_count": len(observation.frames),
+            "editor_signals": observation.editor_signals.model_dump(mode="json"),
+            "focused_element": (
+                observation.focused_element.model_dump(mode="json")
+                if observation.focused_element
+                else None
+            ),
+            "browser_errors": observation.browser_errors[-5:],
+            "screenshot_id": (
+                observation.screenshot_ref.screenshot_id
+                if observation.screenshot_ref
+                else None
+            ),
+        }
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(snapshot, ensure_ascii=False) + "\n")
+        self._register_artifact(path)
+
+    def trace(
+        self,
+        tool_call,
+        result,
+        step_number: int = 0,
+        milestone_id: str = "",
+        duration_ms: float = 0.0,
+        evidence_ids: Optional[list[str]] = None,
+    ) -> None:
+        path = self.directory / "actions.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        obs = self.observation
+        entry = {
+            "timestamp": time.time(),
+            "step": step_number,
+            "milestone_id": milestone_id,
+            "tool_name": tool_call.tool_name,
+            "arguments": tool_call.arguments,
+            "tab_id": obs.active_tab_id if obs else None,
+            "url": obs.url if obs else "",
+            "page_fingerprint": obs.page_fingerprint if obs else "",
+            "observation_id": obs.observation_id if obs else None,
+            "interaction_method": (
+                result.interaction_method.value if result.interaction_method else None
+            ),
+            "verification_level": (
+                result.verification_level.value if result.verification_level else None
+            ),
+            "evidence_ids": evidence_ids or [],
+            "duration_ms": round(duration_ms, 2),
+            "ends_batch": bool(result.metadata.get("ends_batch", False)),
+            "call": tool_call.model_dump(mode="json"),
+            "result": result.model_dump(mode="json"),
+        }
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self._register_artifact(path)
+
+    def write_result(self, task_result) -> None:
+        path = self.directory / "result.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(task_result.model_dump_json(indent=2), encoding="utf-8")
+        self._register_artifact(path)
+
+    def page_identity(self, page=None) -> str:
+        target = page or self.session.get_active_page()
+        for key, existing in self.tabs.items():
+            if existing == target:
+                return key
+        key = "tab-" + uuid.uuid4().hex[:8]
+        self.tabs[key] = target
+        return key
+
+    def mark_protected_tab(self, page=None) -> str:
+        tab_id = self.page_identity(page)
+        self.protected_tabs.add(tab_id)
+        return tab_id
+
+    def tab_refs(self):
+        pages = self.session.get_pages()
+        active_page = self.session.get_active_page()
+        for page in pages:
+            if page not in self.tabs.values():
+                self.tabs["tab-" + uuid.uuid4().hex[:8]] = page
+        refs = []
+        for key, page in self.tabs.items():
+            if page in pages and not page.is_closed():
+                try:
+                    title = page.title()
+                    url = page.url
+                except Exception:
+                    title, url = "", ""
+                refs.append(
+                    {
+                        "tab_id": key,
+                        "title": title,
+                        "url": url,
+                        "active": page == active_page,
+                    }
+                )
+        return refs
+
+    def bind(self, observation) -> None:
+        for handle in self.handles.values():
+            try:
+                handle.dispose()
+            except Exception:
+                pass
+        self.handles = {}
+        self.observation = observation
+        self.page = self.session.get_active_page()
+
+        frame_map = {"main": self.page}
+        try:
+            all_frames = list(self.page.frames)
+            main_frame = getattr(self.page, "main_frame", all_frames[0] if all_frames else None)
+            for idx, frame in enumerate(all_frames):
+                if frame != main_frame:
+                    frame_map[f"frame-{idx}"] = frame
+        except Exception:
+            pass
+
+        for element in observation.dom_elements:
+            scope = frame_map.get(element.frame_id, self.page)
+            try:
+                handle = scope.query_selector(
+                    f'[data-browser-agent-ref="{element.element_ref}"]'
+                )
+            except Exception:
+                handle = None
+            if handle:
+                self.handles[element.element_ref] = handle
+
+        tab_id = self.page_identity(self.page)
+        observation.page_identity = tab_id
+        observation.active_tab_id = tab_id
+        refs = self.tab_refs()
+        if refs:
+            from ..models import TabRef
+
+            observation.tabs = [TabRef(**ref) for ref in refs]
+
+    def target(self, element_ref: int, observation_id: str):
+        if not self.observation or observation_id != self.observation.observation_id:
+            raise ValueError(
+                "Stale observation_id. Use the newest browser observation."
+            )
+        page = self.session.get_active_page()
+        if page != self.page or page.url != self.observation.url:
+            raise ValueError(
+                "Page changed. Observe again before using element references."
+            )
+        handle = self.handles.get(element_ref)
+        if not handle or not handle.evaluate("(el) => el.isConnected"):
+            raise ValueError("Element is no longer available. Observe again.")
+        return handle
+
+    def remember_evidence(
+        self,
+        kind: str,
+        data: Dict[str, Any],
+        verification_level: VerificationLevel = VerificationLevel.OBSERVED,
+    ) -> str:
+        key = "evidence-" + uuid.uuid4().hex[:10]
+        self.evidence[key] = {
+            "kind": kind,
+            "verification_level": verification_level.value,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            **data,
+        }
+        return key
+
+    def retain(self, data: Any) -> str:
+        key = "content-" + uuid.uuid4().hex[:10]
+        self.retained_dir.mkdir(parents=True, exist_ok=True)
+        path = self.retained_dir / f"{key}.json"
+        path.write_text(
+            json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8"
+        )
+        self.saved[key] = path
+        self._register_artifact(path)
+        return key
+
+    def _safe_path(self, base: Path, name: str) -> Path:
+        if not name or not str(name).strip():
+            raise ValueError("File name cannot be empty.")
+        root = base.resolve()
+        candidate = (base / name).resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError("File must remain inside this run's artifact directory.")
+        return candidate
+
+    def file(self, name: str) -> Path:
+        return self._safe_path(self.directory, name)
+
+    def artifact_file(self, name: str) -> Path:
+        clean = str(name)
+        if clean.startswith(("artifacts/", "artifacts\\")):
+            clean = clean.split("/", 1)[1] if "/" in clean else clean.split("\\", 1)[1]
+        return self._safe_path(self.artifacts_dir, clean)
+
+    def resolve_read(self, name: str) -> Path:
+        for base in (self.directory, self.artifacts_dir, self.retained_dir):
+            candidate = self._safe_path(base, name)
+            if candidate.is_file():
+                return candidate
+        return self.file(name)
+
+    def capture(self) -> Dict[str, Any]:
+        page = self.session.get_active_page()
+        shot_id = "shot-" + uuid.uuid4().hex[:10]
+        dimensions = page.evaluate(
+            "({width:innerWidth,height:innerHeight,x:scrollX,y:scrollY})"
+        )
+        data = page.screenshot()
+        if not isinstance(data, (bytes, bytearray)):
+            raise RuntimeError("Browser screenshot did not return image bytes.")
+        self.screenshots_dir.mkdir(parents=True, exist_ok=True)
+        path = self._safe_path(self.screenshots_dir, f"{shot_id}.png")
+        path.write_bytes(data)
+
+        now = datetime.now(timezone.utc)
+        page_id = self.page_identity(page)
+        shot_ref = ScreenshotRef(
+            screenshot_id=shot_id,
+            page_id=page_id,
+            url=page.url,
+            viewport={
+                "width": int(dimensions["width"]),
+                "height": int(dimensions["height"]),
+            },
+            scroll={"x": int(dimensions["x"]), "y": int(dimensions["y"])},
+            captured_at=now,
+            expires_at=now + timedelta(seconds=self.SCREENSHOT_TTL_SECONDS),
+            artifact_path=str(path),
+        )
+        self.screenshots[shot_id] = {
+            "ref": shot_ref,
+            "page": page,
+            "page_id": page_id,
+            "url": page.url,
+            "dimensions": dimensions,
+            "expires_monotonic": time.monotonic() + self.SCREENSHOT_TTL_SECONDS,
+        }
+        self.pending_image = "data:image/png;base64," + base64.b64encode(data).decode()
+        self._register_artifact(path)
+        return shot_ref.model_dump(mode="json")
+
+    def validate_screenshot(
+        self,
+        screenshot_id: Optional[str],
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        if not screenshot_id:
+            raise ValueError("Coordinate actions require a screenshot_id.")
+        page = self.session.get_active_page()
+        shot = self.screenshots.get(screenshot_id)
+        if (
+            not shot
+            or shot["page"] != page
+            or shot["page_id"] != self.page_identity(page)
+            or shot["url"] != page.url
+        ):
+            raise ValueError("Coordinate action requires a screenshot of this active page.")
+        current = page.evaluate(
+            "({width:innerWidth,height:innerHeight,x:scrollX,y:scrollY})"
+        )
+        if current != shot["dimensions"] or time.monotonic() > shot["expires_monotonic"]:
+            raise ValueError(
+                "Screenshot expired or viewport/scroll changed. Take another screenshot."
+            )
+        if x is not None or y is not None:
+            if (
+                x is None
+                or y is None
+                or not (0 <= x < current["width"] and 0 <= y < current["height"])
+            ):
+                raise ValueError("Coordinates must be inside the screenshot viewport.")
+        return shot, current
+
+    def host(self) -> str:
+        return urlparse(self.session.get_active_page().url).hostname or ""
+
+
+def bounded(value: Any, limit: int = 18000) -> Any:
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    if len(text) <= limit:
+        return value
+    return {
+        "preview": text[: limit - 200],
+        "truncated": True,
+        "original_characters": len(text),
+    }

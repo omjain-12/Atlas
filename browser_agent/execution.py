@@ -1,129 +1,379 @@
+import os
+from datetime import datetime, timezone
+
 from loguru import logger
-from .models import BrowserAgentState, AgentStatus, ToolCall, ToolResult, ActionRecord
-from .observation import BrowserObservationManager
-from .milestone import MilestoneEvaluator
+
 from .context import ContextManager
 from .llm import LLMEngine, LLMResponseType
 from .loop_guard import LoopGuard
-from .recovery import RecoveryManager
+from .message_manager import MessageManager
+from .models import (
+    ActionRecord,
+    AgentStatus,
+    BrowserAgentState,
+    ErrorType,
+    ExecutionError,
+    HumanInterventionState,
+    PageCapability,
+    ScreenshotRef,
+    ToolCall,
+    ToolResult,
+)
+from .observation import BrowserObservationManager
 from .planner import LocalPlanner
+from .recovery import RecoveryManager
 from .tools.registry import BrowserToolRegistry
+from .verification import assess_verification_level, verify_completion
+
+VISUAL_CAPABILITIES = {
+    PageCapability.CANVAS_APPLICATION,
+    PageCapability.VISUAL_ONLY,
+}
 
 
 class ToolExecutor:
     @staticmethod
-    def execute(registry: BrowserToolRegistry, tool_call: ToolCall) -> ToolResult:
-        logger.info(f"Executing tool: {tool_call.tool_name} with params: {tool_call.arguments}")
+    def execute(
+        registry: BrowserToolRegistry,
+        tool_call: ToolCall,
+        step_number: int = 0,
+        milestone_id: str = "",
+    ) -> ToolResult:
+        logger.info(
+            "Executing browser tool={} arguments={}",
+            tool_call.tool_name,
+            tool_call.arguments,
+        )
         result = registry.execute(tool_call)
+        evidence_ids = []
+        if isinstance(result.output, dict):
+            for key in ("evidence_id", "source_evidence_id"):
+                if result.output.get(key):
+                    evidence_ids.append(str(result.output[key]))
+        registry.runtime.trace(
+            tool_call,
+            result,
+            step_number=step_number,
+            milestone_id=milestone_id,
+            duration_ms=float(result.metadata.get("duration_ms", 0.0)),
+            evidence_ids=evidence_ids,
+        )
         if result.success:
-            logger.debug(f"Tool {tool_call.tool_name} succeeded.")
+            logger.debug("Browser tool succeeded: {}", tool_call.tool_name)
         else:
-            logger.error(f"Tool {tool_call.tool_name} failed: {result.error}")
+            logger.error(
+                "Browser tool failed: {}",
+                result.error.message if result.error else "unknown error",
+            )
         return result
 
 
 class BrowserExecutionController:
     @staticmethod
-    def run(state: BrowserAgentState, obs_manager: BrowserObservationManager, registry: BrowserToolRegistry):
-        logger.info("BrowserExecutionController started run loop.")
-        while state.status == AgentStatus.EXECUTING:
-            logger.debug(f"Action count: {state.total_actions}/{state.task.budget.max_actions}")
-            if state.total_actions >= state.task.budget.max_actions:
-                logger.warning("Max actions budget reached. Failing task.")
-                state.status = AgentStatus.FAILED
-                break
+    def _vision_model() -> str:
+        return os.environ.get("ATLAS_VISION_MODEL", "").strip()
 
-            # 1. Automatic Internal Observation
-            state.current_observation = obs_manager.observe()
-            logger.debug(f"Observed URL: {state.current_observation.url}")
-
-            # 2. Milestone Evaluation
-            current_milestone = LocalPlanner.get_active_milestone(state)
-            if not current_milestone:
-                # All milestones finished
-                logger.info("All milestones completed. Moving to VERIFYING status.")
-                state.status = AgentStatus.VERIFYING
-                break
-
-            # 3. Context & LLM
-            context_prompt = ContextManager.build(state, registry)
-            
-            import os
-            complexity = getattr(current_milestone, "complexity", "reasoning")
-            model_name = os.environ.get(
-                "EXECUTION_MODELS_FAST" if complexity == "mechanical" else "EXECUTION_MODELS_FULL",
-                "openai/qwen.qwen3-235b-a22b-2507"
+    @staticmethod
+    def _maybe_capture_screenshot(
+        obs_manager: BrowserObservationManager,
+        registry: BrowserToolRegistry,
+        state: BrowserAgentState,
+        last_semantic_failed: bool,
+    ) -> None:
+        obs = state.current_observation
+        if obs is None or registry.runtime.pending_image is not None:
+            return
+        should_capture = (
+            getattr(obs_manager, "_screenshots_enabled", False)
+            or obs.page_capability in VISUAL_CAPABILITIES
+            or last_semantic_failed
+        )
+        if not should_capture:
+            return
+        if not BrowserExecutionController._vision_model():
+            logger.warning(
+                "Skipping automatic screenshot: ATLAS_VISION_MODEL is not configured."
             )
-            
-            logger.debug(f"Querying LLM for next action (complexity: {complexity}, model: {model_name})...")
-            response = LLMEngine.decide(context_prompt, model_name=model_name)
-            logger.debug(f"LLM Response Type: {response.type}")
+            return
+        try:
+            shot = registry.runtime.capture()
+            obs.screenshot_ref = ScreenshotRef(**shot)
+            obs.screenshot_path = shot.get("artifact_path")
+        except Exception as exc:
+            logger.debug("Automatic screenshot skipped: {}", exc)
 
-            # 4. Handle LLM Response
-            if response.is_tool_call() and response.tool_calls:
-                for tool_call in response.tool_calls:
-                    if state.status != AgentStatus.EXECUTING:
+    @staticmethod
+    def run(
+        state: BrowserAgentState,
+        obs_manager: BrowserObservationManager,
+        registry: BrowserToolRegistry,
+        message_manager: MessageManager,
+    ) -> None:
+        loop_warnings = 0
+        last_semantic_failed = False
+        state.status = AgentStatus.EXECUTING
+
+        while state.status == AgentStatus.EXECUTING:
+            elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
+            if state.total_actions >= state.task.budget.max_actions:
+                state.status = AgentStatus.FAILED
+                state.errors.append(
+                    ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message="Maximum action budget reached.",
+                        is_retriable=False,
+                    )
+                )
+                break
+            if elapsed >= state.task.budget.max_time_seconds:
+                state.status = AgentStatus.FAILED
+                state.errors.append(
+                    ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message="Maximum task time reached.",
+                        is_retriable=False,
+                    )
+                )
+                break
+
+            state.current_observation = obs_manager.observe()
+            registry.bind(state.current_observation)
+            BrowserExecutionController._maybe_capture_screenshot(
+                obs_manager, registry, state, last_semantic_failed
+            )
+            registry.runtime.trace_observation(state.current_observation)
+            LocalPlanner.active_milestone(state)
+            state.step_number += 1
+
+            prompt_messages = ContextManager.build_messages(
+                state, registry, message_manager
+            )
+            model_name = os.environ.get(
+                "EXECUTION_MODELS_FULL", "openai/qwen.qwen3-235b-a22b-2507"
+            )
+            if isinstance(prompt_messages[-1]["content"], list):
+                model_name = BrowserExecutionController._vision_model()
+                if not model_name:
+                    registry.runtime.pending_image = None
+                    message_manager.add(
+                        "user",
+                        "Screenshot was captured but ATLAS_VISION_MODEL is not configured. "
+                        "Continue with DOM/accessibility tools or request human help.",
+                    )
+                    model_name = os.environ.get(
+                        "EXECUTION_MODELS_FULL", "openai/qwen.qwen3-235b-a22b-2507"
+                    )
+            response = LLMEngine.decide(prompt_messages, model_name=model_name)
+            state.last_model_output = response.output
+            message_manager.record_decision(response.raw or "{}")
+
+            if response.output.memory:
+                note = response.output.memory.strip()
+                if note and note not in state.memory_notes:
+                    state.memory_notes.append(note[:400])
+                    if len(state.memory_notes) > 20:
+                        state.memory_notes = state.memory_notes[-20:]
+
+            logger.info(
+                "Agent step={} capability={} response={} actions={}",
+                state.step_number,
+                state.current_observation.page_capability.value,
+                response.type.value,
+                len(response.tool_calls),
+            )
+
+            existing_plan = [item.description for item in state.plan_items]
+            if response.output.plan and response.output.plan != existing_plan:
+                LocalPlanner.apply_plan(state, response.output.plan)
+                LocalPlanner.active_milestone(state)
+
+            if response.type == LLMResponseType.NEEDS_HUMAN:
+                shot_info = {}
+                if state.current_observation.screenshot_ref is None:
+                    try:
+                        shot = registry.runtime.capture()
+                        state.current_observation.screenshot_ref = ScreenshotRef(**shot)
+                        state.current_observation.screenshot_path = shot.get("artifact_path")
+                        shot_info = {
+                            "screenshot_id": shot.get("screenshot_id"),
+                            "screenshot_path": shot.get("artifact_path"),
+                        }
+                    except Exception:
+                        pass
+                else:
+                    shot_info = {
+                        "screenshot_id": state.current_observation.screenshot_ref.screenshot_id,
+                        "screenshot_path": state.current_observation.screenshot_path,
+                    }
+                state.status = AgentStatus.WAITING_FOR_HUMAN
+                state.human_intervention_count += 1
+                state.human_intervention = HumanInterventionState(
+                    reason=response.output.human_reason
+                    or "Agent requested human help.",
+                    prompt=response.output.human_reason
+                    or "Complete the requested browser step.",
+                    context={
+                        "url": state.current_observation.url,
+                        "capability": state.current_observation.page_capability.value,
+                        **shot_info,
+                    },
+                )
+                break
+
+            if response.type == LLMResponseType.NEEDS_REPLANNING:
+                if not RecoveryManager.attempt_recovery(
+                    state,
+                    response.output.replan_reason
+                    or "The model requested a strategy change.",
+                ):
+                    break
+                continue
+
+            if response.output.actions:
+                for tool_call in response.output.actions[
+                    : state.task.budget.max_actions_per_step
+                ]:
+                    if state.total_actions >= state.task.budget.max_actions:
                         break
-                        
-                    result = ToolExecutor.execute(registry, tool_call)
+                    if (
+                        datetime.now(timezone.utc) - state.start_time
+                    ).total_seconds() >= state.task.budget.max_time_seconds:
+                        break
+
+                    milestone = LocalPlanner.active_milestone(state)
+                    milestone_id = milestone.milestone_id if milestone else ""
+                    result = ToolExecutor.execute(
+                        registry,
+                        tool_call,
+                        step_number=state.step_number,
+                        milestone_id=milestone_id,
+                    )
+                    evidence_ids = []
+                    if isinstance(result.output, dict):
+                        for key in ("evidence_id", "source_evidence_id"):
+                            if result.output.get(key):
+                                evidence_ids.append(str(result.output[key]))
 
                     record = ActionRecord(
-                        milestone_id=current_milestone.milestone_id,
+                        milestone_id=milestone_id,
+                        step_number=state.step_number,
                         observation=state.current_observation,
-                        llm_intent=response.intent or "No intent provided",
+                        llm_intent=response.output.next_goal
+                        or response.output.evaluation,
                         tool_call=tool_call,
                         tool_result=result,
+                        page_fingerprint=state.current_observation.page_fingerprint,
+                        interaction_method=result.interaction_method,
+                        evidence_ids=evidence_ids,
+                        duration_ms=float(result.metadata.get("duration_ms", 0.0)),
+                        ended_batch=bool(result.metadata.get("ends_batch", False)),
                     )
-
                     state.action_history.append(record)
                     state.total_actions += 1
-
-                    loop_warning = LoopGuard.detect_loop(state.action_history)
-                    if loop_warning:
-                        logger.warning(f"Loop detected: {loop_warning}. Attempting recovery.")
-                        state.status = AgentStatus.RECOVERING
-                        RecoveryManager.attempt_recovery(state, loop_warning)
-                        break
+                    state.artifact_paths = registry.runtime.artifacts[:]
+                    message_manager.record_tool_result(
+                        tool_call.tool_name,
+                        str(result.output if result.success else result.error),
+                    )
 
                     if not result.success:
+                        last_semantic_failed = bool(
+                            result.metadata.get("mutating", True)
+                        ) or tool_call.tool_name in {
+                            "focus",
+                            "click",
+                            "double_click",
+                            "right_click",
+                            "input",
+                            "insert_text",
+                            "select_dropdown",
+                            "upload_file",
+                        }
                         state.consecutive_failures += 1
-                        logger.warning(f"Consecutive failures: {state.consecutive_failures}")
-                        if state.consecutive_failures > state.task.budget.max_consecutive_failures:
-                            logger.error("Max consecutive failures reached. Attempting recovery.")
-                            state.status = AgentStatus.RECOVERING
+                        if result.error:
+                            state.errors.append(result.error)
+                        if (
+                            state.consecutive_failures
+                            > state.task.budget.max_consecutive_failures
+                        ):
                             RecoveryManager.attempt_recovery(
-                                state, "Repeated tool failures"
+                                state, "Repeated browser tool failures."
                             )
-                        break  # Stop executing further tool calls in chain if one fails
-                    else:
-                        state.consecutive_failures = 0
+                        break
 
-            elif response.is_milestone_satisfied():
-                logger.info("LLM reported milestone satisfied.")
-                LocalPlanner.advance(state, response.evidence)
+                    last_semantic_failed = False
 
-            elif response.needs_replanning():
-                logger.info(f"LLM requested replanning. Reason: {response.reason}")
-                state.status = AgentStatus.REPLANNING
-                new_trajectory = LocalPlanner.replan(state, response.reason)
-                if new_trajectory:
-                    logger.info("Replanning successful.")
-                    state.trajectory = new_trajectory
-                    state.status = AgentStatus.EXECUTING
+                    if tool_call.tool_name == "done":
+                        try:
+                            verified, reason = verify_completion(
+                                state, registry.runtime.completion
+                            )
+                        except Exception as exc:
+                            verified, reason = False, str(exc)
+                        state.verification_level = assess_verification_level(
+                            state, verified
+                        )
+                        if verified:
+                            state.final_answer = registry.runtime.completion["answer"]
+                            state.verified_evidence = [reason]
+                            state.status = AgentStatus.COMPLETED
+                        elif not registry.runtime.completion["success"]:
+                            state.status = AgentStatus.FAILED
+                            state.final_answer = registry.runtime.completion["answer"]
+                        else:
+                            message_manager.add(
+                                "user", "Completion verification rejected: " + reason
+                            )
+                            state.consecutive_failures += 1
+                            if (
+                                state.consecutive_failures
+                                >= state.task.budget.max_consecutive_failures
+                            ):
+                                state.status = AgentStatus.FAILED
+                        break
+
                     state.consecutive_failures = 0
-                else:
-                    logger.error("Replanning failed.")
-                    state.status = AgentStatus.FAILED
+                    warning = LoopGuard.detect_loop(
+                        state.action_history, state.current_observation
+                    )
+                    state.last_loop_warning = warning
+                    if warning:
+                        loop_warnings += 1
+                        logger.warning("Loop warning {}: {}", loop_warnings, warning)
+                        if loop_warnings >= 2:
+                            RecoveryManager.attempt_recovery(state, warning)
+                            break
+                    else:
+                        loop_warnings = 0
+                    if result.metadata.get("ends_batch"):
+                        break
 
-            elif response.type == LLMResponseType.NEEDS_HUMAN:
-                logger.info("LLM requested human intervention.")
-                state.status = AgentStatus.WAITING_FOR_HUMAN
-                break
+                continue
 
-            else:  # PARSE_ERROR
+            if response.output.done:
+                message_manager.add(
+                    "user",
+                    "Use the done tool with observed evidence_ids. Completion needs verification.",
+                )
                 state.consecutive_failures += 1
-                logger.error(f"Parse error from LLM. Consecutive failures: {state.consecutive_failures}")
-                if state.consecutive_failures > 3:
-                    logger.critical("Too many parse errors. Failing task.")
+                if (
+                    state.consecutive_failures
+                    >= state.task.budget.max_consecutive_failures
+                ):
                     state.status = AgentStatus.FAILED
-                    break
+                continue
+
+            state.consecutive_failures += 1
+            message_manager.add(
+                "user",
+                "No executable action was returned. Choose a registered tool, or call done with evidence_ids.",
+            )
+            state.errors.append(
+                ExecutionError(
+                    type=ErrorType.LLM_ERROR,
+                    message="The model returned no action or completion signal.",
+                    is_retriable=True,
+                )
+            )
+            if state.consecutive_failures > 3:
+                state.status = AgentStatus.FAILED

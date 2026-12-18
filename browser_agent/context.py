@@ -1,207 +1,197 @@
-from typing import List, Optional, Any
-import inspect
-from .models import (
-    BrowserAgentState,
-    ActionRecord,
-    LocalTrajectory,
-    BrowserObservation,
-    MilestoneStatus,
-)
+import json
+from typing import Any, Dict, List
+
+from .message_manager import MessageManager
+from .models import BrowserAgentState, BrowserObservation
 
 
 class ContextManager:
-    @staticmethod
-    def build(state: BrowserAgentState, registry=None) -> str:
-        current_milestone = None
-        if state.trajectory:
-            for m in state.trajectory.milestones:
-                if m.milestone_id == state.current_milestone_id:
-                    current_milestone = m
-                    break
+    MAX_STATE_CHARS = 80000
 
-        return ContextManager.format_prompt(
-            task_objective=state.task.objective,
-            expected_outcome=state.task.expected_outcome,
-            constraints=state.task.constraints,
-            trajectory=ContextManager.format_trajectory(state.trajectory),
-            current_milestone=(
-                current_milestone.description if current_milestone else "None"
+    @staticmethod
+    def build_messages(
+        state: BrowserAgentState,
+        registry: Any,
+        messages: MessageManager,
+    ) -> List[Dict[str, Any]]:
+        current_state = ContextManager.build_state_prompt(state, registry)
+        result = messages.build(current_state)
+        if registry.runtime.pending_image:
+            result[-1]["content"] = [
+                {"type": "text", "text": current_state},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": registry.runtime.pending_image},
+                },
+            ]
+            registry.runtime.pending_image = None
+        return result
+
+    @staticmethod
+    def build(state: BrowserAgentState, registry: Any = None) -> str:
+        return ContextManager.build_state_prompt(state, registry)
+
+    @staticmethod
+    def build_state_prompt(state: BrowserAgentState, registry: Any) -> str:
+        observation = state.current_observation
+        task = state.task
+        browser_state = ContextManager._observation(observation)
+        payload: Dict[str, Any] = {
+            "task": {
+                "objective": task.objective,
+                "instructions": task.instructions,
+                "expected_outcome": task.expected_outcome,
+                "constraints": task.constraints,
+            },
+            "step": state.step_number,
+            "current_goal": state.current_goal,
+            "memory": state.memory_notes[-10:],
+            "plan": [
+                {"description": item.description, "status": item.status.value}
+                for item in state.plan_items
+            ],
+            "browser_state": browser_state,
+            "recent_actions": [
+                {
+                    "tool": record.tool_call.tool_name,
+                    "arguments": record.tool_call.arguments,
+                    "method": (
+                        record.interaction_method.value
+                        if record.interaction_method
+                        else None
+                    ),
+                    "verification": (
+                        record.tool_result.verification_level.value
+                        if record.tool_result.verification_level
+                        else None
+                    ),
+                    "success": record.tool_result.success,
+                    "result": str(record.tool_result.output)[:1200]
+                    if record.tool_result.success
+                    else record.tool_result.error.message
+                    if record.tool_result.error
+                    else None,
+                }
+                for record in state.action_history[-8:]
+            ],
+            "recent_errors": [error.message for error in state.errors[-5:]],
+            "loop_warning": state.last_loop_warning,
+            "retained_content": list(registry.runtime.saved) if registry else [],
+            "evidence_ids": (
+                {
+                    key: entry.get("kind")
+                    for key, entry in list(registry.runtime.evidence.items())[-16:]
+                }
+                if registry
+                else {}
             ),
-            milestone_condition=(
-                current_milestone.completion_condition if current_milestone else "None"
-            ),
-            history=ContextManager.format_history(state.action_history),
-            observation=ContextManager.format_observation(state.current_observation),
-            viewport_info=ContextManager.format_viewport_info(state.current_observation),
-            errors=ContextManager.format_errors(state.errors),
-            tools=ContextManager.format_tools(registry) if registry else "No tools available.",
-        )
+            "available_tools": registry.describe() if registry else [],
+            "output_schema": {
+                "evaluation": "what the current state means",
+                "memory": "short durable fact to retain if needed",
+                "next_goal": "the next observable state to reach",
+                "plan": ["optional ordered milestones"],
+                "actions": [
+                    {
+                        "name": "registered tool name",
+                        "parameters": "validated tool arguments",
+                    }
+                ],
+                "completion": "Call the done tool in actions with answer, success, and observed evidence_ids.",
+                "needs_human": False,
+                "human_reason": "exact reason and action requested if human help is required",
+                "replan": False,
+                "replan_reason": "reason if the current strategy is blocked",
+            },
+        }
+        return ContextManager._bounded_serialize(payload, browser_state)
 
     @staticmethod
-    def format_tools(registry) -> str:
-        if not registry or not registry.tools:
-            return "No tools available."
-        
-        lines = []
-        for name, func in registry.tools.items():
-            doc = inspect.getdoc(func) or "No description provided."
-            sig = inspect.signature(func)
-            
-            # Format arguments
-            args = []
-            for param_name, param in sig.parameters.items():
-                if param_name == 'self':
-                    continue
-                type_name = param.annotation.__name__ if hasattr(param.annotation, '__name__') else str(param.annotation)
-                if type_name == "_empty":
-                    type_name = "Any"
-                
-                required = "Optional" if param.default != inspect.Parameter.empty else "Required"
-                args.append(f"    - {param_name} ({type_name}, {required})")
-                
-            args_str = "\n".join(args) if args else "    (No arguments)"
-            
-            lines.append(f"Tool: {name}")
-            lines.append(f"Description: {doc}")
-            lines.append(f"Arguments:\n{args_str}\n")
-            
-        return "\n".join(lines)
-
-    @staticmethod
-    def format_prompt(
-        task_objective: str,
-        expected_outcome: Optional[str],
-        constraints: List[str],
-        trajectory: str,
-        current_milestone: str,
-        milestone_condition: str,
-        history: str,
-        observation: str,
-        viewport_info: str,
-        errors: str,
-        tools: str,
+    def _bounded_serialize(
+        payload: Dict[str, Any], browser_state: Dict[str, Any]
     ) -> str:
-        return f"""You are a Browser capability agent.
+        serialized = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(serialized) <= ContextManager.MAX_STATE_CHARS:
+            return serialized
 
-# Available Tools
-You have access to the following tools. To perform an action, you must use one of these tools EXACTLY as named, and provide the correct arguments.
+        # Trim low-value history before reducing current observation.
+        if payload.get("recent_actions"):
+            payload["recent_actions"] = payload["recent_actions"][-3:]
+            serialized = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(serialized) > ContextManager.MAX_STATE_CHARS:
+            payload["recent_actions"] = []
+            payload["memory"] = payload.get("memory", [])[-3:]
+            serialized = json.dumps(payload, ensure_ascii=False, default=str)
 
-{tools}
+        ax_nodes = browser_state.get("accessibility_nodes", [])
+        if len(serialized) > ContextManager.MAX_STATE_CHARS and ax_nodes:
+            browser_state["accessibility_nodes"] = ax_nodes[:20]
+            browser_state["accessibility_truncated"] = True
+            serialized = json.dumps(payload, ensure_ascii=False, default=str)
 
-# Objective
-{task_objective}
-Expected: {expected_outcome or 'N/A'}
-Constraints: {', '.join(constraints) if constraints else 'None'}
+        elements = browser_state.get("interactive_elements", [])
+        while len(serialized) > ContextManager.MAX_STATE_CHARS and elements:
+            elements = elements[: len(elements) // 2]
+            browser_state["interactive_elements"] = elements
+            browser_state["observation_truncated"] = True
+            serialized = json.dumps(payload, ensure_ascii=False, default=str)
 
-# Base Observation
-{observation}
+        for text_limit in (4000, 1200, 0):
+            if len(serialized) <= ContextManager.MAX_STATE_CHARS:
+                break
+            if browser_state.get("page_text"):
+                browser_state["page_text"] = browser_state["page_text"][:text_limit]
+                browser_state["observation_truncated"] = True
+                serialized = json.dumps(payload, ensure_ascii=False, default=str)
 
-# --- DYNAMIC STATE ---
-
-# Current Viewport
-{viewport_info}
-
-# Trajectory
-{trajectory}
-
-# Current Milestone
-{current_milestone}
-Condition to satisfy: {milestone_condition}
-
-# Recent Errors
-{errors}
-
-# Action History
-{history}
-
-# Output Format
-Respond ONLY in JSON. Choose ONE of the following formats:
-
-1. To call one or more tools (actions will be executed in order):
-{{
-  "intent": "Explain what you are trying to do",
-  "tool_calls": [
-    {{
-      "tool_name": "name_of_tool_from_available_tools_list",
-      "arguments": {{"arg1": "value1"}}
-    }}
-  ]
-}}
-
-2. If the current milestone is satisfied:
-{{
-  "milestone_satisfied": true,
-  "evidence": "Explain how the observation proves the milestone is complete"
-}}
-
-3. If the environment changed or the approach failed and you need replanning:
-{{
-  "needs_replanning": true,
-  "reason": "Explain why the current milestone is no longer valid or achievable"
-}}
-
-4. If you are stuck and need human help:
-{{
-  "needs_human": true,
-  "reason": "Explain what you need from the user"
-}}
-
-Decide the next action to achieve the current milestone based on the observation.
-"""
+        if len(serialized) > ContextManager.MAX_STATE_CHARS:
+            raise ValueError("Task and tool context exceeds the state budget.")
+        return serialized
 
     @staticmethod
-    def format_trajectory(trajectory: Optional[LocalTrajectory]) -> str:
-        if not trajectory:
-            return "No trajectory"
-        lines = []
-        for m in trajectory.milestones:
-            mark = "[x]" if m.status == MilestoneStatus.SATISFIED else "[ ]"
-            if m.status == MilestoneStatus.ACTIVE:
-                mark = "[>]"
-            lines.append(f"{mark} {m.description}")
-        return "\n".join(lines)
-
-    @staticmethod
-    def format_history(history: List[ActionRecord]) -> str:
-        if not history:
-            return "No history"
-        lines = []
-        for r in history[-5:]:
-            lines.append(f"Intent: {r.llm_intent}")
-            lines.append(f"Action: {r.tool_call.tool_name}({r.tool_call.arguments})")
-            lines.append(
-                f"Result: Success={r.tool_result.success}, Output={r.tool_result.output}"
-            )
-            lines.append("---")
-        return "\n".join(lines)
-
-    @staticmethod
-    def format_observation(obs: Optional[BrowserObservation]) -> str:
-        if not obs:
-            return "No observation available"
-        lines = [
-            f"URL: {obs.url}",
-            f"Title: {obs.title}",
-            f"Active Tab ID: {obs.active_tab_id}",
-            "Interactive Elements:",
-        ]
-        for el in obs.dom_elements:
-            lines.append(
-                f"[{el.element_ref}] {el.tag_name} - {el.text} - {el.attributes}"
-            )
-        return "\n".join(lines)
-
-    @staticmethod
-    def format_viewport_info(obs: Optional[BrowserObservation]) -> str:
-        if not obs:
-            return "No viewport info"
-        visible_ids = [str(el.element_ref) for el in obs.dom_elements if el.in_viewport]
-        if not visible_ids:
-            return "No interactive elements are currently visible in the viewport."
-        return f"Currently visible element IDs in viewport: {', '.join(visible_ids)}"
-
-    @staticmethod
-    def format_errors(errors: List[Any]) -> str:
-        if not errors:
-            return "None"
-        return "\n".join(f"- {e.type}: {e.message}" for e in errors[-3:])
+    def _observation(observation: BrowserObservation | None) -> Dict[str, Any]:
+        if observation is None:
+            return {}
+        return {
+            "observation_id": observation.observation_id,
+            "url": observation.url,
+            "title": observation.title,
+            "page_identity": observation.page_identity,
+            "tabs": [tab.model_dump() for tab in observation.tabs],
+            "active_tab_id": observation.active_tab_id,
+            "viewport": observation.viewport_size,
+            "scroll": observation.scroll_position,
+            "page_fingerprint": observation.page_fingerprint,
+            "page_capability": observation.page_capability.value,
+            "capability_confidence": observation.capability_confidence,
+            "capability_signals": observation.capability_signals,
+            "observation_confidence": observation.observation_confidence,
+            "focused_element": (
+                observation.focused_element.model_dump()
+                if observation.focused_element
+                else None
+            ),
+            "frames": [frame.model_dump() for frame in observation.frames[:15]],
+            "editor_signals": observation.editor_signals.model_dump(),
+            "accessibility_summary": observation.accessibility_summary,
+            "accessibility_nodes": [
+                node.model_dump() for node in observation.accessibility_nodes[:60]
+            ],
+            "accessibility_truncated": observation.accessibility_truncated,
+            "browser_errors": observation.browser_errors[-5:],
+            "page_text": observation.page_text[:6000],
+            "headings": observation.headings[:50],
+            "collection_scope": observation.collection_scope,
+            "total_interactive_elements": observation.total_interactive_elements,
+            "included_interactive_elements": observation.included_interactive_elements,
+            "observation_truncated": observation.observation_truncated,
+            "interactive_elements": [
+                element.model_dump() for element in observation.dom_elements
+            ],
+            "screenshot_ref": (
+                observation.screenshot_ref.model_dump(mode="json")
+                if observation.screenshot_ref
+                else None
+            ),
+            "screenshot_path": observation.screenshot_path,
+        }

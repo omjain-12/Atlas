@@ -1,24 +1,43 @@
-from typing import Dict, Any, List
-from ..session import BrowserSessionManager
+from ..models import InteractionMethod, RiskLevel
+from .base import action
 
 
 class TabTools:
-    def __init__(self, session: BrowserSessionManager):
-        self.session = session
+    def __init__(self, runtime):
+        self.runtime = runtime
 
-    def list_tabs(self) -> Dict[str, Any]:
-        """Returns a summary of all open tabs."""
-        tabs = []
-        for i, page in enumerate(self.session.get_pages()):
-            tabs.append({"tab_id": i, "title": page.title(), "url": page.url})
-        return {"status": "success", "tabs": tabs}
+    @action(mutating=False, interaction_method=InteractionMethod.INSPECTION)
+    def list_tabs(self):
+        """List tabs with stable IDs, title, URL, and active status."""
+        return {"tabs": self.runtime.tab_refs()}
 
-    def switch_tab(self, tab_id: int) -> Dict[str, Any]:
-        """Brings a specific tab to the foreground."""
-        self.session.switch_tab(tab_id)
-        return {"status": "success", "message": f"Switched to tab {tab_id}"}
+    def _index(self, tab_id: str) -> int:
+        page = self.runtime.tabs.get(tab_id)
+        pages = self.runtime.session.get_pages()
+        if page not in pages or page.is_closed():
+            raise ValueError("Unknown or closed tab ID. Call list_tabs.")
+        return pages.index(page)
 
-    def close_tab(self, tab_id: int) -> Dict[str, Any]:
-        """Closes a specific tab."""
-        self.session.close_tab(tab_id)
-        return {"status": "success", "message": f"Closed tab {tab_id}"}
+    @action(ends_batch=True, interaction_method=InteractionMethod.NAVIGATION)
+    def switch_tab(self, tab_id: str):
+        """Switch to a stable tab ID from list_tabs or the current observation."""
+        self.runtime.session.switch_tab(self._index(tab_id))
+        return {"tab_id": tab_id, "url": self.runtime.session.get_active_page().url}
+
+    @action(
+        ends_batch=True,
+        risk_level=RiskLevel.MEDIUM,
+        interaction_method=InteractionMethod.NAVIGATION,
+    )
+    def close_tab(self, tab_id: str, force: bool = False):
+        """Close a stable tab ID. Protects the last tab and active working tabs unless forced."""
+        pages = self.runtime.session.get_pages()
+        idx = self._index(tab_id)
+        if len(pages) <= 1:
+            raise ValueError("Cannot close the last remaining browser tab.")
+        if tab_id in self.runtime.protected_tabs and not force:
+            raise ValueError(
+                "Tab is a protected working tab; pass force=True to close it explicitly."
+            )
+        self.runtime.session.close_tab(idx)
+        return {"closed": tab_id}

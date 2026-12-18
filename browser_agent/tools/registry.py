@@ -1,63 +1,239 @@
-from typing import Any, Dict, Callable
+import inspect
+import json
+import time
+import warnings
+from dataclasses import dataclass
+from typing import Any, Optional, get_type_hints
+
+from loguru import logger
+from pydantic import ConfigDict, ValidationError, create_model
+
+from ..models import (
+    ErrorType,
+    ExecutionError,
+    InteractionMethod,
+    RiskLevel,
+    ToolResult,
+    VerificationLevel,
+)
+from .artifact_tools import ArtifactTools
+from .base import ToolRuntime, bounded
 from .core_tools import CoreTools
+from .inspection_tools import InspectionTools
 from .interaction_tools import InteractionTools
 from .tab_tools import TabTools
-from .inspection_tools import InspectionTools
-from ..models import ToolCall, ToolResult, ExecutionError, ErrorType
-from ..session import BrowserSessionManager
+
+
+@dataclass
+class ToolDefinition:
+    function: Any
+    parameter_model: Any
+    description: str
+    ends_batch: bool
+    domains: tuple
+    capabilities: tuple
+    timeout_ms: int
+    mutating: bool
+    risk_level: RiskLevel
+    interaction_method: Optional[InteractionMethod]
+
+    def describe(self, name: str):
+        return {
+            "name": name,
+            "description": self.description,
+            "parameters": self.parameter_model.model_json_schema(),
+            "ends_batch": self.ends_batch,
+            "mutating": self.mutating,
+            "risk_level": self.risk_level.value,
+        }
 
 
 class BrowserToolRegistry:
-    def __init__(self, session_manager: BrowserSessionManager):
+    def __init__(self, session_manager):
         self.session = session_manager
-        
-        self.core_tools = CoreTools(self.session)
-        self.interact_tools = InteractionTools(self.session)
-        self.tab_tools = TabTools(self.session)
-        self.inspect_tools = InspectionTools(self.session)
+        self.runtime = ToolRuntime(session_manager)
+        self.definitions = {}
+        self.tools = {}
+        for group in (
+            CoreTools,
+            InteractionTools,
+            InspectionTools,
+            TabTools,
+            ArtifactTools,
+        ):
+            instance = group(self.runtime)
+            for name, function in inspect.getmembers(instance, inspect.ismethod):
+                options = getattr(function, "tool_options", None)
+                if options is not None:
+                    self._register(name, function, options)
 
-        self.tools: Dict[str, Callable] = {}
-        self._register_tools(self.core_tools)
-        self._register_tools(self.interact_tools)
-        self._register_tools(self.tab_tools)
-        self._register_tools(self.inspect_tools)
-
-    def _register_tools(self, tool_group: Any):
-        for attr_name in dir(tool_group):
-            if not attr_name.startswith("_"):
-                method = getattr(tool_group, attr_name)
-                if callable(method):
-                    self.tools[attr_name] = method
-
-    def execute(self, tool_call: ToolCall) -> ToolResult:
-        if tool_call.tool_name not in self.tools:
-            return ToolResult(
-                success=False,
-                error=ExecutionError(
-                    type=ErrorType.VALIDATION_ERROR,
-                    message=f"Tool {tool_call.tool_name} not found in registry.",
-                ),
+    def _register(self, name: str, function: Any, options: dict) -> None:
+        hints = get_type_hints(function)
+        fields = {
+            param: (
+                hints.get(param, Any),
+                p.default if p.default is not inspect.Parameter.empty else ...,
             )
+            for param, p in inspect.signature(function).parameters.items()
+        }
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r'Field name "schema".*')
+            model = create_model(
+                name + "Parameters", __config__=ConfigDict(extra="forbid"), **fields
+            )
+        self.definitions[name] = ToolDefinition(
+            function=function,
+            parameter_model=model,
+            description=inspect.getdoc(function) or "",
+            **options,
+        )
+        self.tools[name] = function
 
-        tool_fn = self.tools[tool_call.tool_name]
+    def _allowed(self, definition: ToolDefinition) -> bool:
+        if definition.domains and self.runtime.host() not in definition.domains:
+            return False
+        if definition.capabilities:
+            obs = self.runtime.observation
+            if obs is None or obs.page_capability not in definition.capabilities:
+                return False
+        return True
+
+    def describe(self):
+        return [
+            definition.describe(name)
+            for name, definition in self.definitions.items()
+            if self._allowed(definition)
+        ]
+
+    def bind(self, observation) -> None:
+        self.runtime.bind(observation)
+
+    def execute(self, tool_call) -> ToolResult:
+        started = time.monotonic()
+        definition = self.definitions.get(tool_call.tool_name)
+        if definition is None:
+            return self._error(
+                ErrorType.VALIDATION_ERROR,
+                "Unknown tool: " + tool_call.tool_name,
+                mutating=False,
+            )
         try:
-            output = tool_fn(**tool_call.arguments)
-            return ToolResult(
-                success=True, output=output, execution_method=tool_call.tool_name
+            if not self._allowed(definition):
+                return self._error(
+                    ErrorType.POLICY_DENIAL,
+                    "Tool unavailable in current page context.",
+                    duration_ms=(time.monotonic() - started) * 1000.0,
+                    mutating=definition.mutating,
+                    ends_batch=definition.ends_batch,
+                    interaction_method=definition.interaction_method,
+                    risk_level=definition.risk_level,
+                )
+            parameters = definition.parameter_model.model_validate(tool_call.arguments)
+            self.session.get_active_page().set_default_timeout(definition.timeout_ms)
+            output = definition.function(**parameters.model_dump())
+            duration_ms = (time.monotonic() - started) * 1000.0
+
+            interaction_method = self._resolve_interaction_method(output, definition)
+            verification_level = self._resolve_verification_level(output, definition)
+
+            if tool_call.tool_name in {"extract", "read_page_content"} and isinstance(output, dict):
+                content_id = self.runtime.retain(output)
+                output = {**output, "content_id": content_id}
+
+            preview = bounded(output)
+            if preview is not output:
+                content_id = self.runtime.retain(output)
+                preview["content_id"] = content_id
+
+            logger.debug(
+                "Tool result {}: {}",
+                tool_call.tool_name,
+                json.dumps(preview, ensure_ascii=False, default=str)[:1500],
             )
-        except TypeError as e:
             return ToolResult(
-                success=False,
-                error=ExecutionError(
-                    type=ErrorType.VALIDATION_ERROR,
-                    message=f"Invalid arguments for {tool_call.tool_name}: {str(e)}",
-                ),
+                success=True,
+                output=preview,
+                execution_method=tool_call.tool_name,
+                interaction_method=interaction_method,
+                verification_level=verification_level,
+                metadata={
+                    "ends_batch": definition.ends_batch,
+                    "mutating": definition.mutating,
+                    "risk_level": definition.risk_level.value,
+                    "duration_ms": round(duration_ms, 2),
+                },
             )
-        except Exception as e:
-            return ToolResult(
-                success=False,
-                error=ExecutionError(
-                    type=ErrorType.SYSTEM_ERROR,
-                    message=f"Error executing {tool_call.tool_name}: {str(e)}",
-                ),
+        except (ValidationError, ValueError, TypeError) as exc:
+            return self._error(
+                ErrorType.VALIDATION_ERROR,
+                str(exc),
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                mutating=definition.mutating,
+                ends_batch=definition.ends_batch,
+                interaction_method=definition.interaction_method,
+                risk_level=definition.risk_level,
             )
+        except Exception as exc:
+            return self._error(
+                ErrorType.SYSTEM_ERROR,
+                str(exc),
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                mutating=definition.mutating,
+                ends_batch=definition.ends_batch,
+                interaction_method=definition.interaction_method,
+                risk_level=definition.risk_level,
+            )
+
+    @staticmethod
+    def _resolve_interaction_method(
+        output: Any, definition: ToolDefinition
+    ) -> Optional[InteractionMethod]:
+        if isinstance(output, dict) and output.get("interaction_method"):
+            try:
+                return InteractionMethod(output["interaction_method"])
+            except ValueError:
+                pass
+        return definition.interaction_method
+
+    @staticmethod
+    def _resolve_verification_level(
+        output: Any, definition: ToolDefinition
+    ) -> VerificationLevel:
+        if isinstance(output, dict):
+            raw_level = output.get("verification_level")
+            if raw_level:
+                try:
+                    return VerificationLevel(raw_level)
+                except ValueError:
+                    pass
+            if output.get("verified") is True:
+                return VerificationLevel.VERIFIED
+            if output.get("verified") is False or output.get("executed") is True:
+                return VerificationLevel.EXECUTED
+        return (
+            VerificationLevel.EXECUTED
+            if definition.mutating
+            else VerificationLevel.OBSERVED
+        )
+
+    @staticmethod
+    def _error(
+        kind: ErrorType,
+        message: str,
+        duration_ms: float = 0.0,
+        mutating: bool = False,
+        ends_batch: bool = False,
+        interaction_method: Optional[InteractionMethod] = None,
+        risk_level: RiskLevel = RiskLevel.LOW,
+    ) -> ToolResult:
+        return ToolResult(
+            success=False,
+            interaction_method=interaction_method,
+            error=ExecutionError(type=kind, message=message),
+            metadata={
+                "duration_ms": round(duration_ms, 2),
+                "mutating": mutating,
+                "ends_batch": ends_batch,
+                "risk_level": risk_level.value,
+            },
+        )
