@@ -13,6 +13,21 @@ from pydantic import BaseModel, Field
 from .models import AgentOutput, ToolCall
 
 
+def _trace_mod():
+    try:
+        from . import trace_viewer
+
+        return trace_viewer
+    except ImportError:
+        return None
+
+
+def _record_event(*args, **kwargs):
+    mod = _trace_mod()
+    if mod is not None:
+        mod.record_event(*args, **kwargs)
+
+
 load_dotenv()
 
 
@@ -70,6 +85,12 @@ class LLMEngine:
             return parsed
         except Exception as exc:
             logger.exception("LLM decision failed: {}", exc)
+            _record_event(
+                "LLM",
+                "decision_failed",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(exc))
 
     @classmethod
@@ -155,10 +176,18 @@ class LLMEngine:
             if isinstance(messages, str)
             else messages
         )
+        mod = _trace_mod()
+        if mod is not None:
+            clean_messages, attached_images = mod.sanitize_messages_for_trace(
+                request_messages
+            )
+        else:
+            clean_messages, attached_images = request_messages, []
         last_error: Optional[Exception] = None
 
         for model in models:
             for attempt in range(3):
+                started = time.monotonic()
                 try:
                     kwargs: Dict[str, Any] = {
                         "model": model,
@@ -174,6 +203,16 @@ class LLMEngine:
                     if os.environ.get("API_KEY"):
                         kwargs["api_key"] = os.environ["API_KEY"]
 
+                    _record_event(
+                        "LLM",
+                        "request_started",
+                        model=model,
+                        attempt=attempt + 1,
+                        messages=clean_messages,
+                        attached_images=attached_images,
+                        temperature=kwargs["temperature"],
+                        max_tokens=kwargs["max_tokens"],
+                    )
                     logger.debug(
                         "Calling browser model={} attempt={} messages={}",
                         model,
@@ -182,9 +221,26 @@ class LLMEngine:
                     )
                     response = litellm.completion(**kwargs)
                     content = response.choices[0].message.content or ""
+                    _record_event(
+                        "LLM",
+                        "response_received",
+                        model=model,
+                        attempt=attempt + 1,
+                        duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        raw=content or "{}",
+                    )
                     return content or "{}"
                 except Exception as exc:
                     last_error = exc
+                    _record_event(
+                        "LLM",
+                        "response_failed",
+                        model=model,
+                        attempt=attempt + 1,
+                        duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
                     if isinstance(
                         exc, (litellm.BadRequestError, litellm.AuthenticationError)
                     ):

@@ -1,4 +1,5 @@
 import os
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 
 from loguru import logger
@@ -25,6 +26,37 @@ from .recovery import RecoveryManager
 from .tools.registry import BrowserToolRegistry
 from .verification import assess_verification_level, verify_completion
 
+
+def _trace_mod():
+    try:
+        from . import trace_viewer
+
+        return trace_viewer
+    except ImportError:
+        return None
+
+
+def get_active_recorder():
+    mod = _trace_mod()
+    return mod.get_active_recorder() if mod is not None else None
+
+
+def record_event(*args, **kwargs):
+    mod = _trace_mod()
+    if mod is not None:
+        mod.record_event(*args, **kwargs)
+
+
+def set_trace_step(*args, **kwargs):
+    mod = _trace_mod()
+    if mod is not None:
+        mod.set_trace_step(*args, **kwargs)
+
+
+def trace_run(*args, **kwargs):
+    mod = _trace_mod()
+    return mod.trace_run(*args, **kwargs) if mod is not None else nullcontext(None)
+
 VISUAL_CAPABILITIES = {
     PageCapability.CANVAS_APPLICATION,
     PageCapability.VISUAL_ONLY,
@@ -44,6 +76,15 @@ class ToolExecutor:
             tool_call.tool_name,
             tool_call.arguments,
         )
+        record_event(
+            "TOOL",
+            "tool_call_started",
+            step=step_number,
+            milestone_id=milestone_id,
+            call_id=tool_call.call_id,
+            tool_name=tool_call.tool_name,
+            arguments=tool_call.arguments,
+        )
         result = registry.execute(tool_call)
         evidence_ids = []
         if isinstance(result.output, dict):
@@ -57,6 +98,23 @@ class ToolExecutor:
             milestone_id=milestone_id,
             duration_ms=float(result.metadata.get("duration_ms", 0.0)),
             evidence_ids=evidence_ids,
+        )
+        record_event(
+            "TOOL",
+            "tool_call_completed",
+            step=step_number,
+            milestone_id=milestone_id,
+            call_id=tool_call.call_id,
+            tool_name=tool_call.tool_name,
+            arguments=tool_call.arguments,
+            success=result.success,
+            output=result.output,
+            error=result.error,
+            verification_level=result.verification_level,
+            interaction_method=result.interaction_method,
+            evidence_ids=evidence_ids,
+            duration_ms=float(result.metadata.get("duration_ms", 0.0)),
+            ends_batch=bool(result.metadata.get("ends_batch", False)),
         )
         if result.success:
             logger.debug("Browser tool succeeded: {}", tool_call.tool_name)
@@ -109,9 +167,31 @@ class BrowserExecutionController:
         registry: BrowserToolRegistry,
         message_manager: MessageManager,
     ) -> None:
+        with ExitStack() as stack:
+            if get_active_recorder() is None:
+                stack.enter_context(
+                    trace_run(
+                        state.task.task_id,
+                        state.task.objective,
+                        registry.runtime.directory,
+                        task=state.task,
+                    )
+                )
+            BrowserExecutionController._run_loop(
+                state, obs_manager, registry, message_manager
+            )
+
+    @staticmethod
+    def _run_loop(
+        state: BrowserAgentState,
+        obs_manager: BrowserObservationManager,
+        registry: BrowserToolRegistry,
+        message_manager: MessageManager,
+    ) -> None:
         loop_warnings = 0
         last_semantic_failed = False
         state.status = AgentStatus.EXECUTING
+        record_event("STATE", "status_changed", step=0, status=state.status)
 
         while state.status == AgentStatus.EXECUTING:
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
@@ -124,6 +204,12 @@ class BrowserExecutionController:
                         is_retriable=False,
                     )
                 )
+                record_event(
+                    "STATE",
+                    "budget_exhausted",
+                    status=state.status,
+                    reason="Maximum action budget reached.",
+                )
                 break
             if elapsed >= state.task.budget.max_time_seconds:
                 state.status = AgentStatus.FAILED
@@ -133,6 +219,12 @@ class BrowserExecutionController:
                         message="Maximum task time reached.",
                         is_retriable=False,
                     )
+                )
+                record_event(
+                    "STATE",
+                    "budget_exhausted",
+                    status=state.status,
+                    reason="Maximum task time reached.",
                 )
                 break
 
@@ -144,6 +236,13 @@ class BrowserExecutionController:
             registry.runtime.trace_observation(state.current_observation)
             LocalPlanner.active_milestone(state)
             state.step_number += 1
+            set_trace_step(state.step_number)
+            record_event(
+                "OBSERVATION",
+                "observation_captured",
+                step=state.step_number,
+                **state.current_observation.model_dump(mode="json"),
+            )
 
             prompt_messages = ContextManager.build_messages(
                 state, registry, message_manager
@@ -166,6 +265,23 @@ class BrowserExecutionController:
             response = LLMEngine.decide(prompt_messages, model_name=model_name)
             state.last_model_output = response.output
             message_manager.record_decision(response.raw or "{}")
+            record_event(
+                "LLM",
+                "decision_parsed",
+                step=state.step_number,
+                model=model_name,
+                response_type=response.type,
+                evaluation=response.output.evaluation,
+                memory=response.output.memory,
+                next_goal=response.output.next_goal,
+                plan=response.output.plan,
+                actions=response.output.actions,
+                done=response.output.done,
+                needs_human=response.output.needs_human,
+                human_reason=response.output.human_reason,
+                replan=response.output.replan,
+                replan_reason=response.output.replan_reason,
+            )
 
             if response.output.memory:
                 note = response.output.memory.strip()
@@ -218,14 +334,27 @@ class BrowserExecutionController:
                         **shot_info,
                     },
                 )
+                record_event(
+                    "STATE",
+                    "human_intervention",
+                    step=state.step_number,
+                    status=state.status,
+                    human_intervention=state.human_intervention,
+                )
                 break
 
             if response.type == LLMResponseType.NEEDS_REPLANNING:
-                if not RecoveryManager.attempt_recovery(
-                    state,
+                reason = (
                     response.output.replan_reason
-                    or "The model requested a strategy change.",
-                ):
+                    or "The model requested a strategy change."
+                )
+                record_event(
+                    "STATE",
+                    "replan_triggered",
+                    step=state.step_number,
+                    reason=reason,
+                )
+                if not RecoveryManager.attempt_recovery(state, reason):
                     break
                 continue
 
@@ -313,6 +442,16 @@ class BrowserExecutionController:
                         state.verification_level = assess_verification_level(
                             state, verified
                         )
+                        record_event(
+                            "VERIFICATION",
+                            "completion_checked",
+                            step=state.step_number,
+                            verified=verified,
+                            reason=reason,
+                            verification_level=state.verification_level,
+                            answer=registry.runtime.completion.get("answer", ""),
+                            evidence_ids=registry.runtime.completion.get("evidence_ids", []),
+                        )
                         if verified:
                             state.final_answer = registry.runtime.completion["answer"]
                             state.verified_evidence = [reason]
@@ -340,6 +479,13 @@ class BrowserExecutionController:
                     if warning:
                         loop_warnings += 1
                         logger.warning("Loop warning {}: {}", loop_warnings, warning)
+                        record_event(
+                            "STATE",
+                            "loop_warning",
+                            step=state.step_number,
+                            count=loop_warnings,
+                            warning=warning,
+                        )
                         if loop_warnings >= 2:
                             RecoveryManager.attempt_recovery(state, warning)
                             break

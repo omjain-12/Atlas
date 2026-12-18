@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 from loguru import logger
 
 from .execution import BrowserExecutionController
@@ -18,6 +20,26 @@ from .session import (
     BrowserSessionManager,
 )
 from .tools.registry import BrowserToolRegistry
+
+
+def _trace_mod():
+    try:
+        from . import trace_viewer
+
+        return trace_viewer
+    except ImportError:
+        return None
+
+
+def record_event(*args, **kwargs):
+    mod = _trace_mod()
+    if mod is not None:
+        mod.record_event(*args, **kwargs)
+
+
+def trace_run(*args, **kwargs):
+    mod = _trace_mod()
+    return mod.trace_run(*args, **kwargs) if mod is not None else nullcontext(None)
 
 
 class BrowserTaskManager:
@@ -54,16 +76,30 @@ class BrowserTaskManager:
                 session_manager, task_id=task.task_id, config=obs_config
             )
             registry = BrowserToolRegistry(session_manager)
-            BrowserExecutionController.run(
-                state,
-                observation_manager,
-                registry,
-                message_manager,
-            )
-            result = ResultManager.build(state)
-            registry.runtime.write_result(result)
+            with trace_run(
+                task.task_id,
+                task.objective,
+                registry.runtime.directory,
+                task=task,
+            ) as recorder:
+                BrowserExecutionController.run(
+                    state,
+                    observation_manager,
+                    registry,
+                    message_manager,
+                )
+                state.artifact_paths = registry.runtime.artifacts[:]
+                result = ResultManager.build(state)
+                record_event("RESULT", "task_finished", result=result)
+                if recorder is not None:
+                    recorder.close()
+                    for artifact in (recorder.path, recorder.html_path):
+                        if artifact is not None and artifact.is_file():
+                            registry.runtime._register_artifact(artifact)
             state.artifact_paths = registry.runtime.artifacts[:]
-            return ResultManager.build(state)
+            final_result = ResultManager.build(state)
+            registry.runtime.write_result(final_result)
+            return final_result
         finally:
             if owns_session:
                 logger.debug(
