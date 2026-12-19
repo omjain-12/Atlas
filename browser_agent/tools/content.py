@@ -12,11 +12,23 @@ CONTENT_JS = r"""
     const clone = root.cloneNode(true);
     clone.querySelectorAll('script,style,nav,footer,aside,noscript,[hidden],[aria-hidden="true"],.sidebar,.navbox,.infobox,.mw-editsection')
         .forEach(node => node.remove());
-    const blocks = clone.querySelectorAll('h1,h2,h3,h4,p,li,pre,td');
-    const text = blocks.length ? Array.from(blocks).map(n => n.textContent.trim()).filter(Boolean).join('\n')
-        : clone.textContent;
+    const blockTags = new Set(['div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'pre', 'td', 'th', 'tr', 'section', 'article', 'header', 'main', 'blockquote']);
+    function extractText(node) {
+        if (!node) return '';
+        if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
+        if (node.nodeType !== Node.ELEMENT_NODE) return '';
+        const tag = node.tagName.toLowerCase();
+        const parts = [];
+        for (const child of node.childNodes) {
+            const chunk = extractText(child);
+            if (chunk) parts.push(chunk);
+        }
+        const joined = parts.join(blockTags.has(tag) ? '\n' : ' ');
+        return blockTags.has(tag) ? `\n${joined}\n` : joined;
+    }
+    const text = extractText(clone);
     return {
-        text: text.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim(),
+        text: text.replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim(),
         headings: Array.from(root.querySelectorAll('h1,h2,h3'))
             .map(n => n.textContent.trim()).filter(Boolean).slice(0, 60)
     };

@@ -41,7 +41,7 @@ def action(
 
 
 class ToolRuntime:
-    SCREENSHOT_TTL_SECONDS = 30.0
+    SCREENSHOT_TTL_SECONDS = 120.0
 
     def __init__(self, session):
         self.session = session
@@ -348,7 +348,10 @@ class ToolRuntime:
         dimensions = page.evaluate(
             "({width:innerWidth,height:innerHeight,x:scrollX,y:scrollY})"
         )
-        data = page.screenshot()
+        try:
+            data = page.screenshot(scale="css")
+        except TypeError:
+            data = page.screenshot()
         if not isinstance(data, (bytes, bytearray)):
             raise RuntimeError("Browser screenshot did not return image bytes.")
         self.screenshots_dir.mkdir(parents=True, exist_ok=True)
@@ -414,6 +417,28 @@ class ToolRuntime:
             ):
                 raise ValueError("Coordinates must be inside the screenshot viewport.")
         return shot, current
+
+    def resolve_coordinates(
+        self,
+        screenshot_id: Optional[str],
+        x: Optional[float],
+        y: Optional[float],
+        normalized: bool = False,
+    ) -> tuple[int, int]:
+        """Validate a screenshot and resolve viewport or 0-1000 normalized coordinates to CSS pixels."""
+        if x is None or y is None:
+            raise ValueError("Both x and y coordinates are required.")
+        if not normalized:
+            _, _ = self.validate_screenshot(screenshot_id, x=x, y=y)
+            return int(round(x)), int(round(y))
+        _, current = self.validate_screenshot(screenshot_id)
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            raise ValueError("Normalized coordinates must be between 0 and 1000.")
+        width = max(int(current["width"]), 1)
+        height = max(int(current["height"]), 1)
+        px = min(max(int(round(x * width / 1000.0)), 0), width - 1)
+        py = min(max(int(round(y * height / 1000.0)), 0), height - 1)
+        return px, py
 
     def host(self) -> str:
         return urlparse(self.session.get_active_page().url).hostname or ""

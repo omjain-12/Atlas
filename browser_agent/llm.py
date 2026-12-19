@@ -2,6 +2,7 @@ import json
 import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -32,6 +33,7 @@ load_dotenv()
 
 
 DEFAULT_MAX_TOKENS = 8192
+DEFAULT_TIMEOUT_SECONDS = 60.0
 
 
 def _default_max_tokens() -> int:
@@ -40,6 +42,16 @@ def _default_max_tokens() -> int:
         return max(int(raw), 256)
     except ValueError:
         return DEFAULT_MAX_TOKENS
+
+
+def _default_timeout_seconds() -> float:
+    raw = os.environ.get(
+        "BROWSER_LLM_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT_SECONDS)
+    ).strip()
+    try:
+        return max(float(raw), 5.0)
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
 
 
 class LLMResponseType(str, Enum):
@@ -133,6 +145,31 @@ class LLMEngine:
             return True
         return not cleaned.endswith("}") and exc.pos >= max(len(cleaned) - 2, 0)
 
+    @staticmethod
+    def _extract_action_arguments(action: Dict[str, Any]) -> Dict[str, Any]:
+        for key in ("arguments", "parameters"):
+            if key in action and action[key] is not None:
+                val = action[key]
+                if isinstance(val, str):
+                    try:
+                        val = json.loads(val)
+                    except json.JSONDecodeError:
+                        val = {}
+                if isinstance(val, dict) and val:
+                    return dict(val)
+                if isinstance(val, dict):
+                    break
+        reserved = {
+            "tool_name",
+            "name",
+            "arguments",
+            "parameters",
+            "call_id",
+            "id",
+            "type",
+        }
+        return {k: v for k, v in action.items() if k not in reserved}
+
     @classmethod
     def parse_response(
         cls, raw: str, finish_reason: Optional[str] = None
@@ -147,7 +184,7 @@ class LLMEngine:
             parsed_actions = [
                 ToolCall(
                     tool_name=action.get("tool_name", action.get("name", "")),
-                    arguments=action.get("arguments", action.get("parameters", {})),
+                    arguments=cls._extract_action_arguments(action),
                 )
                 for action in actions
                 if isinstance(action, dict)
@@ -259,6 +296,8 @@ class LLMEngine:
         resolved_max_tokens = (
             max_tokens if max_tokens is not None else _default_max_tokens()
         )
+        request_timeout = _default_timeout_seconds()
+        hard_timeout = request_timeout + 15.0
         last_error: Optional[Exception] = None
 
         for model in models:
@@ -272,7 +311,8 @@ class LLMEngine:
                         "max_tokens": resolved_max_tokens,
                         "response_format": {"type": "json_object"},
                         "stream": False,
-                        "timeout": 60,
+                        "timeout": request_timeout,
+                        "num_retries": 0,
                     }
                     if os.environ.get("BASE_URL"):
                         kwargs["api_base"] = os.environ["BASE_URL"]
@@ -295,7 +335,16 @@ class LLMEngine:
                         attempt + 1,
                         len(request_messages),
                     )
-                    response = litellm.completion(**kwargs)
+                    executor = ThreadPoolExecutor(max_workers=1)
+                    future = executor.submit(litellm.completion, **kwargs)
+                    try:
+                        response = future.result(timeout=hard_timeout)
+                    except FuturesTimeoutError as exc:
+                        raise TimeoutError(
+                            f"LLM call to {model} exceeded {hard_timeout:g}s wall-clock deadline."
+                        ) from exc
+                    finally:
+                        executor.shutdown(wait=False, cancel_futures=True)
                     choice = response.choices[0]
                     content = choice.message.content or ""
                     finish_reason = getattr(choice, "finish_reason", None)

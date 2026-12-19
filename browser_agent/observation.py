@@ -29,9 +29,11 @@ BUILD_DOM_TREE_JS = """
     const candidates = [];
     const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
     const importantRoles = new Set([
-        'button', 'link', 'textbox', 'combobox', 'menuitem',
-        'searchbox', 'tab', 'checkbox', 'radio', 'switch', 'option', 'slider'
+        'button', 'link', 'textbox', 'combobox', 'menuitem', 'menuitemcheckbox',
+        'menuitemradio', 'searchbox', 'tab', 'checkbox', 'radio', 'switch',
+        'option', 'slider', 'treeitem'
     ]);
+    const nativeControlSelector = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="menuitem"], [role="option"]';
     const viewportWidth = window.innerWidth || 0;
     const viewportHeight = window.innerHeight || 0;
 
@@ -53,13 +55,62 @@ BUILD_DOM_TREE_JS = """
         return role === 'textbox' || role === 'searchbox' || role === 'combobox';
     }
 
-    function isInteractive(element) {
+    function inFloatingContainer(element) {
+        let cur = element.parentElement;
+        for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
+            const st = window.getComputedStyle(cur);
+            const role = (cur.getAttribute('role') || '').toLowerCase();
+            if (role === 'listbox' || role === 'menu' || role === 'dialog') return true;
+            if ((st.position === 'absolute' || st.position === 'fixed') &&
+                (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.zIndex !== 'auto')) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+
+    function isInteractive(element, style, interactiveAncestor) {
         const tag = element.tagName.toLowerCase();
         const role = (element.getAttribute('role') || '').toLowerCase();
-        return interactiveTags.has(tag) ||
+        if (interactiveTags.has(tag) ||
             element.hasAttribute('onclick') ||
             element.isContentEditable ||
-            importantRoles.has(role);
+            importantRoles.has(role)) {
+            return true;
+        }
+        if (tag === 'html' || tag === 'body') return false;
+        const tabIdx = element.getAttribute('tabindex');
+        if (tabIdx !== null && tabIdx !== '-1') return true;
+        if (element.closest('a, button, select, textarea')) return false;
+
+        const rect = element.getBoundingClientRect();
+        const text = (element.innerText || '').trim();
+        const hasSemanticLabel = Boolean(
+            text || element.getAttribute('aria-label') || element.getAttribute('data-testid')
+        );
+        if (!hasSemanticLabel) return false;
+
+        // Custom dropdown/menu rows (e.g. React div[role="listitem"] or li inside floating popups)
+        if ((role === 'listitem' || tag === 'li') &&
+            rect.height <= 140 && rect.width <= 720 &&
+            !element.querySelector(nativeControlSelector) &&
+            inFloatingContainer(element)) {
+            return true;
+        }
+
+        // Clickable non-native controls styled with cursor: pointer
+        if (style && style.cursor === 'pointer' &&
+            rect.width <= viewportWidth * 0.85 && rect.height <= 260 &&
+            !element.querySelector(nativeControlSelector)) {
+            if (!interactiveAncestor) return true;
+            const aRect = interactiveAncestor.getBoundingClientRect();
+            const isSubControl = element.children.length <= 2 &&
+                rect.width < aRect.width * 0.65 &&
+                Boolean(element.getAttribute('data-testid') || element.getAttribute('aria-label'));
+            if (isSubControl) return true;
+        }
+        return false;
     }
 
     function isImportant(element) {
@@ -68,7 +119,8 @@ BUILD_DOM_TREE_JS = """
         const label = `${element.getAttribute('aria-label') || ''} ${element.getAttribute('placeholder') || ''}`.toLowerCase();
         return ['input', 'button', 'select', 'textarea'].includes(tag) ||
             element.isContentEditable ||
-            importantRoles.has(role) || label.includes('search');
+            importantRoles.has(role) || label.includes('search') ||
+            ((role === 'listitem' || tag === 'li') && inFloatingContainer(element));
     }
 
     function inArea(rect, areaMargin) {
@@ -81,14 +133,17 @@ BUILD_DOM_TREE_JS = """
             rect.right >= 0 && rect.left <= viewportWidth;
     }
 
-    function walk(node) {
+    function walk(node, interactiveAncestor) {
         if (node.nodeType !== Node.ELEMENT_NODE) return;
-        if (isInteractive(node) && visible(node)) {
+        const style = window.getComputedStyle(node);
+        let nextAncestor = interactiveAncestor;
+        if (visible(node) && isInteractive(node, style, interactiveAncestor)) {
             const rect = node.getBoundingClientRect();
             const important = isImportant(node);
             const buffered = inArea(rect, margin);
             if (buffered || (includeOffscreenImportant && important)) {
                 const inMain = Boolean(node.closest('main, article, [role="main"]'));
+                const floatingBonus = inFloatingContainer(node) ? 20000 : 0;
                 const centerDistance = Math.abs((rect.top + rect.height / 2) - viewportHeight / 2);
                 const isPassword = (node.getAttribute('type') || '').toLowerCase() === 'password';
                 const rawText = isPassword ? '' : (node.innerText || node.value || '');
@@ -96,15 +151,17 @@ BUILD_DOM_TREE_JS = """
                 const priority =
                     (inViewport(rect) ? 100000 : 0) +
                     (important ? 30000 : 0) +
+                    floatingBonus +
                     (inMain ? 10000 : 0) +
                     (text ? 1000 : 0) - centerDistance;
                 candidates.push({node, rect, important, inViewport: inViewport(rect), priority});
             }
+            nextAncestor = node;
         }
-        for (const child of node.children) walk(child);
+        for (const child of node.children) walk(child, nextAncestor);
     }
 
-    if (document.body) walk(document.body);
+    if (document.body) walk(document.body, null);
     candidates.sort((a, b) => b.priority - a.priority);
     const selected = candidates.slice(0, maxElements);
 

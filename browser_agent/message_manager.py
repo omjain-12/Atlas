@@ -22,6 +22,8 @@ class MessageManager:
                 "(3) Human-like input (focus_active, send_keys, insert_text, move_pointer, drag, scroll); "
                 "(4) Visual coordinates (screenshot then coordinate click/move_pointer/drag). "
                 "Copy observation_id from browser_state for element tools and screenshot_id from the newest screenshot for coordinates; stale references are rejected. "
+                "For click/double_click/right_click, supply EITHER element_ref+observation_id OR x+y+screenshot_id (never both). "
+                "Coordinate actions expect CSS viewport pixels (or normalized=true for 0-1000 coordinates). "
                 "State-changing actions end the batch; inspect the fresh observation before dependent actions. "
                 "For editors, call inspect_editor and focus_active, focus the editor or use focus_active(focus_editor=true), use insert_text for prose or code, and send_keys only for shortcuts. "
                 "After unverified insertion, read content back before retrying to prevent duplicates. "

@@ -680,3 +680,157 @@ def test_task_manager_writes_result_json_and_preserves_cdp_chrome(tmp_path, monk
     fake_session.stop.assert_called_once()
     fake_session.shutdown_browser.assert_not_called()
 
+
+def test_task6_style_custom_dropdown_pointer_inputs_and_dpi_coords(
+    browser_session, tmp_path, monkeypatch
+):
+    _patch_runtime_dir(monkeypatch, tmp_path)
+    context = browser_session._browser.new_context(
+        viewport={"width": 1000, "height": 600},
+        device_scale_factor=1.5,
+    )
+    page = context.new_page()
+    orig_get_active = browser_session.get_active_page
+    orig_get_pages = browser_session.get_pages
+    monkeypatch.setattr(browser_session, "get_active_page", lambda: page)
+    monkeypatch.setattr(browser_session, "get_pages", lambda: [page])
+    try:
+        registry = BrowserToolRegistry(browser_session)
+        observer = BrowserObservationManager(browser_session, task_id="task6-regression")
+
+        # Simulate React/ixigo patterns:
+        # 1) Active field switches only on pointer click (fill without click routes to active field)
+        # 2) Floating div[role="listitem"] dropdown items without role="option"
+        # 3) Non-native cursor:pointer date div + portal content outside <main>
+        page.set_content("""
+            <main>
+                <h1>Train Search</h1>
+                <p>Find trains</p>
+                <input id="origin" placeholder="Enter Origin" />
+                <input id="dest" placeholder="Enter Destination" />
+                <div id="date-box" style="cursor:pointer;width:240px;height:40px;border:1px solid #999;" onclick_ignored="1">
+                    Departure Date: Sat, 19 Dec
+                </div>
+                <div id="dropdown" style="position:absolute;z-index:20;overflow-y:auto;width:300px;max-height:200px;display:none;">
+                    <div class="row" role="listitem"><p>Kharagpur Jn (KGP)</p></div>
+                    <div class="row" role="listitem"><p>Puri (PURI)</p></div>
+                </div>
+                <div id="portal-note" style="display:none;">hidden</div>
+                <button id="search-btn">Search</button>
+            </main>
+            <div id="body-portal">Special Tatkal Quota Info</div>
+            <script>
+                let activeField = null;
+                const origin = document.getElementById('origin');
+                const dest = document.getElementById('dest');
+                const dd = document.getElementById('dropdown');
+                origin.addEventListener('click', () => { activeField = 'origin'; });
+                dest.addEventListener('click', () => { activeField = 'dest'; });
+                origin.addEventListener('input', () => {
+                    if (activeField === 'origin') dd.style.display = 'block';
+                });
+                dest.addEventListener('input', () => {
+                    if (activeField !== 'dest') {
+                        origin.value = dest.value;
+                        dest.value = '';
+                        return;
+                    }
+                    dd.style.display = 'block';
+                });
+                document.querySelectorAll('[role="listitem"]').forEach(item => {
+                    item.addEventListener('click', () => {
+                        if (activeField === 'origin') origin.value = item.innerText.trim();
+                        if (activeField === 'dest') dest.value = item.innerText.trim();
+                        dd.style.display = 'none';
+                    });
+                });
+                document.getElementById('date-box').addEventListener('click', () => {
+                    document.getElementById('date-box').dataset.opened = '1';
+                });
+                document.getElementById('search-btn').addEventListener('click', () => {
+                    window.__searched = [origin.value, dest.value];
+                });
+            </script>
+        """)
+
+        obs1 = observer.observe()
+        registry.bind(obs1)
+
+        origin_ref = next(e.element_ref for e in obs1.dom_elements if e.placeholder == "Enter Origin")
+        dest_ref = next(e.element_ref for e in obs1.dom_elements if e.placeholder == "Enter Destination")
+        date_el = next((e for e in obs1.dom_elements if "Departure Date" in (e.text or "")), None)
+        assert date_el is not None
+
+        # focus() no longer fails with unexpected keyword argument 'timeout'
+        foc = registry.execute(
+            ToolCall(tool_name="focus", arguments={"element_ref": origin_ref, "observation_id": obs1.observation_id})
+        )
+        assert foc.success and foc.output["focused"] is True
+
+        # input() clicks before filling, triggering activeField='origin' and opening dropdown
+        inp_origin = registry.execute(
+            ToolCall(tool_name="input", arguments={"element_ref": origin_ref, "observation_id": obs1.observation_id, "text": "Kharagpur"})
+        )
+        assert inp_origin.success and inp_origin.output["verified"] is True
+
+        obs2 = observer.observe()
+        registry.bind(obs2)
+        kgp_opt = next((e for e in obs2.dom_elements if "Kharagpur Jn (KGP)" in (e.text or "")), None)
+        assert kgp_opt is not None
+        assert registry.execute(
+            ToolCall(tool_name="click", arguments={"element_ref": kgp_opt.element_ref, "observation_id": obs2.observation_id})
+        ).success
+        assert page.locator("#origin").input_value() == "Kharagpur Jn (KGP)"
+
+        # Destination input() must NOT overwrite origin
+        obs3 = observer.observe()
+        registry.bind(obs3)
+        dest_ref3 = next(e.element_ref for e in obs3.dom_elements if e.placeholder == "Enter Destination")
+        inp_dest = registry.execute(
+            ToolCall(tool_name="input", arguments={"element_ref": dest_ref3, "observation_id": obs3.observation_id, "text": "Puri"})
+        )
+        assert inp_dest.success
+        assert page.locator("#origin").input_value() == "Kharagpur Jn (KGP)"
+        assert page.locator("#dest").input_value() == "Puri"
+
+        # find_elements returns clickable element_refs for visible matches
+        obs4 = observer.observe()
+        registry.bind(obs4)
+        found = registry.execute(
+            ToolCall(tool_name="find_elements", arguments={"selector": "#dropdown [role='listitem']"})
+        )
+        assert found.success
+        puri_match = next(el for el in found.output["elements"] if "Puri (PURI)" in el["text"])
+        assert puri_match["element_ref"] is not None
+        assert registry.execute(
+            ToolCall(tool_name="click", arguments={"element_ref": puri_match["element_ref"], "observation_id": obs4.observation_id})
+        ).success
+        assert page.locator("#dest").input_value() == "Puri (PURI)"
+
+        # search_page finds both div text in <main> and body portal text outside <main>
+        assert registry.execute(ToolCall(tool_name="search_page", arguments={"pattern": "Departure Date"})).output["matched_count"] >= 1
+        assert registry.execute(ToolCall(tool_name="search_page", arguments={"pattern": "Special Tatkal Quota"})).output["matched_count"] == 1
+
+        # Screenshot scale='css' produces 1000x600 CSS pixel PNG despite device_scale_factor=1.5
+        from PIL import Image
+        import io
+        shot = registry.execute(ToolCall(tool_name="screenshot", arguments={})).output
+        with Image.open(shot["artifact_path"]) as im:
+            assert im.size == (1000, 600)
+
+        # Normalized visual click hits #date-box cleanly
+        box = page.locator("#date-box").bounding_box()
+        norm_x = (box["x"] + box["width"] / 2) / 1000.0 * 1000.0
+        norm_y = (box["y"] + box["height"] / 2) / 600.0 * 1000.0
+        assert registry.execute(
+            ToolCall(
+                tool_name="click",
+                arguments={"x": norm_x, "y": norm_y, "screenshot_id": shot["screenshot_id"], "normalized": True},
+            )
+        ).success
+        assert page.evaluate("document.getElementById('date-box').dataset.opened") == "1"
+    finally:
+        monkeypatch.setattr(browser_session, "get_active_page", orig_get_active)
+        monkeypatch.setattr(browser_session, "get_pages", orig_get_pages)
+        context.close()
+

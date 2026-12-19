@@ -51,8 +51,15 @@ class InspectionTools:
         if not pattern:
             raise ValueError("pattern cannot be empty.")
         page = self.runtime.session.get_active_page()
+        regex = re.compile(re.escape(pattern), re.IGNORECASE)
         text = read_content(page)["text"]
-        matches = list(re.finditer(re.escape(pattern), text, re.IGNORECASE))
+        matches = list(regex.finditer(text))
+        if not matches:
+            body_text = read_content(page, scope="body")["text"]
+            body_matches = list(regex.finditer(body_text))
+            if body_matches:
+                text = body_text
+                matches = body_matches
         snippets = [text[max(0, m.start() - 100) : m.end() + 200] for m in matches[:10]]
         result = {
             "matched_count": len(matches),
@@ -68,26 +75,64 @@ class InspectionTools:
 
     @action(mutating=False, interaction_method=InteractionMethod.DOM)
     def find_elements(self, selector: str, limit: int = 20):
-        """Inspect a CSS selector. Returns bounded matches and current element_refs when available."""
+        """Inspect a CSS selector. Returns bounded matches and clickable element_refs when visible."""
         bounded_limit = min(max(limit, 1), 50)
         page = self.runtime.session.get_active_page()
+        can_bind_refs = (
+            self.runtime.observation is not None and self.runtime.page == page
+        )
+        next_ref = (max(self.runtime.handles.keys(), default=-1) + 1) if can_bind_refs else 0
         result = page.eval_on_selector_all(
             selector,
-            """(els, limit) => ({
-            matched_count: els.length,
-            truncated: els.length > limit,
-            elements: els.slice(0, limit).map(e => ({
-                tag: e.tagName.toLowerCase(),
-                text: (e.getAttribute('type') === 'password' ? '' : (e.innerText || e.value || '')).slice(0, 300),
-                label: e.getAttribute('aria-label') || e.getAttribute('placeholder') || '',
-                role: e.getAttribute('role') || '',
-                element_ref: e.hasAttribute('data-browser-agent-ref') ? Number(e.getAttribute('data-browser-agent-ref')) : null,
-                editable: Boolean(e.isContentEditable || ['INPUT', 'TEXTAREA'].includes(e.tagName)),
-                href: (e.getAttribute('href') || '').slice(0, 500)
-            }))
-        })""",
-            bounded_limit,
+            """(els, args) => {
+            const {limit, assignRefs} = args;
+            let nextRef = args.nextRef;
+            for (const existing of document.querySelectorAll('[data-browser-agent-ref]')) {
+                const n = Number(existing.getAttribute('data-browser-agent-ref'));
+                if (Number.isFinite(n) && n >= nextRef) nextRef = n + 1;
+            }
+            const assignedRefs = [];
+            const elements = els.slice(0, limit).map(e => {
+                const rect = e.getBoundingClientRect();
+                const style = window.getComputedStyle(e);
+                const isVisible = rect.width > 0 && rect.height > 0 &&
+                    style.visibility !== 'hidden' && style.display !== 'none';
+                let ref = e.hasAttribute('data-browser-agent-ref')
+                    ? Number(e.getAttribute('data-browser-agent-ref'))
+                    : null;
+                if (ref === null && assignRefs && isVisible) {
+                    ref = nextRef++;
+                    e.setAttribute('data-browser-agent-ref', String(ref));
+                    assignedRefs.push(ref);
+                }
+                return {
+                    tag: e.tagName.toLowerCase(),
+                    text: (e.getAttribute('type') === 'password' ? '' : (e.innerText || e.value || '')).slice(0, 300),
+                    label: e.getAttribute('aria-label') || e.getAttribute('placeholder') || '',
+                    role: e.getAttribute('role') || '',
+                    element_ref: ref,
+                    editable: Boolean(e.isContentEditable || ['INPUT', 'TEXTAREA'].includes(e.tagName)),
+                    href: (e.getAttribute('href') || '').slice(0, 500)
+                };
+            });
+            return {
+                matched_count: els.length,
+                truncated: els.length > limit,
+                assigned_refs: assignedRefs,
+                elements
+            };
+        }""",
+            {"limit": bounded_limit, "assignRefs": can_bind_refs, "nextRef": next_ref},
         )
+        assigned_refs = result.pop("assigned_refs", []) if isinstance(result, dict) else []
+        if can_bind_refs and assigned_refs:
+            for ref in assigned_refs:
+                try:
+                    handle = page.query_selector(f'[data-browser-agent-ref="{ref}"]')
+                except Exception:
+                    handle = None
+                if handle:
+                    self.runtime.handles[ref] = handle
         return result
 
     @action(mutating=False, interaction_method=InteractionMethod.ACCESSIBILITY)

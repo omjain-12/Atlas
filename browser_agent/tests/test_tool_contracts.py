@@ -360,3 +360,106 @@ def test_verify_completion_reads_report_file(registry, monkeypatch):
     assert verified is True
     assert captured["payload"]["report_file"] == "artifacts/report.md"
     assert "Galaxy M07" in captured["payload"]["report_content"]
+
+
+def test_llm_flat_action_arguments_and_timeout_deadline(monkeypatch):
+    import json
+    import threading
+    from browser_agent import llm as llm_module
+    from browser_agent.llm import LLMEngine, LLMResponseType
+
+    flat = LLMEngine.parse_response(
+        json.dumps(
+            {
+                "actions": [
+                    {"name": "navigate", "url": "https://www.ixigo.com/trains"},
+                    {
+                        "name": "focus",
+                        "element_ref": 4,
+                        "observation_id": "obs-1",
+                    },
+                    {"name": "click", "parameters": '{"element_ref": 2, "observation_id": "obs-1"}'},
+                ]
+            }
+        )
+    )
+    assert flat.type == LLMResponseType.ACTIONS
+    assert flat.tool_calls[0].tool_name == "navigate"
+    assert flat.tool_calls[0].arguments == {"url": "https://www.ixigo.com/trains"}
+    assert flat.tool_calls[1].arguments == {"element_ref": 4, "observation_id": "obs-1"}
+    assert flat.tool_calls[2].arguments == {"element_ref": 2, "observation_id": "obs-1"}
+
+    gate = threading.Event()
+
+    def slow_completion(**kwargs):
+        gate.wait(0.5)
+        return None
+
+    monkeypatch.setattr(llm_module, "_default_timeout_seconds", lambda: 0.05)
+    orig_exec = llm_module.ThreadPoolExecutor
+
+    class FastTimeoutExecutor(orig_exec):
+        def submit(self, fn, /, *args, **kwargs):
+            fut = super().submit(fn, *args, **kwargs)
+            orig_result = fut.result
+
+            def short_result(timeout=None):
+                return orig_result(timeout=0.05)
+
+            fut.result = short_result
+            return fut
+
+    monkeypatch.setattr(llm_module, "ThreadPoolExecutor", FastTimeoutExecutor)
+    monkeypatch.setattr(llm_module.litellm, "completion", slow_completion)
+    monkeypatch.setattr(llm_module.time, "sleep", lambda s: None)
+
+    try:
+        resp = LLMEngine.decide([{"role": "user", "content": "hi"}], model_name="hung-model")
+    finally:
+        gate.set()
+    assert resp.type == LLMResponseType.PARSE_ERROR
+    assert "wall-clock deadline" in (resp.parse_error or "")
+
+
+def test_normalized_coordinates_and_mixed_click_rejection(registry):
+    page = registry.session.get_active_page()
+    page.title.return_value = "Canvas"
+    page.is_closed.return_value = False
+    registry.session.get_pages.return_value = [page]
+    page.evaluate.return_value = {"width": 1536, "height": 730, "x": 0, "y": 0}
+    page.screenshot.return_value = b"pngbytes"
+
+    shot = registry.execute(ToolCall(tool_name="screenshot", arguments={})).output
+    shot_id = shot["screenshot_id"]
+    assert registry.runtime.SCREENSHOT_TTL_SECONDS >= 120.0
+
+    # Mixed element_ref + coordinates remains rejected
+    mixed = registry.execute(
+        ToolCall(
+            tool_name="click",
+            arguments={
+                "element_ref": 1,
+                "observation_id": "obs-1",
+                "x": 150,
+                "y": 390,
+                "screenshot_id": shot_id,
+            },
+        )
+    )
+    assert not mixed.success
+    assert "not both" in mixed.error.message
+
+    # Normalized 0..1000 coordinates scale to CSS viewport pixels
+    norm_click = registry.execute(
+        ToolCall(
+            tool_name="click",
+            arguments={
+                "x": 500,
+                "y": 500,
+                "screenshot_id": shot_id,
+                "normalized": True,
+            },
+        )
+    )
+    assert norm_click.success
+    page.mouse.click.assert_called_with(768, 365, button="left", click_count=1)

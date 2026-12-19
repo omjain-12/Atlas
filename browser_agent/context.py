@@ -17,8 +17,21 @@ class ContextManager:
         current_state = ContextManager.build_state_prompt(state, registry)
         result = messages.build(current_state)
         if registry.runtime.pending_image:
+            obs = state.current_observation
+            vp = obs.viewport_size if obs else {}
+            w = vp.get("width")
+            h = vp.get("height")
+            coord_hint = (
+                f"Attached screenshot matches viewport {w}x{h} CSS pixels. "
+                if w and h
+                else "Attached screenshot matches viewport CSS pixels. "
+            ) + (
+                "For coordinate actions (click/double_click/right_click/move_pointer/drag), "
+                "pass ONLY x, y, screenshot_id (NEVER also pass element_ref/observation_id). "
+                "Use CSS pixels (0..width-1, 0..height-1), or set normalized=true if using 0..1000 coordinates."
+            )
             result[-1]["content"] = [
-                {"type": "text", "text": current_state},
+                {"type": "text", "text": f"{current_state}\n\n[Vision Coordinate Guide]\n{coord_hint}"},
                 {
                     "type": "image_url",
                     "image_url": {"url": registry.runtime.pending_image},

@@ -15,8 +15,16 @@ class InteractionTools:
     def focus(self, element_ref: int, observation_id: str):
         """Focus a current observed input or editable target."""
         handle = self.runtime.target(element_ref, observation_id)
-        handle.focus(timeout=5000)
+        if hasattr(handle, "scroll_into_view_if_needed"):
+            try:
+                handle.scroll_into_view_if_needed(timeout=5000)
+            except Exception:
+                pass
+        handle.focus()
         focused = handle.evaluate("(el) => el === el.ownerDocument.activeElement")
+        if not focused:
+            handle.evaluate("(el) => el.focus()")
+            focused = handle.evaluate("(el) => el === el.ownerDocument.activeElement")
         if not focused:
             raise RuntimeError("Target did not receive focus.")
         return {
@@ -58,11 +66,12 @@ class InteractionTools:
         self,
         element_ref: Optional[int],
         observation_id: Optional[str],
-        x: Optional[int],
-        y: Optional[int],
+        x: Optional[float],
+        y: Optional[float],
         screenshot_id: Optional[str],
         button: Literal["left", "right", "middle"],
         click_count: int,
+        normalized: bool = False,
     ):
         if not 1 <= click_count <= 3:
             raise ValueError("click_count must be between 1 and 3.")
@@ -87,8 +96,10 @@ class InteractionTools:
             method = InteractionMethod.DOM
             visual_action = False
         else:
-            self.runtime.validate_screenshot(screenshot_id, x=x, y=y)
-            page.mouse.click(x, y, button=button, click_count=click_count)
+            px, py = self.runtime.resolve_coordinates(
+                screenshot_id, x=x, y=y, normalized=normalized
+            )
+            page.mouse.click(px, py, button=button, click_count=click_count)
             method = InteractionMethod.SCREENSHOT
             visual_action = True
 
@@ -115,15 +126,16 @@ class InteractionTools:
         self,
         element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        x: Optional[int] = None,
-        y: Optional[int] = None,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
         button: Literal["left", "right", "middle"] = "left",
         click_count: int = 1,
+        normalized: bool = False,
     ):
-        """Click a current element, or coordinates from a recent screenshot. Observe again afterward."""
+        """Click EITHER a current element (element_ref+observation_id) OR fresh screenshot coordinates (x+y+screenshot_id), never both. Coordinates are CSS viewport pixels unless normalized=True (0..1000)."""
         return self._perform_click(
-            element_ref, observation_id, x, y, screenshot_id, button, click_count
+            element_ref, observation_id, x, y, screenshot_id, button, click_count, normalized
         )
 
     @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
@@ -131,13 +143,14 @@ class InteractionTools:
         self,
         element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        x: Optional[int] = None,
-        y: Optional[int] = None,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
+        normalized: bool = False,
     ):
-        """Double-click a current element or a fresh screenshot coordinate."""
+        """Double-click EITHER a current element OR fresh screenshot coordinates, never both. Coordinates are CSS viewport pixels unless normalized=True (0..1000)."""
         return self._perform_click(
-            element_ref, observation_id, x, y, screenshot_id, "left", 2
+            element_ref, observation_id, x, y, screenshot_id, "left", 2, normalized
         )
 
     @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
@@ -145,25 +158,34 @@ class InteractionTools:
         self,
         element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        x: Optional[int] = None,
-        y: Optional[int] = None,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
+        normalized: bool = False,
     ):
-        """Right-click a current element or a fresh screenshot coordinate to open context menus."""
+        """Right-click EITHER a current element OR fresh screenshot coordinates, never both. Coordinates are CSS viewport pixels unless normalized=True (0..1000)."""
         return self._perform_click(
-            element_ref, observation_id, x, y, screenshot_id, "right", 1
+            element_ref, observation_id, x, y, screenshot_id, "right", 1, normalized
         )
 
     @action(ends_batch=True, interaction_method=InteractionMethod.SCREENSHOT)
-    def move_pointer(self, x: int, y: int, screenshot_id: str):
-        """Move the mouse pointer to a fresh screenshot coordinate for hover or canvas controls."""
-        self.runtime.validate_screenshot(screenshot_id, x=x, y=y)
+    def move_pointer(
+        self,
+        x: float,
+        y: float,
+        screenshot_id: str,
+        normalized: bool = False,
+    ):
+        """Move the mouse pointer to fresh screenshot coordinates (CSS viewport pixels unless normalized=True for 0..1000)."""
+        px, py = self.runtime.resolve_coordinates(
+            screenshot_id, x=x, y=y, normalized=normalized
+        )
         page = self.runtime.session.get_active_page()
-        page.mouse.move(x, y)
+        page.mouse.move(px, py)
         return {
             "executed": True,
-            "x": x,
-            "y": y,
+            "x": px,
+            "y": py,
             "visual_action": True,
             "interaction_method": InteractionMethod.SCREENSHOT.value,
             "verification_level": VerificationLevel.EXECUTED.value,
@@ -175,14 +197,15 @@ class InteractionTools:
         start_element_ref: Optional[int] = None,
         end_element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        start_x: Optional[int] = None,
-        start_y: Optional[int] = None,
-        end_x: Optional[int] = None,
-        end_y: Optional[int] = None,
+        start_x: Optional[float] = None,
+        start_y: Optional[float] = None,
+        end_x: Optional[float] = None,
+        end_y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
         steps: int = 10,
+        normalized: bool = False,
     ):
-        """Drag between two observed elements or two fresh screenshot coordinates."""
+        """Drag between two observed elements OR two fresh screenshot coordinates (CSS viewport pixels unless normalized=True for 0..1000)."""
         if not 1 <= steps <= 30:
             raise ValueError("steps must be between 1 and 30.")
         page = self.runtime.session.get_active_page()
@@ -200,9 +223,12 @@ class InteractionTools:
             ey = round(e_box["y"] + e_box["height"] / 2)
             method = InteractionMethod.DOM
         else:
-            self.runtime.validate_screenshot(screenshot_id, x=start_x, y=start_y)
-            self.runtime.validate_screenshot(screenshot_id, x=end_x, y=end_y)
-            sx, sy, ex, ey = start_x, start_y, end_x, end_y
+            sx, sy = self.runtime.resolve_coordinates(
+                screenshot_id, x=start_x, y=start_y, normalized=normalized
+            )
+            ex, ey = self.runtime.resolve_coordinates(
+                screenshot_id, x=end_x, y=end_y, normalized=normalized
+            )
             method = InteractionMethod.SCREENSHOT
 
         page.mouse.move(sx, sy)
@@ -223,12 +249,51 @@ class InteractionTools:
     ):
         """Fill a known input/editable target; read back the value to verify."""
         handle = self.runtime.target(element_ref, observation_id)
-        is_password = bool(
-            handle.evaluate("(el) => (el.getAttribute('type') || '').toLowerCase() === 'password'")
+        meta = handle.evaluate(
+            """(el) => {
+                const tag = el.tagName.toLowerCase();
+                const type = (el.getAttribute('type') || '').toLowerCase();
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                const editable = Boolean(
+                    el.isContentEditable ||
+                    tag === 'textarea' ||
+                    (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'hidden'].includes(type)) ||
+                    ['textbox', 'searchbox', 'combobox'].includes(role)
+                );
+                return {
+                    isPassword: type === 'password',
+                    previous: el.value ?? el.innerText ?? '',
+                    editable,
+                    nativeOnly: tag === 'input' && ['date', 'datetime-local', 'month', 'week', 'time', 'color', 'range'].includes(type),
+                };
+            }"""
         )
-        previous = handle.evaluate("(el) => el.value ?? el.innerText ?? ''")
+        is_password = bool(meta.get("isPassword"))
+        previous = str(meta.get("previous") or "")
         expected = text if clear else previous + text
-        handle.fill(expected, timeout=10000)
+
+        if not meta.get("editable") or meta.get("nativeOnly"):
+            handle.fill(expected, timeout=10000)
+        else:
+            page = self.runtime.session.get_active_page()
+            # Click to activate pointer/React state and open autocomplete popups, then type via keyboard.
+            try:
+                handle.click(timeout=2000)
+            except Exception:
+                handle.focus()
+            if clear:
+                if previous:
+                    page.keyboard.press("ControlOrMeta+a")
+                    page.keyboard.press("Backspace")
+            elif previous:
+                page.keyboard.press("End")
+            if text:
+                page.keyboard.insert_text(text)
+
+            actual = handle.evaluate("(el) => el.value ?? el.innerText ?? ''")
+            if actual != expected:
+                handle.fill(expected, timeout=10000)
+
         actual = handle.evaluate("(el) => el.value ?? el.innerText ?? ''")
         if actual != expected:
             raise RuntimeError("Input was sent but the field value did not match.")
