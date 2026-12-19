@@ -87,9 +87,24 @@ class ArtifactTools:
             raise ValueError("Successful completion requires observed evidence IDs.")
         if len(evidence_ids) > 8:
             raise ValueError("Provide at most eight evidence IDs.")
-        missing = [key for key in evidence_ids if key not in self.runtime.evidence]
+
+        resolver = getattr(self.runtime, "resolve_evidence", None)
+        resolved = {
+            key: resolver(key) if resolver is not None else self.runtime.evidence.get(key)
+            for key in evidence_ids
+        }
+        missing = [key for key, record in resolved.items() if record is None]
         if missing:
-            raise ValueError("Unknown evidence IDs: " + ", ".join(missing))
+            hints = []
+            known_evidence = list(self.runtime.evidence.keys())[-8:]
+            if known_evidence:
+                hints.append(f"valid evidence_ids={known_evidence}")
+            current_obs = getattr(self.runtime.observation, "observation_id", None)
+            observations = getattr(self.runtime, "observations", {})
+            if current_obs and current_obs in observations:
+                hints.append(f"current observation_id={current_obs}")
+            suffix = f" ({'; '.join(hints)})" if hints else ""
+            raise ValueError("Unknown evidence IDs: " + ", ".join(missing) + suffix)
 
         report_path: Optional[str] = None
         report_content: Optional[str] = None
@@ -115,7 +130,7 @@ class ArtifactTools:
                 "Provide a nonempty answer or a valid report_file with at most eight evidence IDs."
             )
 
-        evidence = [self.runtime.evidence[key] for key in evidence_ids]
+        evidence = [resolved[key] for key in evidence_ids]
         self.runtime.completion = {
             "answer": answer.strip(),
             "success": success,

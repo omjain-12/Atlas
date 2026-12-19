@@ -13,9 +13,8 @@ browser_agent/tests/*
 .env
 __pycache__/
 logs/
+data/
 desktop_agent/traces/
-data/atlas-chrome-profile/
-data/browser-runs/
 *.pyc
 test_llm_api
 

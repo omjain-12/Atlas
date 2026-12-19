@@ -40,6 +40,133 @@ def action(
     return decorate
 
 
+RE_RESOLVE_ELEMENT_JS = """
+(desc) => {
+    const tag = (desc.tagName || '').toLowerCase();
+    if (!tag) return false;
+
+    const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    const stripNums = (s) => norm(s).replace(/\\b\\d+\\b/g, '#');
+    const tokenOverlap = (a, b) => {
+        const ta = norm(a).split(' ').filter(t => t.length > 2);
+        const tb = new Set(norm(b).split(' ').filter(t => t.length > 2));
+        if (!ta.length || !tb.size) return 0;
+        let hits = 0;
+        for (const t of ta) if (tb.has(t)) hits++;
+        return hits / Math.max(ta.length, tb.size);
+    };
+    const isVisible = (el) => {
+        const r = el.getBoundingClientRect();
+        const st = window.getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+
+    const wantRole = norm(desc.role);
+    const wantType = norm(desc.type);
+    const wantId = String(desc.id || '');
+    const wantName = String(desc.name || '');
+    const wantHref = String(desc.href || '');
+    const wantPlaceholder = String(desc.placeholder || '');
+    const wantAria = String(desc.ariaLabel || '');
+    const wantText = String(desc.text || '');
+    const wantLabel = String(desc.label || '');
+    const bbox = desc.bbox;
+    const ox = bbox ? bbox.x + bbox.width / 2 : null;
+    const oy = bbox ? bbox.y + bbox.height / 2 : null;
+
+    const candidates = Array.from(document.querySelectorAll(tag));
+    const scored = [];
+
+    for (const el of candidates) {
+        if (!isVisible(el)) continue;
+
+        const elRole = norm(el.getAttribute('role'));
+        if (wantRole && elRole !== wantRole) continue;
+        if (tag === 'input' && wantType) {
+            const elType = norm(el.getAttribute('type') || 'text');
+            if (elType !== wantType) continue;
+        }
+
+        const elId = el.id || '';
+        const elName = el.getAttribute('name') || '';
+        const elHref = el.getAttribute('href') || '';
+        const elPlaceholder = el.getAttribute('placeholder') || '';
+        const elAria = el.getAttribute('aria-label') || '';
+        const elText = (elTypeIsPassword(el) ? '' : (el.innerText || el.value || '')).trim().slice(0, 500);
+
+        let identityScore = 0;
+        let strongUnique = false;
+        const idMatch = Boolean(wantId && elId === wantId);
+        if (idMatch) {
+            identityScore += 120;
+            strongUnique = true;
+        }
+        const hrefMatch = Boolean(wantHref && wantHref !== '#' && !wantHref.startsWith('javascript:') && elHref === wantHref);
+        if (hrefMatch) identityScore += 80;
+        if (wantName && elName === wantName) identityScore += 60;
+        if (wantPlaceholder && elPlaceholder === wantPlaceholder) identityScore += 60;
+
+        if (wantText) {
+            if (norm(elText) === norm(wantText)) identityScore += 70;
+            else if (stripNums(elText) === stripNums(wantText)) identityScore += 55;
+            else if (tokenOverlap(elText, wantText) >= 0.55) identityScore += 45;
+        }
+        if (wantAria) {
+            if (norm(elAria) === norm(wantAria)) identityScore += 70;
+            else if (stripNums(elAria) === stripNums(wantAria)) identityScore += 60;
+            else if (tokenOverlap(elAria, wantAria) >= 0.55) identityScore += 40;
+        } else if (wantLabel) {
+            const candidateLabel = elAria || elPlaceholder || elText || elName;
+            if (norm(candidateLabel) === norm(wantLabel)) identityScore += 60;
+            else if (stripNums(candidateLabel) === stripNums(wantLabel)) identityScore += 50;
+            else if (tokenOverlap(candidateLabel, wantLabel) >= 0.55) identityScore += 35;
+        }
+
+        if (identityScore === 0) continue;
+
+        const rect = el.getBoundingClientRect();
+        let spatialScore = 0;
+        let dist = 0;
+        if (ox !== null && oy !== null) {
+            const cx = rect.x + window.scrollX + rect.width / 2;
+            const cy = rect.y + window.scrollY + rect.height / 2;
+            dist = Math.hypot(cx - ox, cy - oy);
+            if (!strongUnique && !(hrefMatch && wantText && norm(elText) === norm(wantText)) && dist > 180) {
+                continue;
+            }
+            if (dist <= 25) spatialScore += 45;
+            else if (dist <= 80) spatialScore += 25;
+            else if (dist <= 200) spatialScore += 5;
+            else spatialScore -= 40;
+
+            if (Math.abs(rect.width - bbox.width) <= 20 && Math.abs(rect.height - bbox.height) <= 12) {
+                spatialScore += 15;
+            }
+        }
+
+        const total = identityScore + spatialScore;
+        if (total >= 90) {
+            scored.push({el, total, dist});
+        }
+    }
+
+    function elTypeIsPassword(el) {
+        return norm(el.getAttribute('type')) === 'password';
+    }
+
+    if (!scored.length) return false;
+    scored.sort((a, b) => (b.total - a.total) || (a.dist - b.dist));
+    const best = scored[0];
+    if (scored.length > 1 && (best.total - scored[1].total) < 15) {
+        return false;
+    }
+
+    best.el.setAttribute('data-browser-agent-ref', String(desc.refId));
+    return true;
+}
+"""
+
+
 class ToolRuntime:
     SCREENSHOT_TTL_SECONDS = 120.0
 
@@ -48,11 +175,13 @@ class ToolRuntime:
         self.observation = None
         self.page = None
         self.handles = {}
+        self.element_nodes = {}
         self.tabs = {}
         self.protected_tabs = set()
         self.pending_image = None
         self.screenshots = {}
         self.evidence = {}
+        self.observations = {}
         self.saved = {}
         self.completion = None
         self.artifacts = []
@@ -203,6 +332,72 @@ class ToolRuntime:
                 )
         return refs
 
+    def _frame_map(self, page) -> Dict[str, Any]:
+        frame_map = {"main": page}
+        try:
+            all_frames = list(page.frames)
+            main_frame = getattr(page, "main_frame", all_frames[0] if all_frames else None)
+            for idx, frame in enumerate(all_frames):
+                if frame != main_frame:
+                    frame_map[f"frame-{idx}"] = frame
+        except Exception:
+            pass
+        return frame_map
+
+    @staticmethod
+    def _is_connected(handle: Any) -> bool:
+        if handle is None:
+            return False
+        try:
+            return bool(handle.evaluate("(el) => el.isConnected"))
+        except Exception:
+            return False
+
+    def _recover_element_handle(self, element_ref: int) -> Any:
+        node = self.element_nodes.get(element_ref)
+        if node is None or self.page is None:
+            return None
+        scope = self._frame_map(self.page).get(node.frame_id, self.page)
+
+        try:
+            direct = scope.query_selector(f'[data-browser-agent-ref="{element_ref}"]')
+        except Exception:
+            direct = None
+        if direct and self._is_connected(direct):
+            self.handles[element_ref] = direct
+            return direct
+
+        attrs = getattr(node, "attributes", None) or {}
+        descriptor = {
+            "refId": element_ref,
+            "tagName": (getattr(node, "tag_name", "") or "").lower(),
+            "role": (getattr(node, "role", "") or attrs.get("role") or "").lower(),
+            "id": attrs.get("id") or "",
+            "name": attrs.get("name") or "",
+            "href": attrs.get("href") or getattr(node, "href", "") or "",
+            "type": (attrs.get("type") or getattr(node, "type", "") or "").lower(),
+            "ariaLabel": attrs.get("aria_label") or "",
+            "placeholder": attrs.get("placeholder") or getattr(node, "placeholder", "") or "",
+            "text": (getattr(node, "text", "") or "").strip(),
+            "label": (getattr(node, "label", "") or "").strip(),
+            "bbox": getattr(node, "bounding_box", None),
+        }
+        try:
+            matched = scope.evaluate(RE_RESOLVE_ELEMENT_JS, descriptor)
+        except Exception:
+            matched = False
+        if matched is not True:
+            return None
+
+        try:
+            recovered = scope.query_selector(f'[data-browser-agent-ref="{element_ref}"]')
+        except Exception:
+            recovered = None
+        if recovered and self._is_connected(recovered):
+            self.handles[element_ref] = recovered
+            return recovered
+        return None
+
     def bind(self, observation) -> None:
         for handle in self.handles.values():
             try:
@@ -210,20 +405,27 @@ class ToolRuntime:
             except Exception:
                 pass
         self.handles = {}
+        self.element_nodes = {}
         self.observation = observation
+        obs_id = getattr(observation, "observation_id", None)
+        if obs_id:
+            created = getattr(observation, "timestamp", None)
+            self.observations[obs_id] = {
+                "kind": "observation",
+                "observation_id": obs_id,
+                "url": getattr(observation, "url", "") or "",
+                "title": getattr(observation, "title", "") or "",
+                "verification_level": VerificationLevel.OBSERVED.value,
+                "created_at": created.isoformat() if created else datetime.now(timezone.utc).isoformat(),
+                "page_text_preview": (getattr(observation, "page_text", "") or "")[:6000],
+            }
+            while len(self.observations) > 30:
+                self.observations.pop(next(iter(self.observations)), None)
         self.page = self.session.get_active_page()
 
-        frame_map = {"main": self.page}
-        try:
-            all_frames = list(self.page.frames)
-            main_frame = getattr(self.page, "main_frame", all_frames[0] if all_frames else None)
-            for idx, frame in enumerate(all_frames):
-                if frame != main_frame:
-                    frame_map[f"frame-{idx}"] = frame
-        except Exception:
-            pass
-
+        frame_map = self._frame_map(self.page)
         for element in observation.dom_elements:
+            self.element_nodes[element.element_ref] = element
             scope = frame_map.get(element.frame_id, self.page)
             try:
                 handle = scope.query_selector(
@@ -254,9 +456,12 @@ class ToolRuntime:
                 "Page changed. Observe again before using element references."
             )
         handle = self.handles.get(element_ref)
-        if not handle or not handle.evaluate("(el) => el.isConnected"):
-            raise ValueError("Element is no longer available. Observe again.")
-        return handle
+        if self._is_connected(handle):
+            return handle
+        recovered = self._recover_element_handle(element_ref)
+        if recovered is not None:
+            return recovered
+        raise ValueError("Element is no longer available. Observe again.")
 
     def remember_evidence(
         self,
@@ -272,6 +477,9 @@ class ToolRuntime:
             **data,
         }
         return key
+
+    def resolve_evidence(self, key: str) -> Optional[Dict[str, Any]]:
+        return self.evidence.get(key) or self.observations.get(key)
 
     def retain(self, data: Any) -> str:
         key = "content-" + uuid.uuid4().hex[:10]

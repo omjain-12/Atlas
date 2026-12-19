@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import inspect
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
+from .tracer import ensure_session_run_dir
+
+_PLUMBING_FILENAMES = {
+    "observations.jsonl",
+    "actions.jsonl",
+    "trace.jsonl",
+    "trace.html",
+    "result.json",
+}
+_TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".json", ".log"}
+_INLINE_HANDOFF_LIMIT = 3500
+_MAX_DELIVERABLE_CHARS = 24000
+
+
+def _enum_str(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if hasattr(value, "value"):
+        value = value.value
+    return value if isinstance(value, str) else None
+
+
+def _is_plumbing_artifact(path_str: str) -> bool:
+    path = Path(path_str)
+    name = path.name.lower()
+    if name in _PLUMBING_FILENAMES or (name.startswith("run_") and name.endswith(".jsonl")):
+        return True
+    parts = {part.lower() for part in path.parts}
+    return "screenshots" in parts or "retained" in parts
+
+
+def _build_worker_budget(agent_type: AgentType, state: AgentState, worker_agent: Any = None) -> Any:
+    remaining = max(60, min(600, state.max_time_seconds))
+    module = getattr(worker_agent, "__module__", "") if worker_agent is not None else ""
+    try:
+        if agent_type == AgentType.BROWSER and module.startswith("browser_agent"):
+            from browser_agent.models import TaskBudget
+
+            return TaskBudget(max_actions=60, max_time_seconds=remaining)
+        if agent_type == AgentType.DESKTOP and module.startswith("desktop_agent"):
+            from desktop_agent.models import TaskBudget
+
+            return TaskBudget(max_actions=60, max_time_seconds=remaining, max_llm_calls=120)
+    except Exception:
+        return None
+    return None
+
+
+class WorkerAdapter:
+    """Translates MainAgent steps into worker contracts and extracts rich worker reports."""
+
+    @staticmethod
+    def build_task_kwargs(
+        step: TaskStep,
+        description: str,
+        state: AgentState,
+        worker_agent: Any,
+    ) -> Dict[str, Any]:
+        instructions: List[str] = []
+        constraints: List[str] = list(step.constraints)
+
+        handoff_text = WorkerAdapter._build_upstream_handoff(step, state)
+        if handoff_text:
+            instructions.append(handoff_text)
+
+        if step.human_approvals:
+            latest = step.human_approvals[-1]
+            reason = latest.get("reason", "")
+            message = latest.get("message", "")
+            decision = latest.get("decision", "APPROVE")
+            instructions.append(
+                f"HUMAN {decision} RECEIVED for previous pause ('{reason}'): {message}. "
+                "Proceed from the current browser/desktop state and do not repeat the same human prompt unless a new blocker occurs."
+            )
+
+        if step.retry_feedback:
+            instructions.append(
+                f"CORRECTION FROM PREVIOUS ATTEMPT: {step.retry_feedback[-1]}. Address this specifically before finishing."
+            )
+
+        instructions.extend(item for item in step.instructions if item)
+
+        if step.agent_type == AgentType.BROWSER:
+            constraints.append(
+                "Operate strictly inside the web browser. Do NOT perform desktop OS tasks (Notepad, Explorer, etc.); downstream steps handle desktop actions."
+            )
+            instructions.append(
+                "Navigate to the target URL and inspect the loaded page before requesting login help (the persistent profile may already be signed in). Only set needs_human=true if an observed login, 2FA, CAPTCHA, or confirmation gate blocks you."
+            )
+        elif step.agent_type == AgentType.DESKTOP:
+            constraints.append(
+                "Operate strictly on the Windows desktop and local filesystem using the provided content and paths."
+            )
+
+        expected_outcome = step.expected_outcome.strip() or description
+        candidate_kwargs: Dict[str, Any] = {
+            "instructions": instructions,
+            "constraints": constraints,
+            "expected_outcome": expected_outcome,
+            "context": state.shared_workspace,
+        }
+        budget = _build_worker_budget(step.agent_type, state, worker_agent)
+        if budget is not None:
+            candidate_kwargs["budget"] = budget
+
+        return WorkerAdapter._filter_supported_kwargs(worker_agent, candidate_kwargs)
+
+    @staticmethod
+    def _filter_supported_kwargs(worker_agent: Any, candidate_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        fn = getattr(worker_agent, "execute_task", None)
+        if fn is None:
+            return candidate_kwargs
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return candidate_kwargs
+            return {k: v for k, v in candidate_kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            return {"context": candidate_kwargs.get("context", {})}
+
+    @staticmethod
+    def _build_upstream_handoff(step: TaskStep, state: AgentState) -> str:
+        if not step.dependencies and not state.artifact_registry:
+            return ""
+
+        step_map = {s.id: s for s in state.plan}
+        sections: List[str] = []
+        for dep_id in step.dependencies:
+            dep = step_map.get(dep_id)
+            if not dep:
+                continue
+            body_parts: List[str] = []
+            if dep.answer:
+                body_parts.append(dep.answer.strip())
+            elif dep.result_summary:
+                body_parts.append(dep.result_summary.strip())
+
+            if dep.worker_report and dep.worker_report.deliverable_contents:
+                for fname, content in dep.worker_report.deliverable_contents.items():
+                    if content and content not in "\n".join(body_parts):
+                        body_parts.append(f"[Deliverable {fname}]\n{content}")
+
+            if dep.produced_artifacts:
+                paths_str = ", ".join(f"{k}={v}" for k, v in dep.produced_artifacts.items())
+                body_parts.append(f"Artifact paths: {paths_str}")
+
+            if body_parts:
+                sections.append(f"--- Output from {dep.id} ({dep.description}) ---\n" + "\n\n".join(body_parts))
+
+        if not sections:
+            return ""
+
+        combined = "\n\n".join(sections)
+        if len(combined) <= _INLINE_HANDOFF_LIMIT:
+            return "Upstream task data:\n" + combined
+
+        run_dir = Path(state.run_dir) if state.run_dir else ensure_session_run_dir(state.session_id)
+        handoff_dir = run_dir / "handoffs"
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        handoff_path = handoff_dir / f"{step.id}_input.txt"
+        handoff_path.write_text(combined, encoding="utf-8")
+        state.artifact_registry[f"{step.id}:upstream_handoff"] = str(handoff_path)
+
+        preview = combined[:_INLINE_HANDOFF_LIMIT]
+        return (
+            f"Upstream task data (full UTF-8 text also saved at `{handoff_path}`):\n"
+            f"{preview}\n...[truncated in prompt; read `{handoff_path}` if full text is needed]"
+        )
+
+    @staticmethod
+    def extract_report(step: TaskStep, result: Any) -> WorkerReport:
+        raw_status = _enum_str(getattr(result, "status", None)) or "FAILED"
+        if raw_status in {"FAILED", "BLOCKED", "CANCELLED"}:
+            status = raw_status
+        elif raw_status == "WAITING_FOR_HUMAN":
+            status = "WAITING_FOR_HUMAN"
+        else:
+            status = "COMPLETED"
+
+        summary = getattr(result, "summary", None)
+        summary = summary if isinstance(summary, str) else ""
+
+        answer = getattr(result, "answer", None)
+        answer = answer if isinstance(answer, str) else ""
+
+        outcome = getattr(result, "outcome", None)
+        objective_achieved = None
+        verification_level = None
+        evidence: List[str] = []
+        unmet_conditions: List[str] = []
+        if outcome is not None:
+            achieved_val = getattr(outcome, "objective_achieved", None)
+            if isinstance(achieved_val, bool):
+                objective_achieved = achieved_val
+            verification_level = _enum_str(getattr(outcome, "verification_level", None))
+            raw_ev = getattr(outcome, "evidence", None)
+            if isinstance(raw_ev, list):
+                evidence = [str(item) for item in raw_ev if isinstance(item, (str, int, float))]
+            raw_unmet = getattr(outcome, "unmet_conditions", None)
+            if isinstance(raw_unmet, list):
+                unmet_conditions = [str(item) for item in raw_unmet if isinstance(item, (str, int, float))]
+
+        errors: List[str] = []
+        retriable = True
+        raw_errors = getattr(result, "errors", None)
+        if isinstance(raw_errors, list):
+            retriable_flags: List[bool] = []
+            for err in raw_errors:
+                msg = getattr(err, "message", None)
+                err_type = _enum_str(getattr(err, "type", None)) or "ERROR"
+                if isinstance(msg, str) and msg:
+                    errors.append(f"{err_type}: {msg}")
+                flag = getattr(err, "is_retriable", None)
+                if isinstance(flag, bool):
+                    retriable_flags.append(flag)
+            if retriable_flags:
+                retriable = any(retriable_flags)
+
+        meta = getattr(result, "execution_metadata", None)
+        trace_path: Optional[str] = None
+        metadata_dict: Dict[str, Any] = {}
+        if meta is not None:
+            tp = getattr(meta, "trace_path", None)
+            if isinstance(tp, str) and tp:
+                trace_path = tp
+            for field in ("total_actions", "llm_calls", "total_time_seconds", "replans", "human_interventions"):
+                val = getattr(meta, field, None)
+                if isinstance(val, (int, float)):
+                    metadata_dict[field] = val
+
+        artifacts_map: Dict[str, str] = {}
+        deliverable_contents: Dict[str, str] = {}
+        raw_artifacts = getattr(result, "artifacts", None)
+        if isinstance(raw_artifacts, list):
+            for idx, item in enumerate(raw_artifacts):
+                path_val = getattr(item, "path", None)
+                if not isinstance(path_val, str) or not path_val:
+                    continue
+                path_obj = Path(path_val)
+                if (
+                    path_obj.name.lower() == "trace.jsonl"
+                    or (path_obj.name.lower().startswith("run_") and path_obj.suffix.lower() == ".jsonl")
+                ) and not trace_path:
+                    trace_path = path_val
+                if _is_plumbing_artifact(path_val):
+                    continue
+
+                explicit_alias = getattr(item, "alias", None)
+                desc = getattr(item, "description", None)
+                if isinstance(explicit_alias, str) and explicit_alias:
+                    alias = explicit_alias
+                elif path_obj.name.lower() == "report.md":
+                    alias = f"{step.id}:report"
+                elif isinstance(desc, str) and desc and desc != "Browser run artifact":
+                    alias = f"{step.id}:{desc}"
+                else:
+                    alias = f"{step.id}:{path_obj.name or f'artifact_{idx}'}"
+
+                while alias in artifacts_map:
+                    alias = f"{alias}_{idx}"
+                artifacts_map[alias] = path_val
+
+                if (
+                    len(deliverable_contents) < 3
+                    and path_obj.suffix.lower() in _TEXT_EXTENSIONS
+                    and path_obj.is_file()
+                ):
+                    try:
+                        text = path_obj.read_text(encoding="utf-8", errors="replace").strip()
+                        if text:
+                            deliverable_contents[path_obj.name] = text[:_MAX_DELIVERABLE_CHARS]
+                    except OSError:
+                        pass
+
+        human_reason = ""
+        human_prompt = ""
+        human_context: Dict[str, Any] = {}
+        if status == "WAITING_FOR_HUMAN":
+            extracted = WorkerAdapter._extract_human_from_trace(trace_path)
+            human_reason = extracted.get("reason") or summary or "Worker requested human intervention."
+            human_prompt = extracted.get("prompt") or human_reason
+            human_context = extracted.get("context") or {}
+
+        return WorkerReport(
+            status=status,
+            objective_achieved=objective_achieved,
+            verification_level=verification_level,
+            summary=summary,
+            answer=answer,
+            evidence=evidence,
+            unmet_conditions=unmet_conditions,
+            errors=errors,
+            retriable=retriable,
+            artifacts=artifacts_map,
+            deliverable_contents=deliverable_contents,
+            trace_path=trace_path,
+            human_reason=human_reason,
+            human_prompt=human_prompt,
+            human_context=human_context,
+            metadata=metadata_dict,
+        )
+
+    @staticmethod
+    def _extract_human_from_trace(trace_path: Optional[str]) -> Dict[str, Any]:
+        if not trace_path:
+            return {}
+        path = Path(trace_path)
+        if not path.is_file():
+            return {}
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return {}
+
+        pending_status_reason: Optional[str] = None
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            phase = event.get("phase")
+            ev_name = event.get("event")
+            data = event.get("data") or {}
+
+            if phase == "STATE" and ev_name == "human_intervention":
+                hi = data.get("human_intervention") or {}
+                return {
+                    "reason": str(hi.get("reason") or ""),
+                    "prompt": str(hi.get("prompt") or hi.get("reason") or ""),
+                    "context": hi.get("context") if isinstance(hi.get("context"), dict) else {},
+                }
+
+            if pending_status_reason is None and phase == "STATE" and ev_name == "status_changed" and data.get("status") == "WAITING_FOR_HUMAN":
+                pending_status_reason = str(data.get("reason") or "")
+
+            if pending_status_reason is not None and phase == "OBSERVATION":
+                obs = data.get("observation") if isinstance(data.get("observation"), dict) else data
+                shot = obs.get("screenshot_path")
+                ctx: Dict[str, Any] = {"screenshot_path": shot} if isinstance(shot, str) and shot else {}
+                return {"reason": pending_status_reason, "prompt": pending_status_reason, "context": ctx}
+
+        if pending_status_reason is not None:
+            return {"reason": pending_status_reason, "prompt": pending_status_reason, "context": {}}
+
+        return {}

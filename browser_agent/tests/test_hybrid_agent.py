@@ -834,3 +834,85 @@ def test_task6_style_custom_dropdown_pointer_inputs_and_dpi_coords(
         monkeypatch.setattr(browser_session, "get_pages", orig_get_pages)
         context.close()
 
+
+def test_spa_rerender_re_resolution_and_post_nav_settle(
+    browser_session, tmp_path, monkeypatch
+):
+    _patch_runtime_dir(monkeypatch, tmp_path)
+    context = browser_session._browser.new_context(viewport={"width": 1000, "height": 600})
+    page = context.new_page()
+    orig_get_active = browser_session.get_active_page
+    orig_get_pages = browser_session.get_pages
+    monkeypatch.setattr(browser_session, "get_active_page", lambda: page)
+    monkeypatch.setattr(browser_session, "get_pages", lambda: [page])
+
+    try:
+        html = """<!doctype html><html><body>
+        <div id="sidebar" style="position:relative;padding:20px;">
+            <a id="inbox-slot" href="#inbox" aria-label="Inbox 9629 unread"
+               onclick="window.__inboxClicks=(window.__inboxClicks||0)+1; return false;"
+               style="display:inline-block;padding:6px 12px;">Inbox</a>
+        </div>
+        <div id="modal-slot" style="position:relative;padding:20px;">
+            <button id="save-btn" style="padding:6px 12px;">Save Draft</button>
+        </div>
+        <script>
+            setTimeout(() => {
+                const btn = document.createElement('button');
+                btn.id = 'hydrated-btn';
+                btn.textContent = 'Hydrated Action';
+                document.body.appendChild(btn);
+            }, 90);
+        </script>
+        </body></html>"""
+        from urllib.parse import quote
+
+        page.goto("data:text/html," + quote(html))
+
+        observer = BrowserObservationManager(browser_session)
+        registry = BrowserToolRegistry(browser_session)
+        obs = observer.observe()
+        registry.bind(obs)
+
+        # Post-navigation settle captured the element hydrated 90ms after load
+        assert any(e.text == "Hydrated Action" for e in obs.dom_elements)
+
+        inbox_ref = next(e.element_ref for e in obs.dom_elements if e.text == "Inbox")
+        save_ref = next(e.element_ref for e in obs.dom_elements if e.text == "Save Draft")
+
+        # Simulate Gmail re-rendering Inbox link (old DOM node replaced with updated unread count)
+        page.evaluate("""() => {
+            const slot = document.getElementById('sidebar');
+            const fresh = document.createElement('a');
+            fresh.href = '#inbox';
+            fresh.setAttribute('aria-label', 'Inbox 9628 unread');
+            fresh.textContent = 'Inbox';
+            fresh.style.display = 'inline-block';
+            fresh.style.padding = '6px 12px';
+            fresh.onclick = () => { window.__inboxClicks = (window.__inboxClicks || 0) + 1; return false; };
+            slot.innerHTML = '';
+            slot.appendChild(fresh);
+
+            const modal = document.getElementById('modal-slot');
+            modal.innerHTML = '<button style="padding:6px 12px;">Delete Forever</button>';
+        }""")
+
+        # Replaced Inbox link recovers cleanly and executes click
+        res_ok = registry.execute(
+            ToolCall(tool_name="click", arguments={"element_ref": inbox_ref, "observation_id": obs.observation_id})
+        )
+        assert res_ok.success
+        assert page.evaluate("window.__inboxClicks") == 1
+
+        # Completely different button in the same spot must NOT be clicked
+        res_bad = registry.execute(
+            ToolCall(tool_name="click", arguments={"element_ref": save_ref, "observation_id": obs.observation_id})
+        )
+        assert not res_bad.success
+        assert "no longer available" in res_bad.error.message
+    finally:
+        monkeypatch.setattr(browser_session, "get_active_page", orig_get_active)
+        monkeypatch.setattr(browser_session, "get_pages", orig_get_pages)
+        context.close()
+
+

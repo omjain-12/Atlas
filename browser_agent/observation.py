@@ -420,6 +420,40 @@ def collect_frames(page: Any) -> tuple[List[FrameRef], Optional[FocusedElementIn
     return frames_out, inner_focus
 
 
+DOM_SETTLE_JS = """
+({quietMs, maxWaitMs}) => new Promise((resolve) => {
+    const start = Date.now();
+    const finish = (settled) => resolve({settled, waitedMs: Date.now() - start});
+    const root = document.body || document.documentElement;
+    if (!root || typeof MutationObserver === 'undefined') {
+        finish(true);
+        return;
+    }
+    let quietTimer = null;
+    let maxTimer = null;
+    const observer = new MutationObserver(() => {
+        clearTimeout(quietTimer);
+        quietTimer = setTimeout(() => {
+            observer.disconnect();
+            clearTimeout(maxTimer);
+            finish(true);
+        }, quietMs);
+    });
+    observer.observe(root, {childList: true, subtree: true, attributes: true});
+    quietTimer = setTimeout(() => {
+        observer.disconnect();
+        clearTimeout(maxTimer);
+        finish(true);
+    }, quietMs);
+    maxTimer = setTimeout(() => {
+        observer.disconnect();
+        clearTimeout(quietTimer);
+        finish(false);
+    }, maxWaitMs);
+})
+"""
+
+
 class BrowserObservationManager:
     def __init__(
         self,
@@ -440,9 +474,23 @@ class BrowserObservationManager:
         self.element_limit = self.config.max_elements
         self.viewport_margin = self.config.viewport_margin
         self._screenshots_enabled = os.environ.get("ATLAS_AGENT_SCREENSHOTS", "0") == "1"
+        self._last_url: Optional[str] = None
+
+    def _wait_for_dom_settle(self, page: Any) -> None:
+        current_url = getattr(page, "url", None)
+        if not current_url or current_url == self._last_url:
+            return
+        if str(current_url).startswith(("about:", "chrome:")):
+            return
+        try:
+            page.evaluate(DOM_SETTLE_JS, {"quietMs": 150, "maxWaitMs": 550})
+        except Exception:
+            pass
 
     def observe(self, include_accessibility: bool = False) -> BrowserObservation:
         page = self.session.get_active_page()
+        self._wait_for_dom_settle(page)
+        self._last_url = getattr(page, "url", None)
         pages = self.session.get_pages()
         tabs = []
         active_tab_id = None

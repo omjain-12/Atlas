@@ -1,10 +1,26 @@
-from typing import List, Optional
+import json
+from typing import Any, Dict, List
+
 from .agent_state import (
     AgentState,
+    HumanInterventionRequest,
     TaskStep,
     TaskStepStatus,
-    UserMessage,
+    WorkerReport,
 )
+
+_CAPABILITY_GUIDE = """# Available Agents & Capabilities
+- BROWSER: Web navigation, clicking/typing in web apps (Gmail, Outlook Web, Google Docs/Sheets, portals, web search, downloads, extracting web data). Runs visible Chrome on a single profile. Always set requires_gui=true.
+- DESKTOP: Windows OS apps (Notepad, Excel, Clock, Calculator, VS Code, File Explorer), local filesystem actions, PowerShell, window/UI automation. Set requires_gui=true for GUI steps.
+- MAIN: Pure reasoning, summarizing, comparing, or formatting data already returned by upstream steps. Runs in-memory without touching GUI/browser. Always set requires_gui=false.
+
+# Planning Rules
+1. Split cross-domain objectives cleanly: NEVER put browser work and desktop work inside the same step.
+2. Keep each step's description and expected_outcome strictly within its own agent_type scope.
+3. Express independent branches with shared upstream dependencies so safe steps can run in parallel; put downstream dependencies where data from earlier steps is required.
+4. Set requires_human_approval=true and a clear approval_prompt for risky/irreversible actions (sending emails/messages, submitting external forms, purchases/payments, deleting user files/data, changing system/security settings).
+5. If essential user details are missing and cannot be discovered by browsing or desktop inspection, set needs_clarification=true with clarification_question instead of guessing.
+6. If we can perform some task with effecieny, explicitly tell it in instructions to use parallel working where we can. Ex. Opening multiple emails, multiple tabs for research and so on."""
 
 
 class MainContextManager:
@@ -14,7 +30,7 @@ class MainContextManager:
         completed_context = MainContextManager._format_completed_context(state)
         artifact_context = MainContextManager._format_artifact_registry(state)
 
-        return f"""You are the Main Orchestrator for an autonomous computer-use agent.
+        return f"""You are the Main Orchestrator planning a multi-agent execution DAG.
 
 # User Objective
 {state.task.objective}
@@ -31,78 +47,184 @@ class MainContextManager:
 # Available Artifacts
 {artifact_context}
 
-# Available Agents
-- BROWSER: Can navigate websites, search, click, type, extract data, download files.
-- DESKTOP: Can open applications, interact with Windows UI elements, type, click, manage files.
-- MAIN: For pure reasoning or data synthesis steps that don't need a specific agent.
+{_CAPABILITY_GUIDE}
 
-# Instructions
-Create a plan of execution. Break the objective into sub-tasks.
-For each task, specify:
-- id: A short unique identifier (e.g., "s1", "s2")
-- description: A detailed instruction for the sub-agent
-- agent_type: "BROWSER", "DESKTOP", or "MAIN"
-- dependencies: List of task IDs that must finish before this one starts (empty list if none)
-- requires_gui: true if the task needs physical mouse/keyboard focus, false otherwise
+Output strictly JSON matching ONE of:
+1. Executable DAG plan:
+{{
+  "needs_clarification": false,
+  "steps": [
+    {{
+      "id": "s1",
+      "description": "specific single-domain sub-task",
+      "agent_type": "BROWSER" | "DESKTOP" | "MAIN",
+      "dependencies": [],
+      "instructions": ["optional extra execution notes"],
+      "constraints": ["optional scope constraints"],
+      "expected_outcome": "observable proof required from this step",
+      "requires_gui": true,
+      "requires_human_approval": false,
+      "approval_prompt": ""
+    }}
+  ]
+}}
+2. Missing required input from user:
+{{
+  "needs_clarification": true,
+  "clarification_question": "concise question for the user"
+}}"""
 
-Output as JSON: {{"steps": [...]}}"""
+    @staticmethod
+    def build_continuation_planning_prompt(state: AgentState, follow_up: str) -> str:
+        completed_context = MainContextManager._format_completed_context(state)
+        artifact_context = MainContextManager._format_artifact_registry(state)
+        existing_ids = [s.id for s in state.plan]
+
+        return f"""You are extending an existing task with follow-up steps requested by the user.
+
+# Original Objective
+{state.task.objective}
+
+# Follow-Up Request
+{follow_up}
+
+# Existing Step IDs (do NOT reuse these IDs)
+{existing_ids}
+
+# Completed Work & Findings
+{completed_context}
+
+# Available Artifacts
+{artifact_context}
+
+{_CAPABILITY_GUIDE}
+
+Generate ONLY the new follow-up steps needed. If a new step relies on outputs from an existing completed step, include that completed step ID in dependencies.
+Output strictly JSON: {{"steps": [...]}}"""
+
+    @staticmethod
+    def build_replan_prompt(
+        state: AgentState, reason: str, diagnostics: str = ""
+    ) -> str:
+        completed_context = MainContextManager._format_completed_context(state)
+        artifact_context = MainContextManager._format_artifact_registry(state)
+        preserved_ids = [
+            s.id
+            for s in state.plan
+            if s.status in {TaskStepStatus.COMPLETED, TaskStepStatus.SKIPPED}
+        ]
+        human_notes = (
+            json.dumps(state.human_history[-5:], ensure_ascii=False)
+            if state.human_history
+            else "None"
+        )
+
+        return f"""You are revising the remaining execution plan after an issue occurred.
+
+# Overall Objective
+{state.task.objective}
+
+# Requirements & Constraints
+Requirements: {MainContextManager._format_list(state.task.requirements)}
+Constraints: {MainContextManager._format_list(state.task.constraints)}
+
+# Preserved Completed/Skipped Step IDs (do NOT repeat or reuse IDs)
+{preserved_ids}
+
+# Completed Work So Far
+{completed_context}
+
+# Available Artifacts
+{artifact_context}
+
+# Human Decisions So Far
+{human_notes}
+
+# Replanning Reason & Failure Diagnostics
+Reason: {reason}
+{diagnostics}
+
+{_CAPABILITY_GUIDE}
+
+Generate a revised DAG for ONLY the remaining uncompleted work. Output strictly JSON: {{"steps": [...]}}"""
 
     @staticmethod
     def build_evaluation_prompt(
         state: AgentState,
         step: TaskStep,
-        result_summary: str,
-        result_status: str,
-        artifacts: list,
+        report: WorkerReport,
     ) -> str:
-        return f"""You are evaluating whether a delegated sub-task actually advanced the user's objective.
+        deliverables_preview = {
+            name: content[:6000]
+            for name, content in report.deliverable_contents.items()
+        }
+        payload = {
+            "overall_objective": state.task.objective,
+            "step": {
+                "id": step.id,
+                "agent_type": step.agent_type.value,
+                "description": step.description,
+                "expected_outcome": step.expected_outcome or step.description,
+            },
+            "worker_report": {
+                "status": report.status,
+                "objective_achieved": report.objective_achieved,
+                "verification_level": report.verification_level,
+                "answer": report.answer[:6000],
+                "summary": report.summary[:4000],
+                "evidence": report.evidence[:10],
+                "unmet_conditions": report.unmet_conditions[:10],
+                "errors": report.errors[:5],
+                "artifacts": report.artifacts,
+                "deliverables_preview": deliverables_preview,
+            },
+        }
+        return (
+            "Audit whether the delegated sub-task truly satisfied its expected outcome and produced usable output for downstream steps.\n"
+            "Reject hollow summaries, partial extractions, or missing required fields.\n\n"
+            f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
+            'Respond strictly JSON: {"step_succeeded": true/false, "summary": "concise factual result for downstream steps", '
+            '"rejection_reason": "specific missing item if false", "needs_replanning": true/false, "replan_reason": "if true"}'
+        )
+
+    @staticmethod
+    def build_synthesis_prompt(
+        state: AgentState,
+        step: TaskStep,
+        upstream_data: str,
+    ) -> str:
+        return f"""Execute a reasoning/synthesis step using the upstream results below.
 
 # Overall Objective
 {state.task.objective}
 
-# Sub-Task That Was Executed
-Step ID: {step.id}
-Description: {step.description}
-Agent: {step.agent_type.value}
+# Step To Perform
+{step.description}
 
-# Execution Result
-Status: {result_status}
-Summary: {result_summary}
-Artifacts Produced: {artifacts}
+# Expected Outcome
+{step.expected_outcome or step.description}
 
-# Question
-Did this execution result actually advance the overall objective?
-Consider:
-- Did it produce the expected output?
-- Is the result usable for subsequent steps?
-- Does the remaining plan need to change?
+# Upstream Data
+{upstream_data or "No upstream data."}
 
-Respond with JSON:
-{{
-    "step_succeeded": true/false,
-    "summary": "concise description of what was achieved",
-    "needs_replanning": true/false,
-    "replan_reason": "why replanning is needed (if applicable)"
-}}"""
+Produce the exact requested synthesized output cleanly and accurately.
+Respond strictly JSON: {{"content": "full synthesized output text", "summary": "concise summary of what was produced"}}"""
 
     @staticmethod
-    def build_task_interpretation_prompt(
-        state: AgentState, new_message: str
-    ) -> str:
-        recent_history = ""
-        for msg in state.chat_history[-5:]:
-            recent_history += f"- {msg.content}\n"
-
-        current_objective = state.task.objective or "None"
-        plan_summary = MainContextManager._format_plan_status(state)
-
-        return f"""You are determining how a new user message relates to the current task.
+    def build_task_interpretation_prompt(state: AgentState, new_message: str) -> str:
+        recent_history = "\n".join(
+            f"- {msg.content}" for msg in state.chat_history[-5:]
+        )
+        return f"""Determine how a new user message relates to the current task.
 
 # Current Task Objective
-{current_objective}
+{state.task.objective or "None"}
+
+# Current Status
+{state.status.value}
 
 # Current Plan Status
-{plan_summary}
+{MainContextManager._format_plan_status(state)}
 
 # Recent Chat History
 {recent_history}
@@ -110,70 +232,92 @@ Respond with JSON:
 # New User Message
 {new_message}
 
-# Question
-What is the intent of this new message? Choose one:
-- NEW_TASK: The user is starting a completely new, unrelated task.
-- CONTINUATION: The user is continuing or following up on the existing task.
-- MODIFICATION: The user is changing or refining the existing task requirements.
-- PROGRESS_QUERY: The user is asking about the current task's progress.
+Choose one intent:
+- NEW_TASK: completely new, unrelated task.
+- CONTINUATION: following up on or continuing the current task.
+- MODIFICATION: changing, refining, or adding requirements/constraints to the current task.
+- PROGRESS_QUERY: asking about status/progress.
+- CANCEL: stopping or cancelling the current task.
 
-Respond with JSON:
+Respond strictly JSON:
 {{
-    "intent": "NEW_TASK" | "CONTINUATION" | "MODIFICATION" | "PROGRESS_QUERY",
-    "updated_objective": "the objective (new or updated), if applicable",
-    "additional_requirements": ["any new requirements"],
-    "additional_constraints": ["any new constraints"]
+  "intent": "NEW_TASK" | "CONTINUATION" | "MODIFICATION" | "PROGRESS_QUERY" | "CANCEL",
+  "updated_objective": "updated objective if modified, else empty",
+  "additional_requirements": ["any new requirements"],
+  "additional_constraints": ["any new constraints"]
 }}"""
 
     @staticmethod
-    def build_verification_prompt(state: AgentState) -> str:
-        completed_context = MainContextManager._format_completed_context(state)
-        artifact_context = MainContextManager._format_artifact_registry(state)
-        plan_summary = MainContextManager._format_plan_status(state)
+    def build_human_response_interpretation_prompt(
+        state: AgentState,
+        request: HumanInterventionRequest,
+        user_message: str,
+    ) -> str:
+        return f"""The MainAgent paused and asked the user for input or approval. Interpret the user's reply.
 
-        return f"""You are performing a final verification of the overall task completion.
-
-# User Objective
+# Overall Objective
 {state.task.objective}
 
-# Requirements
-{MainContextManager._format_list(state.task.requirements)}
+# Pending Request
+Source Agent: {request.source_agent.value}
+Kind: {request.kind.value}
+Reason: {request.reason}
+Prompt Shown To User: {request.prompt}
 
-# Plan Status
-{plan_summary}
+# User Reply
+{user_message}
 
-# Completed Work
-{completed_context}
+Classify the reply action:
+- APPROVE: user approved or confirmed they completed the requested manual step (e.g. "yes", "approved", "done", "logged in", "go ahead").
+- PROVIDE_INPUT: user supplied requested data/selection/instructions.
+- DENY: user refused this specific action/approval (e.g. "no", "don't send it", "skip that").
+- MODIFY: user wants to adjust requirements or destination instead of approving as-is.
+- CANCEL: user wants to cancel the entire task.
+- PROGRESS_QUERY: user is only asking what is happening.
+- NEW_TASK: user abandoned this task and started a completely unrelated task.
 
-# Available Artifacts
-{artifact_context}
-
-# Question
-Were all necessary objectives achieved?
-Consider whether the user's actual goal has been accomplished, not just whether individual steps ran.
-
-Respond with JSON:
+Respond strictly JSON:
 {{
-    "objective_achieved": true/false,
-    "evidence": ["list of evidence supporting completion"],
-    "unmet_conditions": ["list of anything still missing"]
+  "action": "APPROVE" | "PROVIDE_INPUT" | "DENY" | "MODIFY" | "CANCEL" | "PROGRESS_QUERY" | "NEW_TASK",
+  "message": "clean normalized instruction/reply for the worker or planner",
+  "additional_requirements": ["if MODIFY"],
+  "additional_constraints": ["if MODIFY"]
 }}"""
+
+    @staticmethod
+    def build_verification_prompt(
+        state: AgentState,
+        step_summaries: List[Dict[str, Any]],
+        verified_files: Dict[str, Any],
+    ) -> str:
+        payload = {
+            "objective": state.task.objective,
+            "requirements": state.task.requirements,
+            "constraints": state.task.constraints,
+            "step_results": step_summaries,
+            "artifact_registry": state.artifact_registry,
+            "verified_files_on_disk": verified_files,
+        }
+        return (
+            "Verify whether the entire user objective has been genuinely accomplished.\n"
+            "Judge strictly against concrete step results, deliverables, and verified disk checks.\n\n"
+            f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
+            'Respond strictly JSON: {"objective_achieved": true/false, "answer": "final user-facing answer summarizing results/paths", '
+            '"evidence": ["observed proof items"], "unmet_conditions": ["anything missing if false"]}'
+        )
 
     @staticmethod
     def build_compression_prompt(entries: List[str]) -> str:
         log_text = "\n".join(entries)
-        return f"""Summarize the following completed task steps into a concise paragraph that preserves all important facts, data, file paths, and results.
-
-Steps:
-{log_text}
-
-Respond with JSON: {{"summary": "your compressed summary"}}"""
-
-    # --- Helpers ---
+        return (
+            "Summarize these completed steps concisely while keeping all extracted facts, "
+            f"IDs, values, and file paths:\n\n{log_text}\n\n"
+            'Respond strictly JSON: {"summary": "concise summary"}'
+        )
 
     @staticmethod
     def _format_completed_context(state: AgentState) -> str:
-        parts = []
+        parts: List[str] = []
         if state.compressed_summary:
             parts.append(f"Previous summary: {state.compressed_summary}")
         if state.completed_steps_log:
@@ -186,23 +330,26 @@ Respond with JSON: {{"summary": "your compressed summary"}}"""
     def _format_artifact_registry(state: AgentState) -> str:
         if not state.artifact_registry:
             return "No artifacts available."
-        lines = []
-        for alias, path in state.artifact_registry.items():
-            lines.append(f"  {alias}: {path}")
-        return "\n".join(lines)
+        return "\n".join(
+            f"  {alias}: {path}" for alias, path in state.artifact_registry.items()
+        )
 
     @staticmethod
     def _format_plan_status(state: AgentState) -> str:
         if not state.plan:
             return "No plan created yet."
-        lines = []
+        lines: List[str] = []
         for step in state.plan:
-            deps = f" (depends on: {', '.join(step.dependencies)})" if step.dependencies else ""
-            lines.append(f"[{step.status.value}] {step.id}: {step.description}{deps}")
+            deps = (
+                f" (depends on: {', '.join(step.dependencies)})"
+                if step.dependencies
+                else ""
+            )
+            lines.append(
+                f"[{step.status.value}] {step.id} ({step.agent_type.value}): {step.description}{deps}"
+            )
         return "\n".join(lines)
 
     @staticmethod
     def _format_list(items: List[str]) -> str:
-        if not items:
-            return "None"
-        return "\n".join(f"- {item}" for item in items)
+        return "\n".join(f"- {item}" for item in items) if items else "None"

@@ -1,12 +1,14 @@
-from typing import Any, Dict, List, Optional
-from enum import Enum
-from pydantic import BaseModel, Field
 from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Dict, List, Optional
 import uuid
+
+from pydantic import BaseModel, Field
 
 
 class AgentStatus(str, Enum):
     IDLE = "IDLE"
+    INTERPRETING = "INTERPRETING"
     PLANNING = "PLANNING"
     DELEGATING = "DELEGATING"
     WAITING_FOR_WORKERS = "WAITING_FOR_WORKERS"
@@ -16,15 +18,18 @@ class AgentStatus(str, Enum):
     VERIFYING = "VERIFYING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 
 class TaskStepStatus(str, Enum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"
+    WAITING_FOR_HUMAN = "WAITING_FOR_HUMAN"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     BLOCKED = "BLOCKED"
     SKIPPED = "SKIPPED"
+    CANCELLED = "CANCELLED"
 
 
 class AgentType(str, Enum):
@@ -38,6 +43,60 @@ class MessageIntent(str, Enum):
     CONTINUATION = "CONTINUATION"
     MODIFICATION = "MODIFICATION"
     PROGRESS_QUERY = "PROGRESS_QUERY"
+    HUMAN_RESPONSE = "HUMAN_RESPONSE"
+    CANCEL = "CANCEL"
+
+
+class HumanInterventionKind(str, Enum):
+    APPROVAL = "APPROVAL"
+    ACTION_REQUIRED = "ACTION_REQUIRED"
+    INPUT_REQUIRED = "INPUT_REQUIRED"
+    RECOVERY = "RECOVERY"
+
+
+class HumanDecisionAction(str, Enum):
+    APPROVE = "APPROVE"
+    DENY = "DENY"
+    PROVIDE_INPUT = "PROVIDE_INPUT"
+    MODIFY = "MODIFY"
+    CANCEL = "CANCEL"
+
+
+class HumanInterventionRequest(BaseModel):
+    request_id: str = Field(default_factory=lambda: str(uuid.uuid4())[:8])
+    step_id: Optional[str] = None
+    source_agent: AgentType = AgentType.MAIN
+    kind: HumanInterventionKind = HumanInterventionKind.APPROVAL
+    reason: str
+    prompt: str
+    context: Dict[str, Any] = Field(default_factory=dict)
+    options: List[str] = Field(default_factory=lambda: ["Approve", "Deny", "Cancel"])
+
+
+class HumanDecision(BaseModel):
+    approved: bool = True
+    action: HumanDecisionAction = HumanDecisionAction.APPROVE
+    message: str = ""
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class WorkerReport(BaseModel):
+    status: str
+    objective_achieved: Optional[bool] = None
+    verification_level: Optional[str] = None
+    summary: str = ""
+    answer: str = ""
+    evidence: List[str] = Field(default_factory=list)
+    unmet_conditions: List[str] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+    retriable: bool = True
+    artifacts: Dict[str, str] = Field(default_factory=dict)
+    deliverable_contents: Dict[str, str] = Field(default_factory=dict)
+    trace_path: Optional[str] = None
+    human_reason: str = ""
+    human_prompt: str = ""
+    human_context: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskStep(BaseModel):
@@ -45,12 +104,22 @@ class TaskStep(BaseModel):
     description: str
     agent_type: AgentType = AgentType.BROWSER
     dependencies: List[str] = Field(default_factory=list)
+    instructions: List[str] = Field(default_factory=list)
+    constraints: List[str] = Field(default_factory=list)
+    expected_outcome: str = ""
     status: TaskStepStatus = TaskStepStatus.PENDING
     requires_gui: bool = True
+    requires_human_approval: bool = False
+    approval_prompt: Optional[str] = None
+    human_approvals: List[Dict[str, Any]] = Field(default_factory=list)
     retry_count: int = 0
-    max_retries: int = 3
+    max_retries: int = 2
+    retry_feedback: List[str] = Field(default_factory=list)
     result_summary: str = ""
+    answer: str = ""
     produced_artifacts: Dict[str, str] = Field(default_factory=dict)
+    worker_report: Optional[WorkerReport] = None
+    trace_path: Optional[str] = None
 
 
 class UserMessage(BaseModel):
@@ -88,9 +157,15 @@ class MainTaskResult(BaseModel):
     session_id: str
     status: AgentStatus
     summary: str
+    answer: str = ""
     objective: str = ""
     outcome: Optional[OutcomeEvaluation] = None
     artifacts: List[Artifact] = Field(default_factory=list)
+    human_intervention: Optional[HumanInterventionRequest] = None
+    errors: List[str] = Field(default_factory=list)
+    trace_path: Optional[str] = None
+    trace_html_path: Optional[str] = None
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
     steps_completed: int = 0
     steps_failed: int = 0
     steps_total: int = 0
@@ -99,32 +174,34 @@ class MainTaskResult(BaseModel):
 class AgentState(BaseModel):
     session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
     status: AgentStatus = AgentStatus.IDLE
 
     task: TaskState = Field(default_factory=TaskState)
     plan: List[TaskStep] = Field(default_factory=list)
     chat_history: List[UserMessage] = Field(default_factory=list)
 
-    # Artifact registry for cross-agent data handoff
     artifact_registry: Dict[str, str] = Field(default_factory=dict)
+    artifact_metadata: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
-    # Completed steps log for context compression
     completed_steps_log: List[str] = Field(default_factory=list)
     compressed_summary: str = ""
 
-    # GUI mutex — tracks which step currently holds the lock
     gui_locked_by: Optional[str] = None
+    browser_locked_by: Optional[str] = None
+    desktop_locked_by: Optional[str] = None
 
-    # Circuit breakers
     replan_count: int = 0
     max_replans: int = 3
+    max_time_seconds: int = 900
 
-    # Shared workspace for cross-domain data handoff
     shared_workspace: Dict[str, Any] = Field(default_factory=dict)
-
-    # Observability
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
 
-    # Human intervention
     human_intervention_reason: Optional[str] = None
+    pending_human_request: Optional[HumanInterventionRequest] = None
+    human_history: List[Dict[str, Any]] = Field(default_factory=list)
+
+    final_answer: str = ""
+    errors: List[str] = Field(default_factory=list)
+    run_dir: str = ""
+    trace_path: Optional[str] = None

@@ -115,7 +115,7 @@ class ContextManager:
                         "parameters": "validated tool arguments",
                     }
                 ],
-                "completion": "Call done in actions with answer, observed evidence_ids, and optional report_file when saved to a workspace file.",
+                "completion": "Call done in actions with answer, keys from evidence_ids (or observed observation_id), and optional report_file when saved to a workspace file.",
                 "needs_human": False,
                 "human_reason": "exact reason and action requested if human help is required",
                 "replan": False,

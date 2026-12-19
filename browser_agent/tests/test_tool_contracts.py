@@ -463,3 +463,40 @@ def test_normalized_coordinates_and_mixed_click_rejection(registry):
     )
     assert norm_click.success
     page.mouse.click.assert_called_with(768, 365, button="left", click_count=1)
+
+
+def test_done_accepts_bound_observation_id_and_hints_on_unknown_ids(registry):
+    from browser_agent.models import BrowserObservation
+
+    page = registry.session.get_active_page()
+    page.is_closed.return_value = False
+    page.title.return_value = "Inbox"
+    registry.session.get_pages.return_value = [page]
+    obs = BrowserObservation(
+        observation_id="obs-bound-123",
+        url="https://mail.google.com/mail/u/0/#inbox",
+        title="Inbox",
+        page_text="Email 1: OTP 1449",
+    )
+    registry.bind(obs)
+    ev_id = registry.runtime.remember_evidence("navigation", {"url": obs.url})
+
+    bad = registry.execute(
+        ToolCall(
+            tool_name="done",
+            arguments={"answer": "Read email", "evidence_ids": ["fabricated-id"]},
+        )
+    )
+    assert not bad.success
+    assert ev_id in bad.error.message
+    assert "obs-bound-123" in bad.error.message
+
+    ok = registry.execute(
+        ToolCall(
+            tool_name="done",
+            arguments={"answer": "Read email", "evidence_ids": [ev_id, "obs-bound-123"]},
+        )
+    )
+    assert ok.success
+    assert registry.runtime.completion["evidence"][1]["observation_id"] == "obs-bound-123"
+    assert "OTP 1449" in registry.runtime.completion["evidence"][1]["page_text_preview"]

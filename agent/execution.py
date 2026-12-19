@@ -1,15 +1,32 @@
-from typing import Any, Dict, List, Optional, Tuple
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
+import threading
+from typing import Any, Callable, Dict, Optional
+
 from .agent_state import (
     AgentState,
     AgentStatus,
     AgentType,
+    HumanDecision,
+    HumanDecisionAction,
+    HumanInterventionKind,
+    HumanInterventionRequest,
+    MessageIntent,
     TaskStep,
     TaskStepStatus,
-    OutcomeEvaluation,
+    WorkerReport,
 )
-from .planner import MainPlanner
-from .llm import MainLLMEngine, MainLLMResponseType
 from .context import MainContextManager
+from .llm import MainLLMEngine, MainLLMResponseType
+from .planner import MainPlanner
+from .task_interpreter import TaskInterpreter
+from .tracer import ensure_session_run_dir, record_event, trace_session
+from .verification import MainVerifier
+from .worker_adapter import WorkerAdapter
+
+HumanHandler = Callable[[HumanInterventionRequest], Any]
 
 
 class MainExecutionController:
@@ -21,110 +38,277 @@ class MainExecutionController:
         state: AgentState,
         browser_agent=None,
         desktop_agent=None,
-    ):
+        human_handler: Optional[HumanHandler] = None,
+    ) -> None:
+        if not state.run_dir:
+            run_dir = ensure_session_run_dir(state.session_id)
+            state.run_dir = str(run_dir)
+        else:
+            run_dir = Path(state.run_dir)
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+        use_own_trace = state.trace_path is None
+        cm = trace_session(state.session_id, run_dir=run_dir) if use_own_trace else nullcontext(None)
+        with cm as recorder:
+            if recorder is not None and recorder.path is not None:
+                state.trace_path = str(recorder.path)
+            MainExecutionController._run_loop(
+                state,
+                browser_agent=browser_agent,
+                desktop_agent=desktop_agent,
+                human_handler=human_handler,
+            )
+
+    @staticmethod
+    def _run_loop(
+        state: AgentState,
+        browser_agent=None,
+        desktop_agent=None,
+        human_handler: Optional[HumanHandler] = None,
+    ) -> None:
+        state_lock = threading.Lock()
         iterations = 0
-        while True:
-            iterations += 1
-            if iterations > MainExecutionController.MAX_ITERATIONS:
-                state.status = AgentStatus.FAILED
-                break
-            if state.status == AgentStatus.IDLE:
-                state.status = AgentStatus.PLANNING
 
-            elif state.status == AgentStatus.PLANNING:
-                if state.plan and state.replan_count > 0:
-                    # This is a replan — the plan was already replaced before entering this state
-                    pass
-                else:
-                    state.plan = MainPlanner.create_plan(state)
-                state.status = AgentStatus.DELEGATING
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            in_flight: Dict[Future, TaskStep] = {}
 
-            elif state.status == AgentStatus.DELEGATING:
-                ready_steps = MainPlanner.get_ready_steps(state)
+            while True:
+                iterations += 1
+                if iterations > MainExecutionController.MAX_ITERATIONS:
+                    MainExecutionController._drain_futures(in_flight, state, state_lock)
+                    state.status = AgentStatus.FAILED
+                    state.errors.append("MainAgent exceeded maximum orchestration iterations.")
+                    break
 
-                if not ready_steps and MainPlanner.all_steps_terminal(state):
-                    if MainPlanner.has_failed_steps(state):
-                        state.status = AgentStatus.ERROR_RECOVERY
+                elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
+                if elapsed > state.max_time_seconds:
+                    MainExecutionController._drain_futures(in_flight, state, state_lock)
+                    state.status = AgentStatus.FAILED
+                    state.errors.append("MainAgent exceeded time budget.")
+                    break
+
+                if state.status == AgentStatus.IDLE:
+                    state.status = AgentStatus.PLANNING
+
+                elif state.status == AgentStatus.PLANNING:
+                    if state.plan:
+                        state.status = AgentStatus.DELEGATING
                     else:
-                        state.status = AgentStatus.VERIFYING
-                    continue
+                        state.plan = MainPlanner.create_plan(state)
+                        if state.pending_human_request is not None:
+                            state.status = AgentStatus.WAITING_FOR_HUMAN
+                        elif not state.plan:
+                            state.status = AgentStatus.FAILED
+                        else:
+                            state.status = AgentStatus.DELEGATING
 
-                if not ready_steps:
-                    # No steps are ready but plan isn't done — something is blocked
-                    state.status = AgentStatus.ERROR_RECOVERY
-                    state.human_intervention_reason = "No executable steps available and plan is not complete."
-                    continue
-
-                # Dispatch ready steps (sequential with GUI mutex)
-                for step in ready_steps:
-                    if step.requires_gui and state.gui_locked_by is not None:
-                        continue  # Skip — GUI is busy
-
-                    if step.requires_gui:
-                        state.gui_locked_by = step.id
-
-                    step.status = TaskStepStatus.RUNNING
-
-                    # Inject artifact paths into description
-                    description = MainExecutionController._inject_artifacts(
-                        step.description, state.artifact_registry
-                    )
-
-                    # Dispatch to the appropriate agent
-                    result = MainExecutionController._dispatch_step(
-                        step, description, browser_agent, desktop_agent, state
-                    )
-
-                    # Evaluate the result
-                    MainExecutionController._evaluate_result(
-                        step, result, state
-                    )
-
-                    # Release GUI lock
-                    if state.gui_locked_by == step.id:
-                        state.gui_locked_by = None
-
-                    # If evaluation triggered a state change, break out
-                    if state.status != AgentStatus.DELEGATING:
-                        break
-
-                # Check if we should continue delegating or transition
-                if state.status == AgentStatus.DELEGATING:
-                    if MainPlanner.all_steps_terminal(state):
+                elif state.status == AgentStatus.DELEGATING:
+                    if MainPlanner.all_steps_terminal(state) and not in_flight:
                         if MainPlanner.has_failed_steps(state):
                             state.status = AgentStatus.ERROR_RECOVERY
+                        elif (
+                            any(s.status == TaskStepStatus.CANCELLED for s in state.plan)
+                            and not any(s.status == TaskStepStatus.COMPLETED for s in state.plan)
+                        ):
+                            state.status = AgentStatus.CANCELLED
                         else:
                             state.status = AgentStatus.VERIFYING
-                    elif not MainPlanner.get_ready_steps(state):
-                        if MainPlanner.has_failed_steps(state):
+                        continue
+
+                    ready_steps = MainPlanner.get_ready_steps(state)
+
+                    # Pre-execution human approval gate
+                    gate_step = next(
+                        (
+                            s for s in ready_steps
+                            if s.requires_human_approval and not s.human_approvals
+                        ),
+                        None,
+                    )
+                    if gate_step is not None:
+                        MainExecutionController._drain_futures(in_flight, state, state_lock)
+                        if state.status != AgentStatus.DELEGATING:
+                            continue
+                        state.pending_human_request = HumanInterventionRequest(
+                            step_id=gate_step.id,
+                            source_agent=gate_step.agent_type,
+                            kind=HumanInterventionKind.APPROVAL,
+                            reason=gate_step.approval_prompt or f"Approval required for step: {gate_step.description}",
+                            prompt=gate_step.approval_prompt or f"Approve executing step '{gate_step.description}'?",
+                            context={"step_id": gate_step.id, "agent_type": gate_step.agent_type.value},
+                            options=["Approve", "Deny", "Modify", "Cancel"],
+                        )
+                        state.human_intervention_reason = state.pending_human_request.prompt
+                        state.status = AgentStatus.WAITING_FOR_HUMAN
+                        record_event("HITL", "approval_requested", request=state.pending_human_request)
+                        continue
+
+                    dispatched_any = False
+                    for step in ready_steps:
+                        if not MainExecutionController._can_acquire_locks(step, state):
+                            continue
+                        MainExecutionController._acquire_locks(step, state)
+                        step.status = TaskStepStatus.RUNNING
+                        description = MainExecutionController._inject_artifacts(
+                            step.description, state.artifact_registry
+                        )
+                        prepared_kwargs = MainExecutionController._prepare_worker_kwargs(
+                            step, description, browser_agent, desktop_agent, state
+                        )
+                        record_event(
+                            "SCHEDULER",
+                            "step_dispatched",
+                            step_id=step.id,
+                            agent_type=step.agent_type,
+                            description=description,
+                            task={
+                                "objective": description,
+                                "instructions": (
+                                    prepared_kwargs.get("instructions")
+                                    if prepared_kwargs and "instructions" in prepared_kwargs
+                                    else list(step.instructions)
+                                ),
+                                "constraints": (
+                                    prepared_kwargs.get("constraints")
+                                    if prepared_kwargs and "constraints" in prepared_kwargs
+                                    else list(step.constraints)
+                                ),
+                                "expected_outcome": (
+                                    prepared_kwargs.get("expected_outcome")
+                                    if prepared_kwargs and "expected_outcome" in prepared_kwargs
+                                    else (step.expected_outcome or description)
+                                ),
+                                "dependencies": list(step.dependencies),
+                                "requires_gui": step.requires_gui,
+                                "attempt": step.retry_count + 1,
+                            },
+                            worker_kwargs=prepared_kwargs,
+                        )
+                        future = pool.submit(
+                            MainExecutionController._dispatch_step,
+                            step,
+                            description,
+                            browser_agent,
+                            desktop_agent,
+                            state,
+                            prepared_kwargs,
+                        )
+                        in_flight[future] = step
+                        dispatched_any = True
+
+                    if in_flight:
+                        done_futures, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                        for fut in done_futures:
+                            step = in_flight.pop(fut)
+                            with state_lock:
+                                MainExecutionController._release_locks(step, state)
+                                report = fut.result()
+                                MainExecutionController._evaluate_result(step, report, state)
+                            if state.status != AgentStatus.DELEGATING:
+                                MainExecutionController._drain_futures(in_flight, state, state_lock)
+                                break
+                        continue
+
+                    if not dispatched_any:
+                        waiting_step = next(
+                            (s for s in state.plan if s.status == TaskStepStatus.WAITING_FOR_HUMAN),
+                            None,
+                        )
+                        if waiting_step is not None:
+                            state.status = AgentStatus.WAITING_FOR_HUMAN
+                        else:
                             state.status = AgentStatus.ERROR_RECOVERY
+                            state.errors.append("No executable steps available and plan is incomplete.")
 
-            elif state.status == AgentStatus.EVALUATING:
-                # Triggered when a result needed deeper evaluation
-                # After evaluation completes, go back to delegating
-                state.status = AgentStatus.DELEGATING
+                elif state.status == AgentStatus.EVALUATING:
+                    state.status = AgentStatus.DELEGATING
 
-            elif state.status == AgentStatus.ERROR_RECOVERY:
-                MainExecutionController._handle_error_recovery(
-                    state, browser_agent, desktop_agent
-                )
+                elif state.status == AgentStatus.ERROR_RECOVERY:
+                    MainExecutionController._handle_error_recovery(state)
 
-            elif state.status == AgentStatus.VERIFYING:
-                MainExecutionController._verify_completion(state)
-                break
+                elif state.status == AgentStatus.WAITING_FOR_HUMAN:
+                    if human_handler is None or state.pending_human_request is None:
+                        break
+                    MainExecutionController._resolve_human_inline(state, human_handler)
 
-            elif state.status == AgentStatus.COMPLETED:
-                break
+                elif state.status == AgentStatus.VERIFYING:
+                    MainVerifier.verify(state)
+                    if state.status in {
+                        AgentStatus.COMPLETED,
+                        AgentStatus.FAILED,
+                        AgentStatus.CANCELLED,
+                        AgentStatus.WAITING_FOR_HUMAN,
+                    }:
+                        break
 
-            elif state.status == AgentStatus.FAILED:
-                break
+                elif state.status in {
+                    AgentStatus.COMPLETED,
+                    AgentStatus.FAILED,
+                    AgentStatus.CANCELLED,
+                }:
+                    break
 
-            elif state.status == AgentStatus.WAITING_FOR_HUMAN:
-                break
+                else:
+                    state.status = AgentStatus.FAILED
+                    break
 
-            else:
-                state.status = AgentStatus.FAILED
-                break
+    @staticmethod
+    def _drain_futures(
+        in_flight: Dict[Future, TaskStep],
+        state: AgentState,
+        state_lock: threading.Lock,
+    ) -> None:
+        if not in_flight:
+            return
+        done_futures, _ = wait(list(in_flight.keys()))
+        for fut in done_futures:
+            step = in_flight.pop(fut)
+            with state_lock:
+                MainExecutionController._release_locks(step, state)
+                report = fut.result()
+                MainExecutionController._evaluate_result(step, report, state)
+
+    @staticmethod
+    def _can_acquire_locks(step: TaskStep, state: AgentState) -> bool:
+        if step.requires_gui and state.gui_locked_by is not None:
+            return False
+        if step.agent_type == AgentType.BROWSER and state.browser_locked_by is not None:
+            return False
+        if step.agent_type == AgentType.DESKTOP and state.desktop_locked_by is not None:
+            return False
+        return True
+
+    @staticmethod
+    def _acquire_locks(step: TaskStep, state: AgentState) -> None:
+        if step.requires_gui:
+            state.gui_locked_by = step.id
+        if step.agent_type == AgentType.BROWSER:
+            state.browser_locked_by = step.id
+        elif step.agent_type == AgentType.DESKTOP:
+            state.desktop_locked_by = step.id
+
+    @staticmethod
+    def _release_locks(step: TaskStep, state: AgentState) -> None:
+        if state.gui_locked_by == step.id:
+            state.gui_locked_by = None
+        if state.browser_locked_by == step.id:
+            state.browser_locked_by = None
+        if state.desktop_locked_by == step.id:
+            state.desktop_locked_by = None
+
+    @staticmethod
+    def _prepare_worker_kwargs(
+        step: TaskStep,
+        description: str,
+        browser_agent,
+        desktop_agent,
+        state: AgentState,
+    ) -> Optional[Dict[str, Any]]:
+        if step.agent_type == AgentType.BROWSER and browser_agent is not None:
+            return WorkerAdapter.build_task_kwargs(step, description, state, browser_agent)
+        if step.agent_type == AgentType.DESKTOP and desktop_agent is not None:
+            return WorkerAdapter.build_task_kwargs(step, description, state, desktop_agent)
+        return None
 
     @staticmethod
     def _dispatch_step(
@@ -133,256 +317,495 @@ class MainExecutionController:
         browser_agent,
         desktop_agent,
         state: AgentState,
-    ) -> Dict[str, Any]:
+        prepared_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> WorkerReport:
         try:
             if step.agent_type == AgentType.BROWSER:
                 if browser_agent is None:
-                    return {
-                        "status": "FAILED",
-                        "summary": "Browser agent not available.",
-                        "artifacts": [],
-                    }
-                result = browser_agent.execute_task(
-                    description,
-                    context=state.shared_workspace,
-                )
-                return MainExecutionController._normalize_worker_result(result)
-
-            elif step.agent_type == AgentType.DESKTOP:
-                if desktop_agent is None:
-                    return {
-                        "status": "FAILED",
-                        "summary": "Desktop agent not available.",
-                        "artifacts": [],
-                    }
-                result = desktop_agent.execute_task(
-                    description,
-                    context=state.shared_workspace,
-                )
-                return MainExecutionController._normalize_worker_result(result)
-
-            elif step.agent_type == AgentType.MAIN:
-                # MAIN steps are pure reasoning — handled by evaluation prompt
-                return {
-                    "status": "COMPLETED",
-                    "summary": f"Reasoning step completed: {description}",
-                    "artifacts": [],
-                }
-
-            else:
-                return {
-                    "status": "FAILED",
-                    "summary": f"Unknown agent type: {step.agent_type}",
-                    "artifacts": [],
-                }
-        except Exception as e:
-            return {
-                "status": "FAILED",
-                "summary": f"Execution error: {str(e)}",
-                "artifacts": [],
-            }
-
-    @staticmethod
-    def _normalize_worker_result(result) -> Dict[str, Any]:
-        # Handle both BrowserTaskResult and DesktopTaskResult
-        status = "COMPLETED"
-        if hasattr(result, "status"):
-            status_val = result.status
-            if hasattr(status_val, "value"):
-                status_val = status_val.value
-            if status_val in ("FAILED", "BLOCKED", "CANCELLED"):
-                status = "FAILED"
-            elif status_val == "WAITING_FOR_HUMAN":
-                status = "WAITING_FOR_HUMAN"
-            else:
-                status = "COMPLETED"
-
-        summary = getattr(result, "summary", "No summary available.")
-
-        artifacts = []
-        if hasattr(result, "artifacts"):
-            for a in result.artifacts:
-                artifact_dict = {}
-                if hasattr(a, "alias"):
-                    artifact_dict["alias"] = a.alias
-                elif hasattr(a, "description"):
-                    artifact_dict["alias"] = a.description
-                if hasattr(a, "path"):
-                    artifact_dict["path"] = a.path
-                if artifact_dict:
-                    artifacts.append(artifact_dict)
-
-        return {
-            "status": status,
-            "summary": summary,
-            "artifacts": artifacts,
-        }
-
-    @staticmethod
-    def _evaluate_result(
-        step: TaskStep,
-        result: Dict[str, Any],
-        state: AgentState,
-    ):
-        result_status = result.get("status", "FAILED")
-        result_summary = result.get("summary", "")
-        result_artifacts = result.get("artifacts", [])
-
-        if result_status == "WAITING_FOR_HUMAN":
-            step.status = TaskStepStatus.BLOCKED
-            state.status = AgentStatus.WAITING_FOR_HUMAN
-            state.human_intervention_reason = result_summary
-            return
-
-        if result_status == "FAILED":
-            step.retry_count += 1
-            if step.retry_count > step.max_retries:
-                step.status = TaskStepStatus.FAILED
-                step.result_summary = f"Failed after {step.retry_count} attempts: {result_summary}"
-                state.completed_steps_log.append(
-                    f"FAILED {step.id}: {result_summary}"
-                )
-            else:
-                # Return to PENDING for retry
-                step.status = TaskStepStatus.PENDING
-            return
-
-        # Success — use LLM to evaluate if this actually advanced the objective
-        eval_prompt = MainContextManager.build_evaluation_prompt(
-            state, step, result_summary, result_status, result_artifacts
-        )
-        eval_response = MainLLMEngine.decide(
-            eval_prompt, MainLLMResponseType.EVALUATION
-        )
-
-        if eval_response.is_error() or not eval_response.data:
-            # If evaluation LLM fails, trust the worker's success status
-            step.status = TaskStepStatus.COMPLETED
-            step.result_summary = result_summary
-        else:
-            step_succeeded = eval_response.data.get("step_succeeded", True)
-            eval_summary = eval_response.data.get("summary", result_summary)
-
-            if step_succeeded:
-                step.status = TaskStepStatus.COMPLETED
-                step.result_summary = eval_summary
-            else:
-                step.retry_count += 1
-                if step.retry_count > step.max_retries:
-                    step.status = TaskStepStatus.FAILED
-                    step.result_summary = f"Evaluation determined failure: {eval_summary}"
-                else:
-                    step.status = TaskStepStatus.PENDING
-
-            needs_replanning = eval_response.data.get("needs_replanning", False)
-            if needs_replanning:
-                replan_reason = eval_response.data.get("replan_reason", "Evaluation triggered replan")
-                new_plan = MainPlanner.replan(state, replan_reason)
-                if new_plan is not None:
-                    state.plan = new_plan
-                    state.status = AgentStatus.PLANNING
-                else:
-                    state.status = AgentStatus.WAITING_FOR_HUMAN
-                    state.human_intervention_reason = (
-                        f"Replanning budget exhausted. Reason: {replan_reason}"
+                    return WorkerReport(
+                        status="FAILED",
+                        objective_achieved=False,
+                        summary="Browser agent not available.",
+                        errors=["CONFIGURATION_ERROR: BrowserAgent is not configured."],
+                        retriable=False,
                     )
-                return
+                kwargs = (
+                    prepared_kwargs
+                    if prepared_kwargs is not None
+                    else WorkerAdapter.build_task_kwargs(step, description, state, browser_agent)
+                )
+                result = browser_agent.execute_task(description, **kwargs)
+                return WorkerAdapter.extract_report(step, result)
 
-        # Register artifacts
-        for artifact in result_artifacts:
-            alias = artifact.get("alias", "")
-            path = artifact.get("path", "")
+            if step.agent_type == AgentType.DESKTOP:
+                if desktop_agent is None:
+                    return WorkerReport(
+                        status="FAILED",
+                        objective_achieved=False,
+                        summary="Desktop agent not available.",
+                        errors=["CONFIGURATION_ERROR: DesktopAgent is not configured."],
+                        retriable=False,
+                    )
+                kwargs = (
+                    prepared_kwargs
+                    if prepared_kwargs is not None
+                    else WorkerAdapter.build_task_kwargs(step, description, state, desktop_agent)
+                )
+                result = desktop_agent.execute_task(description, **kwargs)
+                return WorkerAdapter.extract_report(step, result)
+
+            if step.agent_type == AgentType.MAIN:
+                return MainExecutionController._execute_main_step(step, description, state)
+
+            return WorkerReport(
+                status="FAILED",
+                objective_achieved=False,
+                summary=f"Unknown agent type: {step.agent_type}",
+                errors=[f"UNKNOWN_AGENT: {step.agent_type}"],
+                retriable=False,
+            )
+        except Exception as exc:
+            return WorkerReport(
+                status="FAILED",
+                objective_achieved=False,
+                summary=f"Execution error: {exc}",
+                errors=[f"{type(exc).__name__}: {exc}"],
+                retriable=True,
+            )
+
+    @staticmethod
+    def _execute_main_step(step: TaskStep, description: str, state: AgentState) -> WorkerReport:
+        upstream_data = WorkerAdapter._build_upstream_handoff(step, state)
+        prompt = MainContextManager.build_synthesis_prompt(state, step, upstream_data)
+        response = MainLLMEngine.decide(
+            prompt,
+            MainLLMResponseType.SYNTHESIS,
+            role="execution",
+            token_usage=state.token_usage,
+        )
+        if response.is_error() or not response.data:
+            return WorkerReport(
+                status="FAILED",
+                objective_achieved=False,
+                summary=f"Reasoning step failed: {response.reason or 'LLM error'}",
+                errors=[response.reason or "MAIN synthesis failed"],
+                retriable=True,
+            )
+
+        content = str(response.data.get("content") or "").strip()
+        summary = str(response.data.get("summary") or content[:500]).strip()
+        artifacts: Dict[str, str] = {}
+        deliverables: Dict[str, str] = {}
+        if content:
+            run_dir = Path(state.run_dir) if state.run_dir else ensure_session_run_dir(state.session_id)
+            out_dir = run_dir / "handoffs"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_file = out_dir / f"{step.id}_synthesis.md"
+            out_file.write_text(content, encoding="utf-8")
+            artifacts[f"{step.id}:synthesis"] = str(out_file)
+            deliverables[out_file.name] = content[:24000]
+
+        return WorkerReport(
+            status="COMPLETED",
+            objective_achieved=True,
+            verification_level="verified",
+            summary=summary,
+            answer=content,
+            artifacts=artifacts,
+            deliverable_contents=deliverables,
+        )
+
+    @staticmethod
+    def _evaluate_result(step: TaskStep, report: WorkerReport, state: AgentState) -> None:
+        step.worker_report = report
+        if report.trace_path:
+            step.trace_path = report.trace_path
+
+        for alias, path in report.artifacts.items():
             if alias and path:
                 state.artifact_registry[alias] = path
                 step.produced_artifacts[alias] = path
 
-        # Log completion
-        if step.status == TaskStepStatus.COMPLETED:
-            state.completed_steps_log.append(
-                f"Step {step.id}: {step.result_summary}"
-            )
+        record_event(
+            "WORKER",
+            "worker_report_extracted",
+            step_id=step.id,
+            agent_type=step.agent_type,
+            status=report.status,
+            objective_achieved=report.objective_achieved,
+            verification_level=report.verification_level,
+            summary=report.summary,
+            answer=report.answer,
+            evidence=report.evidence,
+            unmet_conditions=report.unmet_conditions,
+            artifacts=report.artifacts,
+            deliverable_contents=report.deliverable_contents,
+            trace_path=report.trace_path,
+            errors=report.errors,
+            retriable=report.retriable,
+            human_reason=report.human_reason,
+            human_prompt=report.human_prompt,
+            metadata=report.metadata,
+        )
 
-        # Compress memory if log is growing
+        if report.status == "WAITING_FOR_HUMAN":
+            reason = report.human_reason or report.summary or "Worker needs human assistance."
+            normalized_reason = reason.strip().lower()
+            prior_same = sum(
+                1 for entry in step.human_approvals
+                if entry.get("reason", "").strip().lower() == normalized_reason
+            )
+            if prior_same >= 2:
+                step.status = TaskStepStatus.FAILED
+                step.retry_count = step.max_retries + 1
+                step.result_summary = f"Repeated human intervention loop after prior approval: {reason}"
+                state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
+                state.status = AgentStatus.ERROR_RECOVERY
+                MainExecutionController._record_step_evaluated(
+                    step,
+                    step_succeeded=False,
+                    summary=step.result_summary,
+                    rejection_reason=step.result_summary,
+                )
+                return
+
+            step.status = TaskStepStatus.WAITING_FOR_HUMAN
+            request = HumanInterventionRequest(
+                step_id=step.id,
+                source_agent=step.agent_type,
+                kind=HumanInterventionKind.ACTION_REQUIRED,
+                reason=reason,
+                prompt=report.human_prompt or reason,
+                context={**report.human_context, "step_id": step.id, "trace_path": report.trace_path},
+                options=["Done / Approve", "Provide Input", "Modify", "Cancel"],
+            )
+            state.pending_human_request = request
+            state.human_intervention_reason = request.prompt
+            state.status = AgentStatus.WAITING_FOR_HUMAN
+            record_event("HITL", "approval_requested", request=request)
+            MainExecutionController._record_step_evaluated(
+                step,
+                step_succeeded=False,
+                summary=reason,
+                rejection_reason=reason,
+            )
+            return
+
+        if report.status in {"FAILED", "BLOCKED", "CANCELLED"} or report.objective_achieved is False:
+            detail_parts = [report.summary] + report.unmet_conditions + report.errors
+            detail = "; ".join(p for p in detail_parts if p).strip() or "Worker failed."
+            step.retry_feedback.append(detail)
+            step.retry_count += 1
+            if not report.retriable or step.retry_count > step.max_retries:
+                step.status = TaskStepStatus.FAILED
+                step.result_summary = f"Failed after {step.retry_count} attempt(s): {detail}"
+                state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
+            else:
+                step.status = TaskStepStatus.PENDING
+            MainExecutionController._record_step_evaluated(
+                step,
+                step_succeeded=False,
+                summary=detail,
+                rejection_reason=detail,
+            )
+            return
+
+        if step.agent_type == AgentType.MAIN:
+            step.status = TaskStepStatus.COMPLETED
+            step.result_summary = report.summary
+            step.answer = report.answer or report.summary
+            state.completed_steps_log.append(f"Step {step.id}: {step.result_summary}")
+            MainExecutionController._record_step_evaluated(
+                step,
+                step_succeeded=True,
+                summary=step.result_summary,
+            )
+            MainExecutionController._maybe_compress(state)
+            return
+
+        eval_prompt = MainContextManager.build_evaluation_prompt(state, step, report)
+        eval_response = MainLLMEngine.decide(
+            eval_prompt,
+            MainLLMResponseType.EVALUATION,
+            role="execution",
+            token_usage=state.token_usage,
+        )
+
+        if eval_response.is_error() or not eval_response.data:
+            step.status = TaskStepStatus.COMPLETED
+            step.result_summary = report.summary
+            step.answer = report.answer or MainExecutionController._best_deliverable_text(report) or report.summary
+            state.completed_steps_log.append(f"Step {step.id}: {step.result_summary}")
+            MainExecutionController._record_step_evaluated(
+                step,
+                step_succeeded=True,
+                summary=step.result_summary,
+            )
+            MainExecutionController._maybe_compress(state)
+            return
+
+        step_succeeded = bool(eval_response.data.get("step_succeeded", True))
+        eval_summary = str(eval_response.data.get("summary") or report.summary).strip()
+        rejection_reason = str(eval_response.data.get("rejection_reason") or "").strip()
+        needs_replanning = bool(eval_response.data.get("needs_replanning", False))
+        replan_reason = str(eval_response.data.get("replan_reason") or "Evaluation triggered replan")
+
+        if step_succeeded:
+            step.status = TaskStepStatus.COMPLETED
+            step.result_summary = eval_summary
+            step.answer = report.answer or MainExecutionController._best_deliverable_text(report) or eval_summary
+            state.completed_steps_log.append(f"Step {step.id}: {step.result_summary}")
+        else:
+            step.retry_count += 1
+            if rejection_reason:
+                step.retry_feedback.append(rejection_reason)
+            if step.retry_count > step.max_retries:
+                step.status = TaskStepStatus.FAILED
+                step.result_summary = f"Audit rejected step: {rejection_reason or eval_summary}"
+                state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
+            else:
+                step.status = TaskStepStatus.PENDING
+
+        MainExecutionController._record_step_evaluated(
+            step,
+            step_succeeded=step_succeeded,
+            summary=eval_summary,
+            rejection_reason=rejection_reason,
+            needs_replanning=needs_replanning,
+            replan_reason=replan_reason if needs_replanning else "",
+        )
+
+        if needs_replanning:
+            new_plan = MainPlanner.replan(state, replan_reason)
+            if new_plan is not None:
+                state.plan = new_plan
+                state.status = AgentStatus.PLANNING
+            else:
+                state.pending_human_request = HumanInterventionRequest(
+                    step_id=step.id,
+                    source_agent=AgentType.MAIN,
+                    kind=HumanInterventionKind.RECOVERY,
+                    reason=f"Replanning budget exhausted: {replan_reason}",
+                    prompt=f"Could not replan automatically ({replan_reason}). How would you like to proceed?",
+                    options=["Approve Retry", "Modify", "Cancel"],
+                )
+                state.human_intervention_reason = state.pending_human_request.prompt
+                state.status = AgentStatus.WAITING_FOR_HUMAN
+            return
+
         MainExecutionController._maybe_compress(state)
 
     @staticmethod
-    def _handle_error_recovery(state: AgentState, browser_agent, desktop_agent):
-        failed_steps = [
-            s for s in state.plan if s.status == TaskStepStatus.FAILED
-        ]
+    def _record_step_evaluated(
+        step: TaskStep,
+        *,
+        step_succeeded: bool,
+        summary: str,
+        rejection_reason: str = "",
+        needs_replanning: bool = False,
+        replan_reason: str = "",
+    ) -> None:
+        record_event(
+            "EVALUATION",
+            "step_evaluated",
+            step_id=step.id,
+            agent_type=step.agent_type,
+            status=step.status,
+            step_succeeded=step_succeeded,
+            summary=summary,
+            rejection_reason=rejection_reason,
+            needs_replanning=needs_replanning,
+            replan_reason=replan_reason,
+            retry_count=step.retry_count,
+        )
 
+    @staticmethod
+    def _best_deliverable_text(report: WorkerReport) -> str:
+        if not report.deliverable_contents:
+            return ""
+        if "report.md" in report.deliverable_contents:
+            return report.deliverable_contents["report.md"]
+        return next(iter(report.deliverable_contents.values()), "")
+
+    @staticmethod
+    def _handle_error_recovery(state: AgentState) -> None:
+        failed_steps = [s for s in state.plan if s.status == TaskStepStatus.FAILED]
         if not failed_steps:
             state.status = AgentStatus.DELEGATING
             return
 
-        # Check if any failed steps can be retried
-        retriable = [s for s in failed_steps if s.retry_count <= s.max_retries]
+        retriable = [
+            s for s in failed_steps
+            if s.retry_count <= s.max_retries
+            and (s.worker_report is None or s.worker_report.retriable)
+        ]
         if retriable:
             for s in retriable:
                 s.status = TaskStepStatus.PENDING
             state.status = AgentStatus.DELEGATING
             return
 
-        # All failed steps exhausted retries — try replanning
-        reasons = [f"{s.id}: {s.result_summary}" for s in failed_steps]
-        reason = "Failed steps: " + "; ".join(reasons)
-
-        new_plan = MainPlanner.replan(state, reason)
+        diagnostics = "\n".join(
+            f"- {s.id} ({s.agent_type.value}): {s.result_summary}"
+            for s in failed_steps
+        )
+        reason = "Failed steps: " + "; ".join(f"{s.id}: {s.result_summary}" for s in failed_steps)
+        new_plan = MainPlanner.replan(state, reason, diagnostics=diagnostics)
         if new_plan is not None:
             state.plan = new_plan
             state.status = AgentStatus.PLANNING
-        else:
-            state.status = AgentStatus.WAITING_FOR_HUMAN
-            state.human_intervention_reason = (
-                f"Cannot recover. Replan budget exhausted. {reason}"
-            )
-
-    @staticmethod
-    def _verify_completion(state: AgentState):
-        prompt = MainContextManager.build_verification_prompt(state)
-        response = MainLLMEngine.decide(prompt, MainLLMResponseType.VERIFICATION)
-
-        if response.is_error() or not response.data:
-            # If verification LLM fails, check plan status directly
-            all_completed = all(
-                s.status in (TaskStepStatus.COMPLETED, TaskStepStatus.SKIPPED)
-                for s in state.plan
-            )
-            if all_completed:
-                state.status = AgentStatus.COMPLETED
-            else:
-                state.status = AgentStatus.FAILED
             return
 
-        achieved = response.data.get("objective_achieved", False)
-        if achieved:
-            state.status = AgentStatus.COMPLETED
-        else:
-            unmet = response.data.get("unmet_conditions", [])
-            reason = f"Verification failed. Unmet: {', '.join(unmet)}" if unmet else "Verification failed."
+        state.pending_human_request = HumanInterventionRequest(
+            step_id=failed_steps[0].id,
+            source_agent=failed_steps[0].agent_type,
+            kind=HumanInterventionKind.RECOVERY,
+            reason=f"Cannot recover automatically. {reason}",
+            prompt=f"Recovery failed ({reason}). Retry, adjust instructions, or cancel?",
+            options=["Retry", "Modify", "Cancel"],
+        )
+        state.human_intervention_reason = state.pending_human_request.prompt
+        state.status = AgentStatus.WAITING_FOR_HUMAN
+        record_event("HITL", "recovery_escalation", request=state.pending_human_request)
 
-            new_plan = MainPlanner.replan(state, reason)
-            if new_plan is not None:
+    @staticmethod
+    def _resolve_human_inline(state: AgentState, human_handler: HumanHandler) -> None:
+        request = state.pending_human_request
+        if request is None:
+            state.status = AgentStatus.DELEGATING
+            return
+
+        raw_reply = human_handler(request)
+        if isinstance(raw_reply, HumanDecision):
+            decision = raw_reply
+        elif isinstance(raw_reply, bool):
+            decision = HumanDecision(
+                approved=raw_reply,
+                action=HumanDecisionAction.APPROVE if raw_reply else HumanDecisionAction.DENY,
+                message="Approved by user" if raw_reply else "Denied by user",
+            )
+        else:
+            reply_text = str(raw_reply or "").strip()
+            intent, parsed_decision = TaskInterpreter.interpret_human_reply(state, request, reply_text)
+            if intent == MessageIntent.CANCEL:
+                decision = parsed_decision or HumanDecision(
+                    approved=False,
+                    action=HumanDecisionAction.CANCEL,
+                    message=reply_text,
+                )
+            else:
+                decision = parsed_decision or HumanDecision(
+                    approved=True,
+                    action=HumanDecisionAction.APPROVE,
+                    message=reply_text,
+                )
+
+        MainExecutionController.apply_human_decision(state, decision)
+
+    @staticmethod
+    def apply_human_decision(state: AgentState, decision: HumanDecision) -> None:
+        request = state.pending_human_request
+        state.human_history.append(
+            {
+                "request_id": request.request_id if request else None,
+                "step_id": request.step_id if request else None,
+                "reason": request.reason if request else "",
+                "action": decision.action.value,
+                "approved": decision.approved,
+                "message": decision.message,
+            }
+        )
+        record_event("HITL", "human_responded", decision=decision, request=request)
+
+        state.pending_human_request = None
+        state.human_intervention_reason = None
+
+        if decision.action == HumanDecisionAction.CANCEL:
+            for s in state.plan:
+                if s.status in {TaskStepStatus.WAITING_FOR_HUMAN, TaskStepStatus.RUNNING, TaskStepStatus.PENDING}:
+                    s.status = TaskStepStatus.CANCELLED
+            state.status = AgentStatus.CANCELLED
+            return
+
+        # Pre-planning clarification response
+        if request is not None and request.step_id is None and not state.plan:
+            if decision.message:
+                state.task.requirements.append(f"User clarification: {decision.message}")
+            state.status = AgentStatus.PLANNING
+            return
+
+        target_step = (
+            next((s for s in state.plan if s.id == request.step_id), None)
+            if request and request.step_id
+            else None
+        )
+
+        if decision.action in {HumanDecisionAction.APPROVE, HumanDecisionAction.PROVIDE_INPUT}:
+            if target_step is not None:
+                target_step.human_approvals.append(
+                    {
+                        "reason": request.reason if request else "",
+                        "decision": decision.action.value,
+                        "message": decision.message or "Approved",
+                    }
+                )
+                target_step.retry_count = min(target_step.retry_count, target_step.max_retries)
+                target_step.status = TaskStepStatus.PENDING
+            else:
+                for s in state.plan:
+                    if s.status in {TaskStepStatus.WAITING_FOR_HUMAN, TaskStepStatus.FAILED}:
+                        s.status = TaskStepStatus.PENDING
+                        s.retry_count = 0
+                state.replan_count = max(0, state.replan_count - 1)
+            state.status = AgentStatus.DELEGATING
+            return
+
+        if decision.action == HumanDecisionAction.DENY:
+            if target_step is not None:
+                target_step.status = TaskStepStatus.CANCELLED
+                target_step.result_summary = f"Cancelled by user denial: {decision.message}"
+                state.completed_steps_log.append(f"CANCELLED {target_step.id}: {target_step.result_summary}")
+            new_plan = MainPlanner.replan(
+                state,
+                f"User denied step {target_step.id if target_step else ''}: {decision.message}",
+            )
+            if new_plan:
+                state.plan = new_plan
+                state.status = AgentStatus.PLANNING
+            elif any(s.status == TaskStepStatus.COMPLETED for s in state.plan):
+                state.status = AgentStatus.VERIFYING
+            else:
+                state.status = AgentStatus.CANCELLED
+            return
+
+        if decision.action == HumanDecisionAction.MODIFY:
+            if target_step is not None and target_step.status == TaskStepStatus.WAITING_FOR_HUMAN:
+                target_step.status = TaskStepStatus.PENDING
+            if decision.message:
+                state.task.constraints.append(f"User adjustment: {decision.message}")
+            new_plan = MainPlanner.replan(state, f"User modified instructions: {decision.message}")
+            if new_plan:
                 state.plan = new_plan
                 state.status = AgentStatus.PLANNING
             else:
-                state.status = AgentStatus.FAILED
+                state.status = AgentStatus.DELEGATING
 
     @staticmethod
-    def _maybe_compress(state: AgentState):
+    def _maybe_compress(state: AgentState) -> None:
         if len(state.completed_steps_log) <= 5:
             return
-
-        prompt = MainContextManager.build_compression_prompt(
-            state.completed_steps_log
+        prompt = MainContextManager.build_compression_prompt(state.completed_steps_log)
+        response = MainLLMEngine.decide(
+            prompt,
+            MainLLMResponseType.COMPRESSION,
+            role="execution",
+            token_usage=state.token_usage,
         )
-        response = MainLLMEngine.decide(prompt, MainLLMResponseType.COMPRESSION)
-
         if not response.is_error() and response.data:
-            summary = response.data.get("summary", "")
+            summary = str(response.data.get("summary") or "").strip()
             if summary:
                 state.compressed_summary = (
-                    (state.compressed_summary + " " + summary).strip()
+                    f"{state.compressed_summary} {summary}".strip()
                     if state.compressed_summary
                     else summary
                 )
