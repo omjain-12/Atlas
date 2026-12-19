@@ -1,17 +1,29 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import List, Optional
 from weakref import WeakKeyDictionary
 
 from loguru import logger
-from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Download, Page, sync_playwright
 
 from .chrome import ChromeProcessManager
 
 
+def _default_downloads_dir() -> Path:
+    override = os.environ.get("ATLAS_DOWNLOADS_DIR", "").strip()
+    if override:
+        return Path(override)
+    preferred = Path(r"C:\Users\omjai\Downloads")
+    if os.name == "nt" and preferred.parent.exists():
+        return preferred
+    return Path.home() / "Downloads"
+
+
 ATLAS_PROFILE_DIR = Path(__file__).resolve().parents[1] / "data" / "atlas-chrome-profile"
 CHROME_EXECUTABLE_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+DEFAULT_DOWNLOADS_DIR = _default_downloads_dir()
 
 
 class BrowserSessionManager:
@@ -23,11 +35,13 @@ class BrowserSessionManager:
         user_data_dir: Optional[str] = None,
         profile_name: str = "Default",
         executable_path: Optional[str] = None,
+        downloads_dir: Optional[str | Path] = None,
     ):
         self.headless = headless
         self.user_data_dir = user_data_dir
         self.profile_name = profile_name
         self.executable_path = executable_path
+        self.downloads_dir = Path(downloads_dir) if downloads_dir else DEFAULT_DOWNLOADS_DIR
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
@@ -36,8 +50,9 @@ class BrowserSessionManager:
         self._owns_browser = False
         self._page_errors: WeakKeyDictionary[Page, List[str]] = WeakKeyDictionary()
         self._attached_pages: WeakKeyDictionary[Page, bool] = WeakKeyDictionary()
+        self._downloaded_files: List[Path] = []
         logger.info(
-            f"Initializing BrowserSessionManager (headless={headless}, user_data_dir={user_data_dir})"
+            f"Initializing BrowserSessionManager (headless={headless}, user_data_dir={user_data_dir}, downloads_dir={self.downloads_dir})"
         )
         self.start()
 
@@ -56,6 +71,7 @@ class BrowserSessionManager:
                     executable_path=self.executable_path,
                     user_data_dir=self.user_data_dir,
                     profile_name=self.profile_name,
+                    downloads_dir=self.downloads_dir,
                 )
                 endpoint = self._chrome.start_or_connect()
                 logger.info(f"Connecting to Atlas Chrome through CDP at {endpoint}")
@@ -64,6 +80,7 @@ class BrowserSessionManager:
                 if not contexts:
                     raise RuntimeError("Atlas Chrome exposed no browser context over CDP.")
                 self._context = contexts[0]
+                self._context.on("page", self._attach_page_listeners)
                 pages = self._context.pages
                 self._active_page = pages[-1] if pages else self._context.new_page()
                 for page in self._context.pages:
@@ -74,11 +91,29 @@ class BrowserSessionManager:
             else:
                 logger.info("Launching isolated chromium instance...")
                 self._browser = self._playwright.chromium.launch(headless=self.headless)
-                self._context = self._browser.new_context()
+                self._context = self._browser.new_context(accept_downloads=True)
+                self._context.on("page", self._attach_page_listeners)
                 self._active_page = self._context.new_page()
                 self._owns_browser = True
                 self._attach_page_listeners(self._active_page)
                 logger.debug("Isolated chromium instance launched.")
+
+    def _unique_download_path(self, suggested_filename: str) -> Path:
+        raw_name = Path(suggested_filename or "download").name or "download"
+        candidate = self.downloads_dir / raw_name
+        if not candidate.exists():
+            return candidate
+        stem = candidate.stem
+        suffix = candidate.suffix
+        index = 1
+        while True:
+            numbered = self.downloads_dir / f"{stem} ({index}){suffix}"
+            if not numbered.exists():
+                return numbered
+            index += 1
+
+    def get_downloads(self) -> List[str]:
+        return [str(p) for p in self._downloaded_files]
 
     def _attach_page_listeners(self, page: Page) -> None:
         if page is None or page in self._attached_pages:
@@ -97,9 +132,20 @@ class BrowserSessionManager:
             if len(errors) > 20:
                 del errors[:-20]
 
+        def on_download(download: Download):
+            try:
+                self.downloads_dir.mkdir(parents=True, exist_ok=True)
+                target = self._unique_download_path(download.suggested_filename)
+                download.save_as(str(target))
+                self._downloaded_files.append(target)
+                logger.info(f"Saved browser download to {target}")
+            except Exception as exc:
+                logger.warning(f"Failed to save browser download {download.suggested_filename}: {exc}")
+
         try:
             page.on("console", on_console)
             page.on("pageerror", on_pageerror)
+            page.on("download", on_download)
         except Exception:
             pass
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 import subprocess
 import time
@@ -19,14 +20,53 @@ class ChromeProcessManager:
         profile_name: str = "Default",
         port: int = 9222,
         startup_timeout: float = 15.0,
+        downloads_dir: Optional[str | Path] = None,
     ):
         self.executable_path = executable_path
         self.user_data_dir = Path(user_data_dir)
         self.profile_name = profile_name
         self.port = port
         self.startup_timeout = startup_timeout
+        self.downloads_dir = Path(downloads_dir) if downloads_dir else None
         self._process: Optional[subprocess.Popen] = None
         self._started_by_manager = False
+
+    def ensure_download_preferences(self) -> None:
+        if not self.downloads_dir:
+            return
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        prefs_path = self.user_data_dir / self.profile_name / "Preferences"
+        prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        prefs: dict = {}
+        if prefs_path.is_file():
+            try:
+                loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    prefs = loaded
+            except (OSError, json.JSONDecodeError):
+                return
+
+        target = str(self.downloads_dir)
+        download_cfg = prefs.get("download")
+        if not isinstance(download_cfg, dict):
+            download_cfg = {}
+        savefile_cfg = prefs.get("savefile")
+        if not isinstance(savefile_cfg, dict):
+            savefile_cfg = {}
+
+        if (
+            download_cfg.get("default_directory") == target
+            and download_cfg.get("prompt_for_download") is False
+            and savefile_cfg.get("default_directory") == target
+        ):
+            return
+
+        download_cfg["default_directory"] = target
+        download_cfg["prompt_for_download"] = False
+        savefile_cfg["default_directory"] = target
+        prefs["download"] = download_cfg
+        prefs["savefile"] = savefile_cfg
+        prefs_path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
 
     @property
     def endpoint(self) -> str:
@@ -46,6 +86,7 @@ class ChromeProcessManager:
                 f"Chrome executable does not exist: {self.executable_path}"
             )
 
+        self.ensure_download_preferences()
         self.port = self._find_available_port()
         command = [
             self.executable_path,

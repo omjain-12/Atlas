@@ -1,12 +1,18 @@
-import unittest
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+from pathlib import Path
 import re
+import tempfile
+import threading
+import unittest
 from unittest.mock import patch
-from desktop_agent.models import DesktopTask
+from desktop_agent.com_context import com_initialized
 from desktop_agent.agent import DesktopAgent
 from desktop_agent.llm import LLMEngine
 from desktop_agent.executor import ToolExecutor
 from desktop_agent.models import TaskStatus, ToolResult
+from desktop_agent.tools.observation import ObservationTools
 
 
 class MockLLMEngineCall:
@@ -81,6 +87,60 @@ class TestDesktopAgentSmoke(unittest.TestCase):
             self.assertGreater(result.execution_metadata.total_actions, 0)
         finally:
             LLMEngine.call = original_call
+
+    def test_worker_thread_com_initialization_and_mta_tolerance(self):
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            os.chdir(tmp_dir)
+            try:
+                results = {}
+
+                def run_obs():
+                    tools = ObservationTools()
+                    wins = tools.list_all_windows()
+                    active = tools.get_active_window_info()
+                    results["windows"] = wins
+                    results["active"] = active
+
+                t1 = threading.Thread(target=run_obs)
+                t1.start()
+                t1.join(timeout=10)
+                self.assertFalse(t1.is_alive())
+                self.assertIsNotNone(results.get("active"))
+                self.assertGreater(len(results.get("windows", [])), 0)
+                self.assertFalse((tmp_dir / "@AutomationLog.txt").exists())
+
+                def run_after_mta():
+                    import comtypes
+
+                    comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+                    try:
+                        with com_initialized():
+                            results["mta_ok"] = True
+                    finally:
+                        comtypes.CoUninitialize()
+
+                t2 = threading.Thread(target=run_after_mta)
+                t2.start()
+                t2.join(timeout=10)
+                self.assertTrue(results.get("mta_ok"))
+
+                original_call = LLMEngine.call
+                LLMEngine.call = MockLLMEngineCall()
+                try:
+                    with ThreadPoolExecutor(max_workers=2) as pool, patch.object(
+                        ToolExecutor, "execute", return_value=ToolResult(success=True)
+                    ):
+                        res = pool.submit(
+                            DesktopAgent.execute_task, "Open notepad and write hello"
+                        ).result(timeout=20)
+                    self.assertEqual(res.status, TaskStatus.COMPLETED)
+                    self.assertFalse((tmp_dir / "@AutomationLog.txt").exists())
+                finally:
+                    LLMEngine.call = original_call
+            finally:
+                os.chdir(original_cwd)
 
 
 if __name__ == "__main__":

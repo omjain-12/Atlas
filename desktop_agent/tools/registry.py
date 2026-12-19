@@ -1,4 +1,5 @@
 from typing import Any, Dict, Callable
+from ..com_context import com_initialized
 from ..models import ToolCall, ToolResult, ExecutionError, ErrorType, ToolStatus
 from .observation import ObservationTools
 from .interaction import InteractionTools
@@ -75,7 +76,8 @@ class ToolRegistry:
 
         tool_fn = self.tools[tool_call.tool_name]
         try:
-            output = tool_fn(**tool_call.arguments)
+            with com_initialized():
+                output = tool_fn(**tool_call.arguments)
             if isinstance(output, ToolResult):
                 return output
 

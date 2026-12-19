@@ -916,3 +916,48 @@ def test_spa_rerender_re_resolution_and_post_nav_settle(
         context.close()
 
 
+def test_downloads_routed_to_configured_downloads_dir(tmp_path):
+    from browser_agent.chrome import ChromeProcessManager
+    from browser_agent.session import DEFAULT_DOWNLOADS_DIR
+
+    assert DEFAULT_DOWNLOADS_DIR == Path(r"C:\Users\omjai\Downloads")
+
+    dl_dir = tmp_path / "downloads"
+    profile_dir = tmp_path / "profile"
+    prefs_file = profile_dir / "Default" / "Preferences"
+    prefs_file.parent.mkdir(parents=True, exist_ok=True)
+    prefs_file.write_text('{"browser": {"check_default_browser": false}}', encoding="utf-8")
+
+    chrome_mgr = ChromeProcessManager(
+        executable_path="chrome.exe",
+        user_data_dir=str(profile_dir),
+        downloads_dir=dl_dir,
+    )
+    chrome_mgr.ensure_download_preferences()
+    prefs = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert prefs["browser"]["check_default_browser"] is False
+    assert prefs["download"]["default_directory"] == str(dl_dir)
+    assert prefs["download"]["prompt_for_download"] is False
+    assert prefs["savefile"]["default_directory"] == str(dl_dir)
+
+    session = BrowserSessionManager(headless=True, downloads_dir=dl_dir)
+    try:
+        page = session.get_active_page()
+        page.set_content(
+            '<a id="dl" href="data:text/plain,hello-download" download="report.txt">Download</a>'
+        )
+        page.click("#dl")
+        page.wait_for_timeout(300)
+        page.click("#dl")
+        page.wait_for_timeout(300)
+
+        first = dl_dir / "report.txt"
+        second = dl_dir / "report (1).txt"
+        assert first.is_file() and first.read_text(encoding="utf-8") == "hello-download"
+        assert second.is_file() and second.read_text(encoding="utf-8") == "hello-download"
+        assert session.get_downloads() == [str(first), str(second)]
+    finally:
+        session.stop()
+
+
+

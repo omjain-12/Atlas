@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from openai import APIConnectionError, APITimeoutError
 
+from .com_context import com_initialized
 from .models import (
     AgentStatus,
     DesktopAgentState,
@@ -59,6 +60,11 @@ class TaskManager:
         if not task.objective:
             raise ValueError("Task objective cannot be empty")
 
+        with com_initialized():
+            return TaskManager._run_with_com(task)
+
+    @staticmethod
+    def _run_with_com(task: DesktopTask) -> DesktopTaskResult:
         with trace_task(task.task_id, task.objective) as recorder:
             state = DesktopAgentState(
                 task=task,

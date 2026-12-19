@@ -2,7 +2,8 @@ from typing import Optional
 import os
 import hashlib
 from pathlib import Path
-from .models import Observation, ObservationScope, DesktopAgentState, WindowRef, UIState
+from .com_context import com_initialized
+from .models import Observation, ObservationScope, DesktopAgentState
 
 from .tools.observation import ObservationTools
 from .tracer import record_event
@@ -14,6 +15,12 @@ class ObservationManager:
         self.is_stale: bool = True
 
     def acquire(
+        self, scope: ObservationScope = ObservationScope.UI_TREE
+    ) -> Observation:
+        with com_initialized():
+            return self._acquire_with_com(scope)
+
+    def _acquire_with_com(
         self, scope: ObservationScope = ObservationScope.UI_TREE
     ) -> Observation:
         obs_tools = ObservationTools()

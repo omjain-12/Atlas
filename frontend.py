@@ -1,43 +1,22 @@
-import sys
 from desktop_agent import DesktopAgent
 
-
-def main():
-    print("Desktop Agent Frontend")
-    print("Type your prompt and press Enter to execute.")
-    print("Type 'exit' to quit.")
-    print("-" * 50)
+class Frontend:
+    def __init__(self):
+        self.agent = DesktopAgent()
     
-    while True:
-        try:
-            prompt = input("\nPrompt> ").strip()
-            
-            if not prompt:
-                continue
-            
-            if prompt.lower() == 'exit':
-                print("Goodbye!")
+    def run(self):
+        print("DesktopAgent Frontend - Type a command and press Enter (or 'exit' to quit)")
+        while True:
+            try:
+                prompt = input("> ")
+                if prompt.lower() == 'exit':
+                    break
+                output = self.agent.execute_task(prompt)
+                print(output)
+            except KeyboardInterrupt:
                 break
-            
-            print("\nExecuting task...")
-            print("-" * 50)
-            
-            result = DesktopAgent.execute_task(prompt)
-            
-            print(f"Status: {result.status.value}")
-            print(f"Summary: {result.summary}")
-            if result.answer:
-                print(f"Answer: {result.answer}")
-            if result.errors:
-                print(f"Errors: {result.errors}")
-            print("-" * 50)
-            
-        except KeyboardInterrupt:
-            print("\nGoodbye!")
-            break
-        except Exception as e:
-            print(f"Error: {e}")
-
+        print("Goodbye!")
 
 if __name__ == "__main__":
-    main()
+    frontend = Frontend()
+    frontend.run()
