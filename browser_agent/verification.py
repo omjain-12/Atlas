@@ -1,5 +1,6 @@
 import json
-from typing import Tuple
+from pathlib import Path
+from typing import Any, Dict, Tuple
 
 from .llm import LLMEngine
 from .models import BrowserAgentState, VerificationLevel
@@ -35,6 +36,32 @@ def verify_completion(state: BrowserAgentState, completion: dict) -> Tuple[bool,
         for item in raw_evidence[-8:]
     ]
 
+    user_payload: Dict[str, Any] = {
+        "task": state.task.objective,
+        "expected_outcome": state.task.expected_outcome,
+        "answer": completion.get("answer", ""),
+        "evidence": evidence,
+    }
+    if completion.get("report_file"):
+        user_payload["report_file"] = completion["report_file"]
+    if completion.get("report_content"):
+        user_payload["report_content"] = str(completion["report_content"])[:24000]
+    else:
+        artifact_previews: Dict[str, str] = {}
+        for item in evidence:
+            if item.get("kind") == "artifact_write" and item.get("path"):
+                try:
+                    path = Path(str(item["path"]))
+                    if path.is_file():
+                        label = str(item.get("file_name") or path.name)
+                        artifact_previews[label] = path.read_text(encoding="utf-8")[
+                            :12000
+                        ]
+                except Exception:
+                    pass
+        if artifact_previews:
+            user_payload["written_artifacts"] = artifact_previews
+
     raw = LLMEngine.call(
         [
             {
@@ -50,15 +77,7 @@ def verify_completion(state: BrowserAgentState, completion: dict) -> Tuple[bool,
             },
             {
                 "role": "user",
-                "content": json.dumps(
-                    {
-                        "task": state.task.objective,
-                        "expected_outcome": state.task.expected_outcome,
-                        "answer": completion.get("answer", ""),
-                        "evidence": evidence,
-                    },
-                    ensure_ascii=False,
-                ),
+                "content": json.dumps(user_payload, ensure_ascii=False),
             },
         ]
     )

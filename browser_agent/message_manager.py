@@ -26,6 +26,8 @@ class MessageManager:
                 "For editors, call inspect_editor and focus_active, focus the editor or use focus_active(focus_editor=true), use insert_text for prose or code, and send_keys only for shortcuts. "
                 "After unverified insertion, read content back before retrying to prevent duplicates. "
                 "Use read_file on <content_id>.json to retrieve retained long content. "
+                "For multi-item extraction or research tasks, save extracted findings incrementally using write_file(file_name='scratch/notes.md', ..., append=True) and keep memory brief (short status and filenames only). "
+                "For long reports, tables, or detailed comparisons, save the full deliverable with write_file(file_name='report.md', ...) and call done(answer='concise summary', report_file='report.md', evidence_ids=[...]). "
                 "Use needs_human=true with an exact human_reason for logins, CAPTCHAs, security checks, payments, or unsafe irreversible actions. "
                 "Verify the requested outcome before finishing, and complete only via the done tool with observed evidence_ids (never the top-level done flag)."
             ),

@@ -77,6 +77,11 @@ class ContextManager:
             "recent_errors": [error.message for error in state.errors[-5:]],
             "loop_warning": state.last_loop_warning,
             "retained_content": list(registry.runtime.saved) if registry else [],
+            "workspace_files": (
+                registry.runtime.workspace_files()
+                if registry and hasattr(registry.runtime, "workspace_files")
+                else []
+            ),
             "evidence_ids": (
                 {
                     key: entry.get("kind")
@@ -88,7 +93,7 @@ class ContextManager:
             "available_tools": registry.describe() if registry else [],
             "output_schema": {
                 "evaluation": "what the current state means",
-                "memory": "short durable fact to retain if needed",
+                "memory": "short durable status/pointers only (save extracted records in scratch/ files, not here)",
                 "next_goal": "the next observable state to reach",
                 "plan": ["optional ordered milestones"],
                 "actions": [
@@ -97,7 +102,7 @@ class ContextManager:
                         "parameters": "validated tool arguments",
                     }
                 ],
-                "completion": "Call the done tool in actions with answer, success, and observed evidence_ids.",
+                "completion": "Call done in actions with answer, observed evidence_ids, and optional report_file when saved to a workspace file.",
                 "needs_human": False,
                 "human_reason": "exact reason and action requested if human help is required",
                 "replan": False,

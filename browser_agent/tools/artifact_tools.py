@@ -1,3 +1,5 @@
+from typing import Optional
+
 from ..models import InteractionMethod
 from .base import action
 
@@ -8,13 +10,30 @@ class ArtifactTools:
 
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def write_file(self, file_name: str, content: str, append: bool = False):
-        """Save UTF-8 text inside this run's artifact directory. Use append to preserve existing content."""
+        """Save UTF-8 text inside this run's workspace (`scratch/...` for working notes, or `<name>` for final artifacts). Use append to preserve existing content."""
         path = self.runtime.artifact_file(file_name)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a" if append else "w", encoding="utf-8") as stream:
             stream.write(content)
         self.runtime._register_artifact(path)
-        return {"path": str(path), "characters_written": len(content)}
+        rel_path = path.relative_to(self.runtime.directory).as_posix()
+        evidence_id = self.runtime.remember_evidence(
+            "artifact_write",
+            {
+                "file_name": rel_path,
+                "path": str(path),
+                "characters_written": len(content),
+                "total_bytes": path.stat().st_size,
+                "append": append,
+            },
+        )
+        return {
+            "path": str(path),
+            "file_name": rel_path,
+            "characters_written": len(content),
+            "total_bytes": path.stat().st_size,
+            "evidence_id": evidence_id,
+        }
 
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def read_file(self, file_name: str, start: int = 0, max_chars: int = 12000):
@@ -56,22 +75,54 @@ class ArtifactTools:
         mutating=False,
         interaction_method=InteractionMethod.ARTIFACT,
     )
-    def done(self, answer: str, evidence_ids: list[str], success: bool = True):
-        """Finish with an answer and IDs of observed evidence. Writing tasks require verified insertion evidence."""
+    def done(
+        self,
+        answer: str,
+        evidence_ids: list[str],
+        success: bool = True,
+        report_file: Optional[str] = None,
+    ):
+        """Finish with an answer (and optional saved workspace report_file) plus observed evidence_ids. Writing tasks require verified insertion evidence."""
         if success and not evidence_ids:
             raise ValueError("Successful completion requires observed evidence IDs.")
-        if not answer.strip() or len(evidence_ids) > 8:
-            raise ValueError(
-                "Provide a nonempty answer and at most eight evidence IDs."
-            )
+        if len(evidence_ids) > 8:
+            raise ValueError("Provide at most eight evidence IDs.")
         missing = [key for key in evidence_ids if key not in self.runtime.evidence]
         if missing:
             raise ValueError("Unknown evidence IDs: " + ", ".join(missing))
+
+        report_path: Optional[str] = None
+        report_content: Optional[str] = None
+        resolved_report_name: Optional[str] = None
+        if report_file:
+            target = self.runtime.resolve_read(report_file)
+            if not target.is_file():
+                raise ValueError(f"Report file does not exist: {report_file}")
+            text = target.read_text(encoding="utf-8")
+            if not text.strip():
+                raise ValueError(f"Report file is empty: {report_file}")
+            report_path = str(target)
+            report_content = text
+            try:
+                resolved_report_name = target.relative_to(
+                    self.runtime.directory
+                ).as_posix()
+            except ValueError:
+                resolved_report_name = report_file
+
+        if not answer.strip() and not report_content:
+            raise ValueError(
+                "Provide a nonempty answer or a valid report_file with at most eight evidence IDs."
+            )
+
         evidence = [self.runtime.evidence[key] for key in evidence_ids]
         self.runtime.completion = {
-            "answer": answer,
+            "answer": answer.strip(),
             "success": success,
             "evidence": evidence,
             "evidence_ids": list(evidence_ids),
+            "report_file": resolved_report_name or report_file,
+            "report_path": report_path,
+            "report_content": report_content,
         }
         return self.runtime.completion

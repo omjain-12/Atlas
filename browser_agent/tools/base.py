@@ -76,6 +76,10 @@ class ToolRuntime:
     def artifacts_dir(self) -> Path:
         return self.directory / "artifacts"
 
+    @property
+    def scratch_dir(self) -> Path:
+        return self.directory / "scratch"
+
     def _register_artifact(self, path: Path) -> None:
         text = str(path)
         if text not in self.artifacts:
@@ -285,25 +289,58 @@ class ToolRuntime:
             raise ValueError("File name cannot be empty.")
         root = base.resolve()
         candidate = (base / name).resolve()
-        if not candidate.is_relative_to(root):
+        if candidate == root or not candidate.is_relative_to(root):
             raise ValueError("File must remain inside this run's artifact directory.")
         return candidate
 
     def file(self, name: str) -> Path:
         return self._safe_path(self.directory, name)
 
+    def scratch_file(self, name: str) -> Path:
+        clean = str(name)
+        if clean.startswith(("scratch/", "scratch\\")):
+            clean = clean.split("/", 1)[1] if "/" in clean else clean.split("\\", 1)[1]
+        return self._safe_path(self.scratch_dir, clean)
+
     def artifact_file(self, name: str) -> Path:
         clean = str(name)
+        if clean.startswith(("scratch/", "scratch\\")):
+            return self.scratch_file(clean)
         if clean.startswith(("artifacts/", "artifacts\\")):
             clean = clean.split("/", 1)[1] if "/" in clean else clean.split("\\", 1)[1]
         return self._safe_path(self.artifacts_dir, clean)
 
     def resolve_read(self, name: str) -> Path:
-        for base in (self.directory, self.artifacts_dir, self.retained_dir):
+        for base in (
+            self.directory,
+            self.artifacts_dir,
+            self.scratch_dir,
+            self.retained_dir,
+        ):
             candidate = self._safe_path(base, name)
             if candidate.is_file():
                 return candidate
         return self.file(name)
+
+    def workspace_files(self) -> list[Dict[str, Any]]:
+        """List user-written files in scratch/ and artifacts/ for prompt visibility."""
+        entries: list[Dict[str, Any]] = []
+        for scope, base in (
+            ("scratch", self.scratch_dir),
+            ("artifacts", self.artifacts_dir),
+        ):
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*")):
+                if path.is_file():
+                    entries.append(
+                        {
+                            "name": path.relative_to(self.directory).as_posix(),
+                            "scope": scope,
+                            "bytes": path.stat().st_size,
+                        }
+                    )
+        return entries[-25:]
 
     def capture(self) -> Dict[str, Any]:
         page = self.session.get_active_page()

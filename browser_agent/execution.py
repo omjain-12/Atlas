@@ -161,6 +161,20 @@ class BrowserExecutionController:
             logger.debug("Automatic screenshot skipped: {}", exc)
 
     @staticmethod
+    def _compose_final_answer(completion: dict) -> str:
+        answer = str(completion.get("answer") or "").strip()
+        report_content = str(completion.get("report_content") or "").strip()
+        report_file = str(completion.get("report_file") or "").strip()
+        if not report_content:
+            return answer
+        if not answer:
+            return report_content
+        if report_content in answer:
+            return answer
+        header = f"Saved report ({report_file}):\n\n" if report_file else ""
+        return f"{answer}\n\n---\n{header}{report_content}"
+
+    @staticmethod
     def run(
         state: BrowserAgentState,
         obs_manager: BrowserObservationManager,
@@ -264,13 +278,20 @@ class BrowserExecutionController:
                     )
             response = LLMEngine.decide(prompt_messages, model_name=model_name)
             state.last_model_output = response.output
-            message_manager.record_decision(response.raw or "{}")
+            decision_text = response.raw or "{}"
+            if response.type == LLMResponseType.PARSE_ERROR and len(decision_text) > 600:
+                decision_text = (
+                    decision_text[:600] + "\n...[truncated invalid JSON omitted]"
+                )
+            message_manager.record_decision(decision_text)
             record_event(
                 "LLM",
                 "decision_parsed",
                 step=state.step_number,
                 model=model_name,
                 response_type=response.type,
+                parse_error=response.parse_error,
+                truncated=response.truncated,
                 evaluation=response.output.evaluation,
                 memory=response.output.memory,
                 next_goal=response.output.next_goal,
@@ -450,15 +471,20 @@ class BrowserExecutionController:
                             reason=reason,
                             verification_level=state.verification_level,
                             answer=registry.runtime.completion.get("answer", ""),
+                            report_file=registry.runtime.completion.get("report_file"),
                             evidence_ids=registry.runtime.completion.get("evidence_ids", []),
                         )
                         if verified:
-                            state.final_answer = registry.runtime.completion["answer"]
+                            state.final_answer = BrowserExecutionController._compose_final_answer(
+                                registry.runtime.completion
+                            )
                             state.verified_evidence = [reason]
                             state.status = AgentStatus.COMPLETED
                         elif not registry.runtime.completion["success"]:
                             state.status = AgentStatus.FAILED
-                            state.final_answer = registry.runtime.completion["answer"]
+                            state.final_answer = BrowserExecutionController._compose_final_answer(
+                                registry.runtime.completion
+                            )
                         else:
                             message_manager.add(
                                 "user", "Completion verification rejected: " + reason
@@ -510,14 +536,32 @@ class BrowserExecutionController:
                 continue
 
             state.consecutive_failures += 1
-            message_manager.add(
-                "user",
-                "No executable action was returned. Choose a registered tool, or call done with evidence_ids.",
-            )
+            if response.truncated:
+                retry_prompt = (
+                    "Your previous JSON response was cut off at the output token limit "
+                    "and could not be parsed. Keep evaluation and memory very brief "
+                    "(1-2 short sentences; do not dump full item lists into memory), "
+                    "save long details or comparison tables with write_file first, "
+                    "and finish with a short answer plus report_file in done."
+                )
+                error_message = "Model response truncated before valid JSON completed."
+            elif response.parse_error:
+                retry_prompt = (
+                    f"Your previous response was not valid executable JSON ({response.parse_error}). "
+                    "Return strictly valid JSON with a registered tool in actions, or call done with evidence_ids."
+                )
+                error_message = f"Invalid model response: {response.parse_error}"
+            else:
+                retry_prompt = (
+                    "No executable action was returned. Choose a registered tool, or call done with evidence_ids."
+                )
+                error_message = "The model returned no action or completion signal."
+
+            message_manager.add("user", retry_prompt)
             state.errors.append(
                 ExecutionError(
                     type=ErrorType.LLM_ERROR,
-                    message="The model returned no action or completion signal.",
+                    message=error_message,
                     is_retriable=True,
                 )
             )

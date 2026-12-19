@@ -3,7 +3,7 @@ import os
 import random
 import time
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import litellm
 from dotenv import load_dotenv
@@ -31,6 +31,17 @@ def _record_event(*args, **kwargs):
 load_dotenv()
 
 
+DEFAULT_MAX_TOKENS = 8192
+
+
+def _default_max_tokens() -> int:
+    raw = os.environ.get("BROWSER_LLM_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)).strip()
+    try:
+        return max(int(raw), 256)
+    except ValueError:
+        return DEFAULT_MAX_TOKENS
+
+
 class LLMResponseType(str, Enum):
     ACTIONS = "ACTIONS"
     DONE = "DONE"
@@ -43,6 +54,8 @@ class LLMResponse(BaseModel):
     type: LLMResponseType
     output: AgentOutput = Field(default_factory=AgentOutput)
     raw: Optional[str] = None
+    parse_error: Optional[str] = None
+    truncated: bool = False
 
     @property
     def tool_calls(self) -> List[ToolCall]:
@@ -76,10 +89,13 @@ class LLMEngine:
         cls,
         messages: Union[str, List[Dict[str, str]]],
         model_name: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> LLMResponse:
         try:
-            raw = cls.call(messages, model_name=model_name)
-            parsed = cls.parse_response(raw)
+            raw, finish_reason = cls._call_with_meta(
+                messages, model_name=model_name, max_tokens=max_tokens
+            )
+            parsed = cls.parse_response(raw, finish_reason=finish_reason)
             if parsed.type == LLMResponseType.PARSE_ERROR:
                 logger.error("Unable to parse LLM response: {}", raw)
             return parsed
@@ -91,10 +107,37 @@ class LLMEngine:
                 error_type=type(exc).__name__,
                 error=str(exc),
             )
-            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(exc))
+            return LLMResponse(
+                type=LLMResponseType.PARSE_ERROR,
+                raw=str(exc),
+                parse_error=str(exc),
+                truncated=False,
+            )
+
+    @staticmethod
+    def _strip_code_fence(raw: str) -> str:
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned[3:]
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3]
+        return cleaned.strip()
 
     @classmethod
-    def parse_response(cls, raw: str) -> LLMResponse:
+    def _looks_truncated_json(cls, raw: str, exc: json.JSONDecodeError) -> bool:
+        cleaned = cls._strip_code_fence(raw)
+        if not cleaned.startswith("{"):
+            return False
+        msg = exc.msg.lower()
+        if "unterminated string" in msg:
+            return True
+        return not cleaned.endswith("}") and exc.pos >= max(len(cleaned) - 2, 0)
+
+    @classmethod
+    def parse_response(
+        cls, raw: str, finish_reason: Optional[str] = None
+    ) -> LLMResponse:
+        truncated_by_api = finish_reason == "length"
         try:
             data = cls._load_json(raw)
             actions = data.get("actions", data.get("tool_calls", []))
@@ -133,6 +176,7 @@ class LLMEngine:
                 replan_reason=str(data.get("replan_reason", data.get("reason", ""))),
             )
 
+            parse_error: Optional[str] = None
             if output.needs_human:
                 response_type = LLMResponseType.NEEDS_HUMAN
             elif output.replan:
@@ -143,27 +187,56 @@ class LLMEngine:
                 response_type = LLMResponseType.ACTIONS
             else:
                 response_type = LLMResponseType.PARSE_ERROR
+                parse_error = "No executable action was returned."
 
-            return LLMResponse(type=response_type, output=output, raw=raw)
+            return LLMResponse(
+                type=response_type,
+                output=output,
+                raw=raw,
+                parse_error=parse_error,
+                truncated=truncated_by_api,
+            )
+        except json.JSONDecodeError as exc:
+            is_truncated = truncated_by_api or cls._looks_truncated_json(raw, exc)
+            logger.error("Response parsing failed: {}", exc)
+            return LLMResponse(
+                type=LLMResponseType.PARSE_ERROR,
+                raw=raw,
+                parse_error=str(exc),
+                truncated=is_truncated,
+            )
         except Exception as exc:
             logger.error("Response parsing failed: {}", exc)
-            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw)
+            return LLMResponse(
+                type=LLMResponseType.PARSE_ERROR,
+                raw=raw,
+                parse_error=str(exc),
+                truncated=truncated_by_api,
+            )
 
-    @staticmethod
-    def _load_json(raw: str) -> Dict[str, Any]:
-        cleaned = raw.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned[3:]
-            if cleaned.endswith("```"):
-                cleaned = cleaned[:-3]
-        return json.loads(cleaned.strip())
+    @classmethod
+    def _load_json(cls, raw: str) -> Dict[str, Any]:
+        return json.loads(cls._strip_code_fence(raw))
 
     @classmethod
     def call(
         cls,
         messages: Union[str, List[Dict[str, str]]],
         model_name: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> str:
+        content, _ = cls._call_with_meta(
+            messages, model_name=model_name, max_tokens=max_tokens
+        )
+        return content
+
+    @classmethod
+    def _call_with_meta(
+        cls,
+        messages: Union[str, List[Dict[str, str]]],
+        model_name: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+    ) -> Tuple[str, Optional[str]]:
         model_name = model_name or os.environ.get(
             "EXECUTION_MODELS_FULL", "openai/qwen.qwen3-235b-a22b-2507"
         )
@@ -183,6 +256,9 @@ class LLMEngine:
             )
         else:
             clean_messages, attached_images = request_messages, []
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else _default_max_tokens()
+        )
         last_error: Optional[Exception] = None
 
         for model in models:
@@ -193,7 +269,7 @@ class LLMEngine:
                         "model": model,
                         "messages": request_messages,
                         "temperature": 0.0,
-                        "max_tokens": 2048,
+                        "max_tokens": resolved_max_tokens,
                         "response_format": {"type": "json_object"},
                         "stream": False,
                         "timeout": 60,
@@ -220,16 +296,19 @@ class LLMEngine:
                         len(request_messages),
                     )
                     response = litellm.completion(**kwargs)
-                    content = response.choices[0].message.content or ""
+                    choice = response.choices[0]
+                    content = choice.message.content or ""
+                    finish_reason = getattr(choice, "finish_reason", None)
                     _record_event(
                         "LLM",
                         "response_received",
                         model=model,
                         attempt=attempt + 1,
                         duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        finish_reason=finish_reason,
                         raw=content or "{}",
                     )
-                    return content or "{}"
+                    return (content or "{}"), finish_reason
                 except Exception as exc:
                     last_error = exc
                     _record_event(
