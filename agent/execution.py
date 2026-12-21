@@ -23,7 +23,7 @@ from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
 from .task_interpreter import TaskInterpreter
-from .tracer import ensure_session_run_dir, record_event, trace_session
+from .tracer import ensure_session_run_dir, record_event, trace_session, worker_step_context
 from .verification import MainVerifier
 from .worker_adapter import WorkerAdapter
 
@@ -358,50 +358,24 @@ class MainExecutionController:
         prepared_kwargs: Optional[Dict[str, Any]] = None,
     ) -> WorkerReport:
         try:
-            if step.agent_type == AgentType.BROWSER:
-                if browser_agent is None:
-                    return WorkerReport(
-                        status="FAILED",
-                        objective_achieved=False,
-                        summary="Browser agent not available.",
-                        errors=["CONFIGURATION_ERROR: BrowserAgent is not configured."],
-                        retriable=False,
-                    )
-                kwargs = (
-                    prepared_kwargs
-                    if prepared_kwargs is not None
-                    else WorkerAdapter.build_task_kwargs(step, description, state, browser_agent)
+            with worker_step_context(state.session_id, step.id, step.agent_type.value, description[:140]):
+                record_event(
+                    "WORKER",
+                    "worker_started",
+                    step_id=step.id,
+                    agent_type=step.agent_type,
+                    description=description,
+                    attempt=step.retry_count + 1,
+                    requires_gui=step.requires_gui,
                 )
-                result = browser_agent.execute_task(description, **kwargs)
-                return WorkerAdapter.extract_report(step, result)
-
-            if step.agent_type == AgentType.DESKTOP:
-                if desktop_agent is None:
-                    return WorkerReport(
-                        status="FAILED",
-                        objective_achieved=False,
-                        summary="Desktop agent not available.",
-                        errors=["CONFIGURATION_ERROR: DesktopAgent is not configured."],
-                        retriable=False,
-                    )
-                kwargs = (
-                    prepared_kwargs
-                    if prepared_kwargs is not None
-                    else WorkerAdapter.build_task_kwargs(step, description, state, desktop_agent)
+                return MainExecutionController._dispatch_step_inner(
+                    step,
+                    description,
+                    browser_agent,
+                    desktop_agent,
+                    state,
+                    prepared_kwargs=prepared_kwargs,
                 )
-                result = desktop_agent.execute_task(description, **kwargs)
-                return WorkerAdapter.extract_report(step, result)
-
-            if step.agent_type == AgentType.MAIN:
-                return MainExecutionController._execute_main_step(step, description, state)
-
-            return WorkerReport(
-                status="FAILED",
-                objective_achieved=False,
-                summary=f"Unknown agent type: {step.agent_type}",
-                errors=[f"UNKNOWN_AGENT: {step.agent_type}"],
-                retriable=False,
-            )
         except Exception as exc:
             return WorkerReport(
                 status="FAILED",
@@ -410,6 +384,60 @@ class MainExecutionController:
                 errors=[f"{type(exc).__name__}: {exc}"],
                 retriable=True,
             )
+
+    @staticmethod
+    def _dispatch_step_inner(
+        step: TaskStep,
+        description: str,
+        browser_agent,
+        desktop_agent,
+        state: AgentState,
+        prepared_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> WorkerReport:
+        if step.agent_type == AgentType.BROWSER:
+            if browser_agent is None:
+                return WorkerReport(
+                    status="FAILED",
+                    objective_achieved=False,
+                    summary="Browser agent not available.",
+                    errors=["CONFIGURATION_ERROR: BrowserAgent is not configured."],
+                    retriable=False,
+                )
+            kwargs = (
+                prepared_kwargs
+                if prepared_kwargs is not None
+                else WorkerAdapter.build_task_kwargs(step, description, state, browser_agent)
+            )
+            result = browser_agent.execute_task(description, **kwargs)
+            return WorkerAdapter.extract_report(step, result)
+
+        if step.agent_type == AgentType.DESKTOP:
+            if desktop_agent is None:
+                return WorkerReport(
+                    status="FAILED",
+                    objective_achieved=False,
+                    summary="Desktop agent not available.",
+                    errors=["CONFIGURATION_ERROR: DesktopAgent is not configured."],
+                    retriable=False,
+                )
+            kwargs = (
+                prepared_kwargs
+                if prepared_kwargs is not None
+                else WorkerAdapter.build_task_kwargs(step, description, state, desktop_agent)
+            )
+            result = desktop_agent.execute_task(description, **kwargs)
+            return WorkerAdapter.extract_report(step, result)
+
+        if step.agent_type == AgentType.MAIN:
+            return MainExecutionController._execute_main_step(step, description, state)
+
+        return WorkerReport(
+            status="FAILED",
+            objective_achieved=False,
+            summary=f"Unknown agent type: {step.agent_type}",
+            errors=[f"UNKNOWN_AGENT: {step.agent_type}"],
+            retriable=False,
+        )
 
     @staticmethod
     def _execute_main_step(step: TaskStep, description: str, state: AgentState) -> WorkerReport:

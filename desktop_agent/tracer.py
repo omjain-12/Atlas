@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 
 TRACE_ENABLED_ENV = "DESKTOP_AGENT_TRACE_ENABLED"
@@ -21,6 +21,29 @@ TRACE_SCHEMA_VERSION = 1
 _active_recorder: ContextVar[Optional["TraceRecorder"]] = ContextVar(
     "desktop_agent_trace_recorder", default=None
 )
+_live_lock = threading.Lock()
+_live_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+
+
+def add_live_listener(callback: Callable[[str, Dict[str, Any]], None]) -> None:
+    with _live_lock:
+        if callback not in _live_listeners:
+            _live_listeners.append(callback)
+
+
+def remove_live_listener(callback: Callable[[str, Dict[str, Any]], None]) -> None:
+    with _live_lock:
+        _live_listeners[:] = [fn for fn in _live_listeners if fn is not callback]
+
+
+def _notify_live_listeners(record: Dict[str, Any]) -> None:
+    with _live_lock:
+        listeners = list(_live_listeners)
+    for fn in listeners:
+        try:
+            fn("DESKTOP", record)
+        except Exception:
+            pass
 
 
 def _is_enabled() -> bool:
@@ -109,22 +132,24 @@ class TraceRecorder:
         if not self.enabled or self._file is None:
             return
 
+        record = {
+            "schema_version": TRACE_SCHEMA_VERSION,
+            "run_id": self.run_id,
+            "sequence": 0,
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "phase": phase,
+            "event": event,
+            "data": _safe_value(data),
+        }
         with self._lock:
             self.sequence += 1
-            record = {
-                "schema_version": TRACE_SCHEMA_VERSION,
-                "run_id": self.run_id,
-                "sequence": self.sequence,
-                "timestamp": datetime.now().astimezone().isoformat(),
-                "phase": phase,
-                "event": event,
-                "data": _safe_value(data),
-            }
+            record["sequence"] = self.sequence
             try:
                 self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
                 self._file.flush()
             except (OSError, TypeError, ValueError):
                 pass
+        _notify_live_listeners(record)
 
     def close(self) -> None:
         if self._file is not None:
