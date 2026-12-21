@@ -20,25 +20,36 @@ class InspectionTools:
         scope: Literal["main", "body"] = "main",
         start: int = 0,
         max_chars: int = 12000,
+        section: Optional[str] = None,
     ):
-        """Read main content or document body, with pagination. Uses an editor adapter when available."""
+        """Read main content or document body, with pagination or optional section seek."""
         if start < 0 or not 1 <= max_chars <= 16000:
             raise ValueError("start must be non-negative; max_chars must be 1–16000.")
         page = self.runtime.session.get_active_page()
         content = read_content(page, scope)
         text = content["text"]
-        end = min(start + max_chars, len(text))
+        effective_start = start
+        matched_section = None
+        if section and start == 0:
+            idx = text.lower().find(section.strip().lower())
+            if idx != -1:
+                effective_start = max(0, idx - 150)
+                matched_section = section.strip()
+        end = min(effective_start + max_chars, len(text))
+        slice_text = text[effective_start:end]
         evidence = self.runtime.remember_evidence(
             "read",
-            {"url": page.url, "text": text[start:end], "source": content.get("source", scope)},
+            {"url": page.url, "text": slice_text, "source": content.get("source", scope)},
             verification_level=VerificationLevel.OBSERVED,
         )
         return {
             "url": page.url,
             "title": page.title(),
-            "text": text[start:end],
+            "text": slice_text,
             "headings": content.get("headings", []),
             "source": content.get("source", scope),
+            "start": effective_start,
+            "matched_section": matched_section,
             "total_chars": len(text),
             "truncated": end < len(text),
             "next_start": end if end < len(text) else None,
@@ -75,7 +86,7 @@ class InspectionTools:
 
     @action(mutating=False, interaction_method=InteractionMethod.DOM)
     def find_elements(self, selector: str, limit: int = 20):
-        """Inspect a CSS selector. Returns bounded matches and clickable element_refs when visible."""
+        """Inspect a CSS selector. Returns bounded matches and clickable element_refs when visible. Includes src, natural_size, alt (as label), and parent_href for images."""
         bounded_limit = min(max(limit, 1), 50)
         page = self.runtime.session.get_active_page()
         can_bind_refs = (
@@ -105,15 +116,25 @@ class InspectionTools:
                     e.setAttribute('data-browser-agent-ref', String(ref));
                     assignedRefs.push(ref);
                 }
-                return {
+                const isImg = e.tagName === 'IMG';
+                const rawSrc = isImg ? (e.currentSrc || e.getAttribute('src') || '') : (e.getAttribute('src') || '');
+                const safeSrc = rawSrc.startsWith('data:') ? '[data-uri]' : rawSrc.slice(0, 500);
+                const parentLink = isImg ? e.closest('a[href]') : null;
+                const item = {
                     tag: e.tagName.toLowerCase(),
                     text: (e.getAttribute('type') === 'password' ? '' : (e.innerText || e.value || '')).slice(0, 300),
-                    label: e.getAttribute('aria-label') || e.getAttribute('placeholder') || '',
+                    label: e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('alt') || '',
                     role: e.getAttribute('role') || '',
                     element_ref: ref,
                     editable: Boolean(e.isContentEditable || ['INPUT', 'TEXTAREA'].includes(e.tagName)),
                     href: (e.getAttribute('href') || '').slice(0, 500)
                 };
+                if (isImg || safeSrc) {
+                    item.src = safeSrc;
+                    if (isImg) item.natural_size = [e.naturalWidth || 0, e.naturalHeight || 0];
+                    if (parentLink) item.parent_href = (parentLink.getAttribute('href') || '').slice(0, 500);
+                }
+                return item;
             });
             return {
                 matched_count: els.length,
@@ -220,23 +241,37 @@ class InspectionTools:
         interaction_method=InteractionMethod.DOM,
     )
     def evaluate(self, code: str):
-        """Execute synchronous browser JavaScript with a 5-second deadline. Return small results."""
+        """Execute synchronous browser JavaScript with a 5-second deadline. Expressions or statements with return both work; return small JSON-serializable results."""
         page = self.runtime.session.get_active_page()
         cdp = page.context.new_cdp_session(page)
         try:
-            result = cdp.send(
-                "Runtime.evaluate",
-                {
-                    "expression": code,
-                    "returnByValue": True,
-                    "awaitPromise": False,
-                    "timeout": 5000,
-                },
-            )
-            if result.get("exceptionDetails"):
-                raise ValueError(
-                    str(result["exceptionDetails"].get("text", "JavaScript failed"))
+            def _run_eval(expr: str):
+                return cdp.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": expr,
+                        "returnByValue": True,
+                        "awaitPromise": False,
+                        "timeout": 5000,
+                    },
                 )
+
+            def _exc_message(exc: dict) -> str:
+                return str(
+                    (exc.get("exception") or {}).get("description")
+                    or exc.get("text")
+                    or "JavaScript failed"
+                )
+
+            result = _run_eval(code)
+            exc = result.get("exceptionDetails")
+            if exc:
+                desc = _exc_message(exc)
+                if "Illegal return statement" in desc or "has already been declared" in desc:
+                    result = _run_eval(f"(() => {{\n{code}\n}})()")
+                    exc = result.get("exceptionDetails")
+            if exc:
+                raise ValueError(_exc_message(exc)[:500])
             value = result.get("result", {})
             if value.get("subtype") == "promise":
                 raise ValueError(

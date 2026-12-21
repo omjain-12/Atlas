@@ -193,6 +193,8 @@ class AgentState(BaseModel):
     replan_count: int = 0
     max_replans: int = 3
     max_time_seconds: int = 900
+    human_wait_started_at: Optional[datetime] = None
+    human_wait_seconds: float = 0.0
 
     shared_workspace: Dict[str, Any] = Field(default_factory=dict)
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
@@ -205,3 +207,14 @@ class AgentState(BaseModel):
     errors: List[str] = Field(default_factory=list)
     run_dir: str = ""
     trace_path: Optional[str] = None
+
+    def active_elapsed_seconds(self) -> float:
+        """Elapsed execution time excluding paused WAITING_FOR_HUMAN intervals."""
+        now = datetime.now(timezone.utc)
+        total = (now - self.start_time).total_seconds()
+        ongoing = (
+            max(0.0, (now - self.human_wait_started_at).total_seconds())
+            if self.human_wait_started_at is not None
+            else 0.0
+        )
+        return max(0.0, total - self.human_wait_seconds - ongoing)

@@ -117,4 +117,6 @@ class ObservationManager:
     def determine_required_scope(self, state: DesktopAgentState) -> ObservationScope:
         if state.vision_active and os.environ.get("DESKTOP_AGENT_VISION_MODEL"):
             return ObservationScope.SCREENSHOT
+        if isinstance(state.task.context, dict) and state.task.context.get("requires_gui") is False:
+            return ObservationScope.WINDOW_LIST
         return ObservationScope.UI_TREE

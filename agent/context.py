@@ -10,17 +10,36 @@ from .agent_state import (
 )
 
 _CAPABILITY_GUIDE = """# Available Agents & Capabilities
-- BROWSER: Web navigation, clicking/typing in web apps (Gmail, Outlook Web, Google Docs/Sheets, portals, web search, downloads, extracting web data). Runs visible Chrome on a single profile. Always set requires_gui=true.
-- DESKTOP: Windows OS apps (Notepad, Excel, Clock, Calculator, VS Code, File Explorer), local filesystem actions, PowerShell, window/UI automation. Set requires_gui=true for GUI steps.
+- BROWSER: Web navigation, clicking/typing in web apps (Gmail, Outlook Web, Google Docs/Sheets, portals, web search, extracting web data/URLs, downloading files/images via download_url or site Download buttons). Runs visible Chrome on a single profile. Always set requires_gui=true. CANNOT see or click Chrome native OS right-click context menus ("Save image as"), Windows "Save As" file dialogs, or local folders.
+- DESKTOP: Windows OS apps (Notepad, Excel, Clock, Calculator, VS Code, File Explorer), local filesystem actions, PowerShell (idempotent folder creation, moving/renaming/organizing downloaded files, writing text files), window/UI automation. Set requires_gui=true ONLY for GUI app interaction; set requires_gui=false for PowerShell/filesystem-only steps.
 - MAIN: Pure reasoning, summarizing, comparing, or formatting data already returned by upstream steps. Runs in-memory without touching GUI/browser. Always set requires_gui=false.
 
 # Planning Rules
 1. Split cross-domain objectives cleanly: NEVER put browser work and desktop work inside the same step.
 2. Keep each step's description and expected_outcome strictly within its own agent_type scope.
-3. Express independent branches with shared upstream dependencies so safe steps can run in parallel; put downstream dependencies where data from earlier steps is required.
-4. Set requires_human_approval=true and a clear approval_prompt for risky/irreversible actions (sending emails/messages, submitting external forms, purchases/payments, deleting user files/data, changing system/security settings).
+3. Express independent branches with shared upstream dependencies so safe steps can run in parallel; put downstream dependencies where data from earlier steps is required. When a MAIN step summarizes, compares, or formats extracted data, include the extraction step ID(s) in its dependencies rather than depending only on an intermediate file-creation step.
+4. Set requires_human_approval=true and a clear approval_prompt for risky/irreversible actions (sending emails/messages, submitting external forms, purchases/payments, deleting user files/data, changing system/security settings). Composing or saving an email strictly as a local Draft without sending is safe and reversible — keep requires_human_approval=false for Draft-only steps unless the task actually sends a message.
 5. If essential user details are missing and cannot be discovered by browsing or desktop inspection, set needs_clarification=true with clarification_question instead of guessing.
-6. If we can perform some task with effecieny, explicitly tell it in instructions to use parallel working where we can. Ex. Opening multiple emails, multiple tabs for research and so on."""
+6. Keep batch/multi-item web collection inside ONE BROWSER step (tell it in instructions to use parallel tabs or one pass) instead of splitting "find/download N items/images" into N separate sequential BROWSER steps. Likewise, keep a local PowerShell/file task plus reading back or verifying its own output inside ONE DESKTOP step (do NOT split "create/write file X" and "verify file X" into two separate DESKTOP steps), and instruct DESKTOP to report exact resolved full Windows paths (e.g. C:\\Users\\...) in its summary.
+7. Route web file/image downloads to BROWSER via download_url (save_to_downloads=false by default so local artifact paths hand off cleanly to DESKTOP) or site Download buttons — NEVER forbid BROWSER from downloading and NEVER delegate web image/file scraping to DESKTOP PowerShell Invoke-WebRequest. Use DESKTOP PowerShell (requires_gui=false) for folder creation, moving/renaming/organizing local files, and writing text files. When DESKTOP moves or organizes upstream files listed under Artifact paths:, always move/overwrite from those exact source paths (Move-Item -Force) rather than assuming pre-existing destination files belong to this run. For PowerShell calculation verification, require run_powershell to dynamically evaluate the expression rather than hardcoding expected results into write_file; when exporting CSV, preserve the exact requested column order (e.g. [ordered]@{...}).
+8. Treat user UI hints (e.g. "right-click and save image", "open Notepad") as non-binding context: NEVER instruct BROWSER to use OS right-click menus or Windows Save As dialogs."""
+
+_STEP_JSON_SCHEMA = """{
+  "steps": [
+    {
+      "id": "s1",
+      "description": "specific single-domain sub-task",
+      "agent_type": "BROWSER" | "DESKTOP" | "MAIN",
+      "dependencies": [],
+      "instructions": ["optional extra execution notes"],
+      "constraints": ["optional scope constraints"],
+      "expected_outcome": "observable proof required from this step",
+      "requires_gui": true,
+      "requires_human_approval": false,
+      "approval_prompt": ""
+    }
+  ]
+}"""
 
 
 class MainContextManager:
@@ -99,8 +118,9 @@ Output strictly JSON matching ONE of:
 
 {_CAPABILITY_GUIDE}
 
-Generate ONLY the new follow-up steps needed. If a new step relies on outputs from an existing completed step, include that completed step ID in dependencies.
-Output strictly JSON: {{"steps": [...]}}"""
+Generate ONLY the new follow-up steps needed. Do NOT reuse any Existing Step IDs; use fresh IDs and put any required step IDs under "dependencies" (not "depends_on").
+Output strictly JSON using exact keys ("id", "description", "agent_type", "dependencies", "instructions", "constraints", "expected_outcome", "requires_gui", "requires_human_approval", "approval_prompt"):
+{_STEP_JSON_SCHEMA}"""
 
     @staticmethod
     def build_replan_prompt(
@@ -146,7 +166,10 @@ Reason: {reason}
 
 {_CAPABILITY_GUIDE}
 
-Generate a revised DAG for ONLY the remaining uncompleted work. Output strictly JSON: {{"steps": [...]}}"""
+Generate a revised DAG for ONLY the remaining uncompleted work. Do NOT repeat or reuse any Preserved Step IDs; use fresh IDs and put required upstream IDs under "dependencies" (not "depends_on").
+Never hardcode calculated totals or "Match confirmed" text into write_file for a verification step — require run_powershell to dynamically evaluate the expression and compare honestly against observed values.
+Output strictly JSON using exact keys ("id", "description", "agent_type", "dependencies", "instructions", "constraints", "expected_outcome", "requires_gui", "requires_human_approval", "approval_prompt"):
+{_STEP_JSON_SCHEMA}"""
 
     @staticmethod
     def build_evaluation_prompt(
@@ -181,7 +204,7 @@ Generate a revised DAG for ONLY the remaining uncompleted work. Output strictly 
         }
         return (
             "Audit whether the delegated sub-task truly satisfied its expected outcome and produced usable output for downstream steps.\n"
-            "Reject hollow summaries, partial extractions, or missing required fields.\n\n"
+            "Reject hollow summaries, partial extractions, missing required fields, or arithmetic/GUI expressions with dropped digits or wrong operators (e.g., '6000 + 36=' when asked for '125 * 48 + 360').\n\n"
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
             'Respond strictly JSON: {"step_succeeded": true/false, "summary": "concise factual result for downstream steps", '
             '"rejection_reason": "specific missing item if false", "needs_replanning": true/false, "replan_reason": "if true"}'
@@ -208,6 +231,7 @@ Generate a revised DAG for ONLY the remaining uncompleted work. Output strictly 
 {upstream_data or "No upstream data."}
 
 Produce the exact requested synthesized output cleanly and accurately.
+Ground every fact, name, date, number, and entity strictly in # Upstream Data. If required source records are missing from # Upstream Data, set "content" to "INSUFFICIENT_UPSTREAM_DATA: <what is missing>" instead of inventing generic filler.
 Respond strictly JSON: {{"content": "full synthesized output text", "summary": "concise summary of what was produced"}}"""
 
     @staticmethod
@@ -300,7 +324,8 @@ Respond strictly JSON:
         }
         return (
             "Verify whether the entire user objective has been genuinely accomplished.\n"
-            "Judge strictly against concrete step results, deliverables, and verified disk checks.\n\n"
+            "Judge strictly against concrete step results, deliverables, and verified disk checks.\n"
+            "Check content_preview in verified_files_on_disk to confirm written files contain genuine extracted facts (not generic placeholder text) and satisfy all calculations or comparisons accurately.\n\n"
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
             'Respond strictly JSON: {"objective_achieved": true/false, "answer": "final user-facing answer summarizing results/paths", '
             '"evidence": ["observed proof items"], "unmet_conditions": ["anything missing if false"]}'

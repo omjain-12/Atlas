@@ -269,6 +269,7 @@ class BrowserObservation(BaseModel):
     accessibility_summary: Optional[str] = None
     accessibility_nodes: List[AccessibilityNode] = Field(default_factory=list)
     accessibility_truncated: bool = False
+    has_blocking_overlay: bool = False
 
 
 class ToolCall(BaseModel):
@@ -333,6 +334,7 @@ class BrowserAgentState(BaseModel):
     action_history: List[ActionRecord] = Field(default_factory=list)
     errors: List[ExecutionError] = Field(default_factory=list)
     consecutive_failures: int = 0
+    done_rejections: int = 0
     total_actions: int = 0
     total_replans: int = 0
     human_intervention_count: int = 0

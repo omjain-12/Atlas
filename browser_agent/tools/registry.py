@@ -3,7 +3,7 @@ import json
 import time
 import warnings
 from dataclasses import dataclass
-from typing import Any, Optional, get_type_hints
+from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type_hints
 
 from loguru import logger
 from pydantic import ConfigDict, ValidationError, create_model
@@ -46,6 +46,34 @@ class ToolDefinition:
             "mutating": self.mutating,
             "risk_level": self.risk_level.value,
         }
+
+    @staticmethod
+    def _short_type(annotation: Any) -> str:
+        origin = get_origin(annotation)
+        if origin is Literal:
+            vals = get_args(annotation)
+            return "|".join(repr(v) for v in vals)
+        if origin is Union:
+            args = [a for a in get_args(annotation) if a is not type(None)]
+            return "|".join(ToolDefinition._short_type(a) for a in args) or "any"
+        if hasattr(annotation, "__name__"):
+            return annotation.__name__
+        return str(annotation).replace("typing.", "")
+
+    def describe_compact(self, name: str) -> str:
+        params = []
+        for field_name, field_info in self.parameter_model.model_fields.items():
+            opt = "?" if not field_info.is_required() else ""
+            t_str = self._short_type(field_info.annotation)
+            params.append(f"{field_name}{opt}:{t_str}")
+        doc = (self.description or "").strip().splitlines()[0] if self.description else ""
+        flags = []
+        if self.ends_batch:
+            flags.append("ends_batch")
+        if self.risk_level == RiskLevel.HIGH:
+            flags.append("high_risk")
+        flag_str = f" [{', '.join(flags)}]" if flags else ""
+        return f"- {name}({', '.join(params)}){flag_str}: {doc}"
 
 
 class BrowserToolRegistry:
@@ -104,6 +132,14 @@ class BrowserToolRegistry:
             for name, definition in self.definitions.items()
             if self._allowed(definition)
         ]
+
+    def describe_compact(self, include_all: bool = True) -> str:
+        lines = [
+            definition.describe_compact(name)
+            for name, definition in self.definitions.items()
+            if include_all or self._allowed(definition)
+        ]
+        return "\n".join(lines)
 
     def bind(self, observation) -> None:
         self.runtime.bind(observation)

@@ -1,5 +1,5 @@
 import re
-from typing import Literal, Optional
+from typing import List, Literal, Optional, Union
 
 from ..adapters import AdapterRegistry
 from ..models import InteractionMethod, RiskLevel, VerificationLevel
@@ -62,11 +62,24 @@ class InteractionTools:
 
         return active_editor_context(page)
 
+    @staticmethod
+    def _unpack_xy(
+        x: Optional[Union[float, List[float]]],
+        y: Optional[float],
+    ) -> tuple[Optional[float], Optional[float]]:
+        if isinstance(x, (list, tuple)):
+            if len(x) != 2:
+                raise ValueError("Coordinate list x must have exactly 2 numbers [x, y].")
+            if y is not None and float(y) != float(x[1]):
+                raise ValueError("Provide x and y as separate numbers, or a single [x, y] pair.")
+            return float(x[0]), float(x[1])
+        return x, y
+
     def _perform_click(
         self,
         element_ref: Optional[int],
         observation_id: Optional[str],
-        x: Optional[float],
+        x: Optional[Union[float, List[float]]],
         y: Optional[float],
         screenshot_id: Optional[str],
         button: Literal["left", "right", "middle"],
@@ -76,6 +89,7 @@ class InteractionTools:
         if not 1 <= click_count <= 3:
             raise ValueError("click_count must be between 1 and 3.")
 
+        x, y = self._unpack_xy(x, y)
         has_element = element_ref is not None
         has_coords = x is not None or y is not None or screenshot_id is not None
         if has_element and has_coords:
@@ -126,7 +140,7 @@ class InteractionTools:
         self,
         element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        x: Optional[float] = None,
+        x: Optional[Union[float, List[float]]] = None,
         y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
         button: Literal["left", "right", "middle"] = "left",
@@ -143,7 +157,7 @@ class InteractionTools:
         self,
         element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        x: Optional[float] = None,
+        x: Optional[Union[float, List[float]]] = None,
         y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
         normalized: bool = False,
@@ -158,25 +172,31 @@ class InteractionTools:
         self,
         element_ref: Optional[int] = None,
         observation_id: Optional[str] = None,
-        x: Optional[float] = None,
+        x: Optional[Union[float, List[float]]] = None,
         y: Optional[float] = None,
         screenshot_id: Optional[str] = None,
         normalized: bool = False,
     ):
-        """Right-click EITHER a current element OR fresh screenshot coordinates, never both. Coordinates are CSS viewport pixels unless normalized=True (0..1000)."""
-        return self._perform_click(
+        """Right-click EITHER a current element OR fresh screenshot coordinates, never both. Warning: native browser OS context menus cannot be seen or clicked by Playwright."""
+        res = self._perform_click(
             element_ref, observation_id, x, y, screenshot_id, "right", 1, normalized
         )
+        res["warning"] = (
+            "Native browser OS context menus (e.g. 'Save image as') cannot be seen or clicked by Playwright. "
+            "Use download_url or DOM links/buttons instead."
+        )
+        return res
 
     @action(ends_batch=True, interaction_method=InteractionMethod.SCREENSHOT)
     def move_pointer(
         self,
-        x: float,
-        y: float,
-        screenshot_id: str,
+        x: Union[float, List[float]],
+        y: Optional[float] = None,
+        screenshot_id: str = "",
         normalized: bool = False,
     ):
         """Move the mouse pointer to fresh screenshot coordinates (CSS viewport pixels unless normalized=True for 0..1000)."""
+        x, y = self._unpack_xy(x, y)
         px, py = self.runtime.resolve_coordinates(
             screenshot_id, x=x, y=y, normalized=normalized
         )
@@ -454,15 +474,72 @@ class InteractionTools:
 
     @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
     def scroll_to_text(self, text: str):
-        """Scroll the first visible exact text match into view."""
-        locator = (
-            self.runtime.session.get_active_page().get_by_text(text, exact=False).first
-        )
-        locator.scroll_into_view_if_needed(timeout=10000)
-        return {
-            "visible": locator.is_visible(),
-            "verification_level": VerificationLevel.OBSERVED.value,
-        }
+        """Scroll the first visible text match into view quickly without failing on hidden nodes."""
+        page = self.runtime.session.get_active_page()
+        scrolled_via_js = False
+        try:
+            scrolled_via_js = bool(
+                page.evaluate(
+                    """(needle) => {
+                        const target = (needle || '').trim().toLowerCase();
+                        if (!target) return false;
+                        const root = document.querySelector('main, article, [role="main"]') || document.body;
+                        if (!root) return false;
+                        const isVisible = (el) => {
+                            if (!el) return false;
+                            const s = window.getComputedStyle(el);
+                            if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        };
+                        const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6, [id]'));
+                        for (const el of headings) {
+                            if (isVisible(el) && (el.innerText || '').toLowerCase().includes(target)) {
+                                el.scrollIntoView({block: 'center', behavior: 'instant'});
+                                return true;
+                            }
+                        }
+                        const walker = document.createTreeWalker(document.body || root, NodeFilter.SHOW_TEXT);
+                        let node;
+                        while ((node = walker.nextNode())) {
+                            if (!(node.nodeValue || '').toLowerCase().includes(target)) continue;
+                            const parent = node.parentElement;
+                            if (isVisible(parent)) {
+                                parent.scrollIntoView({block: 'center', behavior: 'instant'});
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    text,
+                )
+            )
+        except Exception:
+            scrolled_via_js = False
+
+        if scrolled_via_js:
+            return {
+                "visible": True,
+                "scrolled": True,
+                "verification_level": VerificationLevel.OBSERVED.value,
+            }
+
+        try:
+            matches = page.get_by_text(text, exact=False)
+            locator = matches.locator("visible=true").first if hasattr(matches, "locator") else matches.first
+            locator.scroll_into_view_if_needed(timeout=2500)
+            return {
+                "visible": bool(locator.is_visible()),
+                "scrolled": True,
+                "verification_level": VerificationLevel.OBSERVED.value,
+            }
+        except Exception:
+            return {
+                "visible": False,
+                "scrolled": False,
+                "hint": f"No visible match for {text!r}; use search_page(pattern=...) or read_page_content(section=...).",
+                "verification_level": VerificationLevel.OBSERVED.value,
+            }
 
     @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
     def scroll_to_element(self, element_ref: int, observation_id: str):

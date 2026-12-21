@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
 
 from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
@@ -16,6 +17,7 @@ _PLUMBING_FILENAMES = {
     "result.json",
 }
 _TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".json", ".log"}
+_TEXT_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+?\.(?:csv|txt|md|json|log)")
 _INLINE_HANDOFF_LIMIT = 3500
 _MAX_DELIVERABLE_CHARS = 24000
 
@@ -37,8 +39,22 @@ def _is_plumbing_artifact(path_str: str) -> bool:
     return "screenshots" in parts or "retained" in parts
 
 
+def _compact_error(msg: str, max_chars: int = 260) -> str:
+    text = " ".join(msg.split())
+    if "Call log:" in text:
+        head, tail = text.split("Call log:", 1)
+        clue = ""
+        if "intercepts pointer events" in tail:
+            snippet = tail.split("intercepts pointer events", 1)[0][-140:]
+            clue = f" | blocked by: ...{snippet} intercepts pointer events"
+        text = (head.strip() + clue).strip()
+    return text if len(text) <= max_chars else text[: max_chars - 3] + "..."
+
+
 def _build_worker_budget(agent_type: AgentType, state: AgentState, worker_agent: Any = None) -> Any:
-    remaining = max(60, min(600, state.max_time_seconds))
+    elapsed = state.active_elapsed_seconds()
+    remaining_total = max(0, int(state.max_time_seconds - elapsed))
+    remaining = max(30, min(600, remaining_total))
     module = getattr(worker_agent, "__module__", "") if worker_agent is not None else ""
     try:
         if agent_type == AgentType.BROWSER and module.startswith("browser_agent"):
@@ -82,9 +98,10 @@ class WorkerAdapter:
             )
 
         if step.retry_feedback:
-            instructions.append(
-                f"CORRECTION FROM PREVIOUS ATTEMPT: {step.retry_feedback[-1]}. Address this specifically before finishing."
-            )
+            retry_note = f"CORRECTION FROM PREVIOUS ATTEMPT: {step.retry_feedback[-1]}. Address this specifically before finishing."
+            if step.agent_type == AgentType.DESKTOP:
+                retry_note += " If a previous attempt already created the target folder or moved some files out of artifacts\\, check destination paths with Test-Path before re-moving source artifacts."
+            instructions.append(retry_note)
 
         instructions.extend(item for item in step.instructions if item)
 
@@ -101,11 +118,13 @@ class WorkerAdapter:
             )
 
         expected_outcome = step.expected_outcome.strip() or description
+        task_context = dict(state.shared_workspace)
+        task_context["requires_gui"] = step.requires_gui
         candidate_kwargs: Dict[str, Any] = {
             "instructions": instructions,
             "constraints": constraints,
             "expected_outcome": expected_outcome,
-            "context": state.shared_workspace,
+            "context": task_context,
         }
         budget = _build_worker_budget(step.agent_type, state, worker_agent)
         if budget is not None:
@@ -128,10 +147,26 @@ class WorkerAdapter:
             return {"context": candidate_kwargs.get("context", {})}
 
     @staticmethod
+    def _read_text_artifact_preview(
+        path_str: str, max_bytes: int = 16384, max_chars: int = 3000
+    ) -> str:
+        """Read a small bounded UTF-8 text deliverable for downstream MAIN synthesis."""
+        path = Path(path_str)
+        if path.suffix.lower() not in _TEXT_EXTENSIONS or not path.is_file():
+            return ""
+        try:
+            if path.stat().st_size > max_bytes:
+                return ""
+            return path.read_text(encoding="utf-8", errors="replace").strip()[:max_chars]
+        except OSError:
+            return ""
+
+    @staticmethod
     def _build_upstream_handoff(step: TaskStep, state: AgentState) -> str:
         if not step.dependencies and not state.artifact_registry:
             return ""
 
+        is_main_consumer = step.agent_type == AgentType.MAIN
         step_map = {s.id: s for s in state.plan}
         sections: List[str] = []
         for dep_id in step.dependencies:
@@ -144,10 +179,43 @@ class WorkerAdapter:
             elif dep.result_summary:
                 body_parts.append(dep.result_summary.strip())
 
+            if (
+                is_main_consumer
+                and dep.answer
+                and dep.result_summary
+                and dep.result_summary.strip() not in dep.answer
+            ):
+                body_parts.append(dep.result_summary.strip())
+
             if dep.worker_report and dep.worker_report.deliverable_contents:
                 for fname, content in dep.worker_report.deliverable_contents.items():
                     if content and content not in "\n".join(body_parts):
                         body_parts.append(f"[Deliverable {fname}]\n{content}")
+
+            if (
+                is_main_consumer
+                and dep.worker_report
+                and dep.worker_report.evidence
+                and len("\n".join(body_parts)) < 400
+            ):
+                ev_lines = "\n".join(f"- {item}" for item in dep.worker_report.evidence[:5])
+                if ev_lines:
+                    body_parts.append(f"[Evidence]\n{ev_lines[:1500]}")
+
+            if is_main_consumer:
+                candidate_paths = list(dep.produced_artifacts.values()) + _TEXT_PATH_RE.findall(
+                    "\n".join(body_parts)
+                )
+                seen_paths: set[str] = set()
+                previews_added = 0
+                for raw_path in candidate_paths:
+                    if not raw_path or raw_path in seen_paths or previews_added >= 2:
+                        continue
+                    seen_paths.add(raw_path)
+                    preview = WorkerAdapter._read_text_artifact_preview(raw_path)
+                    if preview and preview not in "\n".join(body_parts):
+                        body_parts.append(f"[File {Path(raw_path).name}]\n{preview}")
+                        previews_added += 1
 
             if dep.produced_artifacts:
                 paths_str = ", ".join(f"{k}={v}" for k, v in dep.produced_artifacts.items())
@@ -218,7 +286,9 @@ class WorkerAdapter:
                 msg = getattr(err, "message", None)
                 err_type = _enum_str(getattr(err, "type", None)) or "ERROR"
                 if isinstance(msg, str) and msg:
-                    errors.append(f"{err_type}: {msg}")
+                    entry = f"{err_type}: {_compact_error(msg)}"
+                    if entry not in errors:
+                        errors.append(entry)
                 flag = getattr(err, "is_retriable", None)
                 if isinstance(flag, bool):
                     retriable_flags.append(flag)

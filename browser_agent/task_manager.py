@@ -54,7 +54,6 @@ class BrowserTaskManager:
         state = BrowserAgentState(task=task)
         state.status = AgentStatus.INITIALIZING
         state.trajectory = LocalPlanner.initialize(task)
-        message_manager = MessageManager(task)
 
         owns_session = session_manager is None
         if owns_session:
@@ -66,6 +65,22 @@ class BrowserTaskManager:
             )
 
         try:
+            has_retry_note = any(
+                isinstance(instr, str) and instr.startswith("CORRECTION FROM PREVIOUS ATTEMPT:")
+                for instr in (task.instructions or [])
+            )
+            start_fresh = (
+                owns_session
+                and not has_retry_note
+                and (not isinstance(task.context, dict) or task.context.get("start_fresh_tab", True))
+            )
+            if start_fresh:
+                pages = session_manager.get_pages()
+                if pages:
+                    active_url = str(getattr(session_manager.get_active_page(), "url", "") or "").strip()
+                    if active_url not in ("", "about:blank", "chrome://newtab/", "chrome://new-tab-page/", "edge://newtab/"):
+                        session_manager.new_tab()
+
             obs_config = None
             if isinstance(task.context, dict) and isinstance(
                 task.context.get("observation_config"), dict
@@ -76,6 +91,9 @@ class BrowserTaskManager:
                 session_manager, task_id=task.task_id, config=obs_config
             )
             registry = BrowserToolRegistry(session_manager)
+            message_manager = MessageManager(
+                task, tools_spec=registry.describe_compact(include_all=True)
+            )
             with trace_run(
                 task.task_id,
                 task.objective,

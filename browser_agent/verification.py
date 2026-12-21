@@ -30,7 +30,7 @@ def verify_completion(state: BrowserAgentState, completion: dict) -> Tuple[bool,
 
     evidence = [
         {
-            key: value[:10000] if isinstance(value, str) else value
+            key: value[:16000] if isinstance(value, str) else value
             for key, value in item.items()
         }
         for item in raw_evidence[-8:]

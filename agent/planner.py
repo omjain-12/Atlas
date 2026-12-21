@@ -1,4 +1,4 @@
-from typing import List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .agent_state import (
     AgentState,
@@ -137,6 +137,32 @@ class MainPlanner:
         return any(step.status == TaskStepStatus.FAILED for step in state.plan)
 
     @staticmethod
+    def _parse_bool(value: Any, default: bool) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"true", "1", "yes"}:
+                return True
+            if lowered in {"false", "0", "no", ""}:
+                return False
+        return bool(value)
+
+    @staticmethod
+    def _parse_dependencies(raw: Dict[str, Any]) -> List[str]:
+        raw_deps = raw.get("dependencies")
+        if raw_deps is None:
+            raw_deps = raw.get("depends_on")
+        if isinstance(raw_deps, (str, int)):
+            text = str(raw_deps).strip()
+            return [text] if text else []
+        if not isinstance(raw_deps, list):
+            return []
+        return [str(d).strip() for d in raw_deps if str(d).strip()]
+
+    @staticmethod
     def _parse_steps(
         data: dict,
         reserved_ids: Optional[Set[str]] = None,
@@ -147,41 +173,59 @@ class MainPlanner:
             return []
 
         used_ids: Set[str] = set(reserved_ids or set())
-        steps: List[TaskStep] = []
+        external_ids: Set[str] = set(valid_external_ids or set())
+        staged: List[Tuple[TaskStep, List[str]]] = []
+        new_id_remap: Dict[str, str] = {}
+
         for idx, raw in enumerate(raw_steps, start=1):
             if not isinstance(raw, dict):
                 continue
+            desc = str(raw.get("description") or "").strip()
+            if not desc:
+                continue
+
             raw_agent = str(raw.get("agent_type", "BROWSER")).upper()
             agent_type = AgentType(raw_agent) if raw_agent in AgentType.__members__ else AgentType.BROWSER
 
-            step_id = str(raw.get("id") or f"s{idx}").strip()
+            raw_id = str(raw.get("id") or raw.get("step_id") or "").strip()
+            step_id = raw_id or f"s{idx}"
+            suffix = len(used_ids) + 1
             while not step_id or step_id in used_ids:
-                step_id = f"s{len(used_ids) + 1}"
+                step_id = f"s{suffix}"
+                suffix += 1
             used_ids.add(step_id)
+            if raw_id and raw_id not in external_ids and raw_id != step_id:
+                new_id_remap.setdefault(raw_id, step_id)
 
             default_gui = agent_type != AgentType.MAIN
-            requires_gui = bool(raw.get("requires_gui", default_gui))
+            requires_gui = MainPlanner._parse_bool(raw.get("requires_gui"), default_gui)
             if agent_type == AgentType.MAIN:
                 requires_gui = False
 
-            steps.append(
-                TaskStep(
-                    id=step_id,
-                    description=str(raw.get("description") or "").strip(),
-                    agent_type=agent_type,
-                    dependencies=[str(d) for d in (raw.get("dependencies") or []) if d],
-                    instructions=[str(i) for i in (raw.get("instructions") or []) if i],
-                    constraints=[str(c) for c in (raw.get("constraints") or []) if c],
-                    expected_outcome=str(raw.get("expected_outcome") or "").strip(),
-                    requires_gui=requires_gui,
-                    requires_human_approval=bool(raw.get("requires_human_approval", False)),
-                    approval_prompt=raw.get("approval_prompt") or None,
-                )
+            step = TaskStep(
+                id=step_id,
+                description=desc,
+                agent_type=agent_type,
+                dependencies=[],
+                instructions=[str(i) for i in (raw.get("instructions") or []) if i],
+                constraints=[str(c) for c in (raw.get("constraints") or []) if c],
+                expected_outcome=str(raw.get("expected_outcome") or "").strip(),
+                requires_gui=requires_gui,
+                requires_human_approval=MainPlanner._parse_bool(raw.get("requires_human_approval"), False),
+                approval_prompt=raw.get("approval_prompt") or None,
             )
+            staged.append((step, MainPlanner._parse_dependencies(raw)))
 
-        all_valid = used_ids | set(valid_external_ids or set())
-        for step in steps:
-            step.dependencies = [
-                dep for dep in step.dependencies if dep in all_valid and dep != step.id
-            ]
-        return [s for s in steps if s.description]
+        known_ids = external_ids | {step.id for step, _ in staged}
+        parsed: List[TaskStep] = []
+        for step, raw_deps in staged:
+            seen: Set[str] = set()
+            clean_deps: List[str] = []
+            for dep in raw_deps:
+                resolved = new_id_remap.get(dep, dep)
+                if resolved in known_ids and resolved != step.id and resolved not in seen:
+                    seen.add(resolved)
+                    clean_deps.append(resolved)
+            step.dependencies = clean_deps
+            parsed.append(step)
+        return parsed

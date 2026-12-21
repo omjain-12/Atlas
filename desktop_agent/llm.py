@@ -1,8 +1,9 @@
 import os
 import json
 import base64
+import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from enum import Enum
 from pydantic import BaseModel, Field, ValidationError
 from openai import OpenAI
@@ -143,6 +144,26 @@ class LLMEngine:
                 )
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw, reason=reason)
 
+    @staticmethod
+    def _extract_usage(response: Any) -> tuple[Dict[str, int], Optional[Dict[str, Any]]]:
+        usage_obj = getattr(response, "usage", None)
+        prompt_details = getattr(usage_obj, "prompt_tokens_details", None) if usage_obj else None
+        completion_details = getattr(usage_obj, "completion_tokens_details", None) if usage_obj else None
+        raw_usage = None
+        if usage_obj is not None and hasattr(usage_obj, "model_dump"):
+            try:
+                raw_usage = usage_obj.model_dump()
+            except Exception:
+                raw_usage = None
+        usage = {
+            "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
+            "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
+            "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
+            "cached_tokens": int(getattr(prompt_details, "cached_tokens", 0) or 0),
+            "reasoning_tokens": int(getattr(completion_details, "reasoning_tokens", 0) or 0),
+        }
+        return usage, raw_usage
+
     @classmethod
     def call(
         cls,
@@ -150,9 +171,17 @@ class LLMEngine:
         image_path: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> str:
-        model_name = os.environ.get("EXECUTION_MODELS_FULL", "qwen.qwen3-235b-a22b-2507").split(",")[0].strip()
+        model_name = (
+            os.environ.get("DESKTOP_EXECUTION_MODELS")
+            or os.environ.get("EXECUTION_MODELS_FULL")
+            or "qwen.qwen3-235b-a22b-2507"
+        ).split(",")[0].strip()
         if model_name.startswith("openai/"):
             model_name = model_name[7:]
+        try:
+            max_tokens = max(int(os.environ.get("DESKTOP_LLM_MAX_TOKENS", "2048")), 256)
+        except ValueError:
+            max_tokens = 2048
         content = prompt
         if image_path:
             model_name = os.environ.get("DESKTOP_AGENT_VISION_MODEL", "")
@@ -164,9 +193,13 @@ class LLMEngine:
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
             ]
 
+        started = time.monotonic()
         record_event(
             "LLM", "request_started", model=model_name, system_prompt=SYSTEM_PROMPT,
             prompt=prompt, image_path=image_path,
+            system_chars=len(SYSTEM_PROMPT),
+            prompt_chars=len(prompt),
+            total_prompt_chars=len(SYSTEM_PROMPT) + len(prompt),
         )
         try:
             request = {
@@ -175,19 +208,39 @@ class LLMEngine:
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": content},
                 ],
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
             }
             if timeout:
                 request["timeout"] = timeout
             response = cls.get_client().chat.completions.create(**request)
-            raw = response.choices[0].message.content
-            record_event("LLM", "response_received", model=model_name, raw=raw)
+            choice = response.choices[0]
+            raw = choice.message.content
+            reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
+            usage, raw_usage = cls._extract_usage(response)
+            record_event(
+                "LLM",
+                "response_received",
+                model=model_name,
+                response_model=getattr(response, "model", None),
+                response_id=getattr(response, "id", None),
+                duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                finish_reason=getattr(choice, "finish_reason", None),
+                usage=usage,
+                raw_usage=raw_usage,
+                raw=raw,
+                raw_chars=len(raw) if isinstance(raw, str) else 0,
+                reasoning_content=reasoning_content or None,
+                reasoning_chars=len(reasoning_content),
+            )
             return raw
         except Exception as error:
             record_event(
                 "LLM",
                 "response_failed",
                 model=model_name,
+                duration_ms=round((time.monotonic() - started) * 1000.0, 2),
                 error_type=type(error).__name__,
                 error=str(error),
             )

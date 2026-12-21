@@ -8,6 +8,9 @@ DEFAULT_INSTRUCTIONS = (
     "Choose the simplest reliable permitted method. Prefer direct tools for data or "
     "file operations when the task leaves the method open; use a requested application "
     "or UI workflow when specified.",
+    "Use idempotent PowerShell commands for filesystem tasks (e.g., New-Item -ItemType Directory -Force "
+    "for folders, or check with Test-Path/Get-Item); if a command fails because a target already exists, "
+    "verify the target with Test-Path/Get-Item rather than retrying or citing the failed call_id.",
     "Reduce unnecessary model and tool calls without sacrificing correctness. Reuse "
     "sufficient evidence and batch only actions allowed by the execution contract.",
     "After failure or no progress, use the returned error and latest state to correct "

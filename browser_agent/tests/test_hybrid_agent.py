@@ -176,14 +176,20 @@ def test_classifier_covers_all_capability_classes():
 
 def test_context_trims_history_before_observation_and_marks_truncation(mock_registry):
     elements = [
-        ElementNode(element_ref=i, tag_name="button", text="X" * 400)
-        for i in range(180)
+        ElementNode(
+            element_ref=i,
+            tag_name="button",
+            text="X" * 100,
+            label="L" * 100,
+            href=f"https://example.com/{i}/" + ("p" * 100),
+        )
+        for i in range(300)
     ]
     obs = BrowserObservation(
         url="https://example.com",
         dom_elements=elements,
-        total_interactive_elements=180,
-        included_interactive_elements=180,
+        total_interactive_elements=300,
+        included_interactive_elements=300,
         page_text="A" * 5000,
     )
     state = BrowserAgentState(

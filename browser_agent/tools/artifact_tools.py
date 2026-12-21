@@ -1,6 +1,8 @@
+from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
-from ..models import InteractionMethod
+from ..models import InteractionMethod, VerificationLevel
 from .base import action
 
 
@@ -69,6 +71,81 @@ class ArtifactTools:
         )
         self.runtime._register_artifact(path)
         return {"path": str(path), "bytes": path.stat().st_size}
+
+    @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
+    def download_url(
+        self,
+        url: str,
+        file_name: str,
+        save_to_downloads: bool = False,
+    ):
+        """Download a direct HTTP(S) resource (image, PDF, file) using the browser's authenticated session/cookies. Use instead of right-click Save As."""
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("download_url requires an http:// or https:// URL.")
+        safe_name = Path(str(file_name or "")).name.strip()
+        if not safe_name or safe_name in {".", ".."}:
+            raise ValueError("Provide a valid file_name such as 'taj_mahal.jpg'.")
+
+        page = self.runtime.session.get_active_page()
+        ctx = getattr(page, "context", None)
+        req = getattr(ctx, "request", None) if ctx is not None else None
+        if req is None:
+            raise RuntimeError("Browser context request client is unavailable.")
+
+        resp = req.get(url, timeout=15000)
+        status = getattr(resp, "status", 0)
+        ok = getattr(resp, "ok", 200 <= status < 400)
+        if not ok:
+            raise ValueError(f"Download failed with HTTP status {status} for {url}")
+
+        data = resp.body()
+        if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
+            raise ValueError(f"Downloaded empty response from {url}")
+        max_bytes = 50 * 1024 * 1024
+        if len(data) > max_bytes:
+            raise ValueError(f"Downloaded file exceeds 50 MB limit ({len(data)} bytes).")
+
+        headers = getattr(resp, "headers", {}) or {}
+        content_type = str(
+            headers.get("content-type", headers.get("Content-Type", ""))
+        ).lower()
+        binary_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".pdf", ".zip"}
+        if Path(safe_name).suffix.lower() in binary_exts and "text/html" in content_type:
+            raise ValueError(
+                f"URL returned HTML ({content_type}) instead of a binary/image file; use the direct media URL or site Download button."
+            )
+
+        if save_to_downloads and isinstance(getattr(self.runtime.session, "downloads_dir", None), Path):
+            dl_dir = self.runtime.session.downloads_dir
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            unique_fn = getattr(self.runtime.session, "_unique_download_path", None)
+            target = unique_fn(safe_name) if callable(unique_fn) else (dl_dir / safe_name)
+        else:
+            target = self.runtime.artifact_file(safe_name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+
+        target.write_bytes(data)
+        self.runtime._register_artifact(target)
+        evidence_id = self.runtime.remember_evidence(
+            "file_download",
+            {
+                "url": url,
+                "file_name": safe_name,
+                "path": str(target),
+                "bytes": len(data),
+                "content_type": content_type,
+            },
+            verification_level=VerificationLevel.OBSERVED,
+        )
+        return {
+            "path": str(target),
+            "file_name": safe_name,
+            "bytes": len(data),
+            "content_type": content_type,
+            "evidence_id": evidence_id,
+            "verification_level": VerificationLevel.OBSERVED.value,
+        }
 
     @action(
         ends_batch=True,

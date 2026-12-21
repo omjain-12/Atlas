@@ -10,7 +10,7 @@ CONTENT_JS = r"""
         document.querySelector('article, main, [role="main"]') || document.body;
     if (!root) return {text: '', headings: []};
     const clone = root.cloneNode(true);
-    clone.querySelectorAll('script,style,nav,footer,aside,noscript,[hidden],[aria-hidden="true"],.sidebar,.navbox,.infobox,.mw-editsection')
+    clone.querySelectorAll('script,style,nav,footer,noscript,[hidden],[aria-hidden="true"],.navbox,.mw-editsection')
         .forEach(node => node.remove());
     const blockTags = new Set(['div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'pre', 'td', 'th', 'tr', 'section', 'article', 'header', 'main', 'blockquote']);
     function extractText(node) {

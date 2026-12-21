@@ -417,7 +417,7 @@ class ToolRuntime:
                 "title": getattr(observation, "title", "") or "",
                 "verification_level": VerificationLevel.OBSERVED.value,
                 "created_at": created.isoformat() if created else datetime.now(timezone.utc).isoformat(),
-                "page_text_preview": (getattr(observation, "page_text", "") or "")[:6000],
+                "page_text_preview": (getattr(observation, "page_text", "") or "")[:16000],
             }
             while len(self.observations) > 30:
                 self.observations.pop(next(iter(self.observations)), None)
@@ -479,7 +479,21 @@ class ToolRuntime:
         return key
 
     def resolve_evidence(self, key: str) -> Optional[Dict[str, Any]]:
-        return self.evidence.get(key) or self.observations.get(key)
+        """Resolve an exact evidence/observation key or unique >=8-char prefix."""
+        exact = self.evidence.get(key) or self.observations.get(key)
+        if exact is not None:
+            return exact
+        cleaned = str(key or "").strip()
+        if len(cleaned) >= 8:
+            matches = [
+                record
+                for pool in (self.evidence, self.observations)
+                for k, record in pool.items()
+                if str(k).startswith(cleaned)
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        return None
 
     def retain(self, data: Any) -> str:
         key = "content-" + uuid.uuid4().hex[:10]
@@ -557,14 +571,40 @@ class ToolRuntime:
             "({width:innerWidth,height:innerHeight,x:scrollX,y:scrollY})"
         )
         try:
-            data = page.screenshot(scale="css")
+            data = page.screenshot(
+                type="jpeg",
+                quality=75,
+                scale="css",
+                animations="disabled",
+                timeout=5000,
+            )
         except TypeError:
-            data = page.screenshot()
+            try:
+                data = page.screenshot(scale="css")
+            except TypeError:
+                data = page.screenshot()
+        except Exception as exc:
+            if "Timeout" in type(exc).__name__ or "Timeout" in str(exc):
+                cdp = page.context.new_cdp_session(page)
+                try:
+                    res = cdp.send(
+                        "Page.captureScreenshot",
+                        {"format": "jpeg", "quality": 75, "fromSurface": True},
+                    )
+                    data = base64.b64decode(res["data"])
+                finally:
+                    cdp.detach()
+            else:
+                raise
         if not isinstance(data, (bytes, bytearray)):
             raise RuntimeError("Browser screenshot did not return image bytes.")
+        raw_bytes = bytes(data)
+        is_jpeg = raw_bytes.startswith(b"\xff\xd8\xff")
+        ext = "jpg" if is_jpeg else "png"
+        mime = "image/jpeg" if is_jpeg else "image/png"
         self.screenshots_dir.mkdir(parents=True, exist_ok=True)
-        path = self._safe_path(self.screenshots_dir, f"{shot_id}.png")
-        path.write_bytes(data)
+        path = self._safe_path(self.screenshots_dir, f"{shot_id}.{ext}")
+        path.write_bytes(raw_bytes)
 
         now = datetime.now(timezone.utc)
         page_id = self.page_identity(page)
@@ -589,7 +629,7 @@ class ToolRuntime:
             "dimensions": dimensions,
             "expires_monotonic": time.monotonic() + self.SCREENSHOT_TTL_SECONDS,
         }
-        self.pending_image = "data:image/png;base64," + base64.b64encode(data).decode()
+        self.pending_image = f"data:{mime};base64," + base64.b64encode(raw_bytes).decode()
         self._register_artifact(path)
         return shot_ref.model_dump(mode="json")
 

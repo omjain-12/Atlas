@@ -14,6 +14,8 @@ class ContextManager:
         registry: Any,
         messages: MessageManager,
     ) -> List[Dict[str, Any]]:
+        if registry and not getattr(messages, "tools_spec", "") and hasattr(registry, "describe_compact"):
+            messages.tools_spec = registry.describe_compact(include_all=True)
         current_state = ContextManager.build_state_prompt(state, registry)
         result = messages.build(current_state)
         if registry.runtime.pending_image:
@@ -27,7 +29,8 @@ class ContextManager:
                 else "Attached screenshot matches viewport CSS pixels. "
             ) + (
                 "For coordinate actions (click/double_click/right_click/move_pointer/drag), "
-                "pass ONLY x, y, screenshot_id (NEVER also pass element_ref/observation_id). "
+                "pass x and y as separate numbers plus screenshot_id (NEVER also pass element_ref/observation_id). "
+                'Example: {"name": "click", "parameters": {"x": 500, "y": 300, "screenshot_id": "shot-..."}}. '
                 "Use CSS pixels (0..width-1, 0..height-1), or set normalized=true if using 0..1000 coordinates."
             )
             result[-1]["content"] = [
@@ -45,10 +48,54 @@ class ContextManager:
         return ContextManager.build_state_prompt(state, registry)
 
     @staticmethod
+    def _clip_text(text: str, limit: int = 300) -> str:
+        return text if len(text) <= limit else text[: limit - 3] + "..."
+
+    @staticmethod
+    def _head_tail_preview(text: str, limit: int = 6000, tail_chars: int = 1500) -> str:
+        """Keep head plus tail of long page text so bottom sidebars/metadata stay visible."""
+        if not text or len(text) <= limit:
+            return text
+        marker = "\n...[middle omitted; use search_page or read_page_content]...\n"
+        head_budget = max(500, limit - tail_chars - len(marker))
+        return text[:head_budget] + marker + text[-tail_chars:]
+
+    @staticmethod
+    def _format_evidence_ids(registry: Any) -> Dict[str, str]:
+        """Expose recent action evidence IDs alongside latest per-URL observation UUIDs."""
+        if not registry:
+            return {}
+        out: Dict[str, str] = {}
+        seen_urls: Dict[str, tuple[str, str]] = {}
+        observations = getattr(registry.runtime, "observations", {}) or {}
+        for obs_id, obs in observations.items():
+            url = str(obs.get("url") or "").strip()
+            if not url or url.startswith(("about:", "chrome:")):
+                continue
+            seen_urls[url] = (str(obs_id), str(obs.get("title") or "")[:40])
+        for url, (obs_id, title) in list(seen_urls.items())[-6:]:
+            short_url = url if len(url) <= 70 else url[:67] + "..."
+            out[obs_id] = f"obs:{short_url}" + (f" ({title})" if title else "")
+        evidence = getattr(registry.runtime, "evidence", {}) or {}
+        for key, entry in list(evidence.items())[-10:]:
+            kind = str(entry.get("kind") or "evidence")
+            url = str(entry.get("url") or "").strip()
+            if url:
+                short_url = url if len(url) <= 55 else url[:52] + "..."
+                out[str(key)] = f"{kind}:{short_url}"
+            else:
+                out[str(key)] = kind
+        return out
+
+    @staticmethod
     def build_state_prompt(state: BrowserAgentState, registry: Any) -> str:
         observation = state.current_observation
         task = state.task
         browser_state = ContextManager._observation(observation)
+        if registry and hasattr(registry.session, "get_downloads"):
+            downloads = registry.session.get_downloads()
+            if isinstance(downloads, (list, tuple)) and downloads:
+                browser_state["recent_downloads"] = [str(p) for p in downloads[-10:]]
         payload: Dict[str, Any] = {
             "task": {
                 "objective": task.objective,
@@ -79,13 +126,15 @@ class ContextManager:
                         else None
                     ),
                     "success": record.tool_result.success,
-                    "result": str(record.tool_result.output)[:1200]
-                    if record.tool_result.success
-                    else record.tool_result.error.message
-                    if record.tool_result.error
-                    else None,
+                    "result": (
+                        ContextManager._clip_text(str(record.tool_result.output), 300)
+                        if record.tool_result.success
+                        else ContextManager._clip_text(str(record.tool_result.error.message), 300)
+                        if record.tool_result.error
+                        else None
+                    ),
                 }
-                for record in state.action_history[-8:]
+                for record in state.action_history[-4:]
             ],
             "recent_errors": [error.message for error in state.errors[-5:]],
             "loop_warning": state.last_loop_warning,
@@ -95,32 +144,7 @@ class ContextManager:
                 if registry and hasattr(registry.runtime, "workspace_files")
                 else []
             ),
-            "evidence_ids": (
-                {
-                    key: entry.get("kind")
-                    for key, entry in list(registry.runtime.evidence.items())[-16:]
-                }
-                if registry
-                else {}
-            ),
-            "available_tools": registry.describe() if registry else [],
-            "output_schema": {
-                "evaluation": "what the current state means",
-                "memory": "short durable status/pointers only (save extracted records in scratch/ files, not here)",
-                "next_goal": "the next observable state to reach",
-                "plan": ["optional ordered milestones"],
-                "actions": [
-                    {
-                        "name": "registered tool name",
-                        "parameters": "validated tool arguments",
-                    }
-                ],
-                "completion": "Call done in actions with answer, keys from evidence_ids (or observed observation_id), and optional report_file when saved to a workspace file.",
-                "needs_human": False,
-                "human_reason": "exact reason and action requested if human help is required",
-                "replan": False,
-                "replan_reason": "reason if the current strategy is blocked",
-            },
+            "evidence_ids": ContextManager._format_evidence_ids(registry),
         }
         return ContextManager._bounded_serialize(payload, browser_state)
 
@@ -167,10 +191,37 @@ class ContextManager:
         return serialized
 
     @staticmethod
+    def _format_element_compact(el: Any) -> str:
+        parts = [f"[{el.element_ref}]", el.tag_name]
+        if el.role and el.role != el.tag_name:
+            parts.append(f"role={el.role}")
+        if el.type:
+            parts.append(f"type={el.type}")
+        if el.is_editable:
+            parts.append("editable")
+        if el.frame_id and el.frame_id != "main":
+            parts.append(f"frame={el.frame_id}")
+        if not el.in_viewport:
+            parts.append("offscreen")
+        text = (el.text or "").replace("\n", " ").strip()[:100]
+        label = (el.label or "").replace("\n", " ").strip()[:100]
+        if label and label != text:
+            parts.append(f'label="{label}"')
+        if text:
+            parts.append(f'"{text}"')
+        if el.placeholder and el.placeholder != label:
+            parts.append(f'ph="{el.placeholder[:60]}"')
+        if el.href:
+            href = el.href[:120]
+            if not href.startswith("javascript:"):
+                parts.append(f'href="{href}"')
+        return " ".join(parts)
+
+    @staticmethod
     def _observation(observation: BrowserObservation | None) -> Dict[str, Any]:
         if observation is None:
             return {}
-        return {
+        data: Dict[str, Any] = {
             "observation_id": observation.observation_id,
             "url": observation.url,
             "title": observation.title,
@@ -182,34 +233,49 @@ class ContextManager:
             "page_fingerprint": observation.page_fingerprint,
             "page_capability": observation.page_capability.value,
             "capability_confidence": observation.capability_confidence,
-            "capability_signals": observation.capability_signals,
             "observation_confidence": observation.observation_confidence,
-            "focused_element": (
-                observation.focused_element.model_dump()
-                if observation.focused_element
-                else None
-            ),
-            "frames": [frame.model_dump() for frame in observation.frames[:15]],
-            "editor_signals": observation.editor_signals.model_dump(),
-            "accessibility_summary": observation.accessibility_summary,
-            "accessibility_nodes": [
-                node.model_dump() for node in observation.accessibility_nodes[:60]
-            ],
-            "accessibility_truncated": observation.accessibility_truncated,
-            "browser_errors": observation.browser_errors[-5:],
-            "page_text": observation.page_text[:6000],
-            "headings": observation.headings[:50],
+            "page_text": ContextManager._head_tail_preview(observation.page_text, limit=6000, tail_chars=1500),
             "collection_scope": observation.collection_scope,
             "total_interactive_elements": observation.total_interactive_elements,
             "included_interactive_elements": observation.included_interactive_elements,
             "observation_truncated": observation.observation_truncated,
             "interactive_elements": [
-                element.model_dump() for element in observation.dom_elements
+                ContextManager._format_element_compact(element)
+                for element in observation.dom_elements
             ],
-            "screenshot_ref": (
-                observation.screenshot_ref.model_dump(mode="json")
-                if observation.screenshot_ref
-                else None
-            ),
-            "screenshot_path": observation.screenshot_path,
         }
+        if observation.capability_signals:
+            data["capability_signals"] = observation.capability_signals
+        if observation.focused_element:
+            data["focused_element"] = observation.focused_element.model_dump(exclude_none=True)
+        if observation.frames:
+            data["frames"] = [frame.model_dump() for frame in observation.frames[:15]]
+        ed = {
+            k: v
+            for k, v in observation.editor_signals.model_dump().items()
+            if v not in (0, False, None, [], "")
+        }
+        if ed:
+            data["editor_signals"] = ed
+        if observation.accessibility_summary:
+            data["accessibility_summary"] = observation.accessibility_summary
+        if observation.accessibility_nodes:
+            data["accessibility_nodes"] = [
+                node.model_dump(exclude_none=True) for node in observation.accessibility_nodes[:60]
+            ]
+        if observation.accessibility_truncated:
+            data["accessibility_truncated"] = True
+        if observation.browser_errors:
+            data["browser_errors"] = observation.browser_errors[-5:]
+        if observation.headings:
+            data["headings"] = observation.headings[:50]
+        if observation.screenshot_ref:
+            data["screenshot_ref"] = observation.screenshot_ref.model_dump(mode="json")
+        if observation.screenshot_path:
+            data["screenshot_path"] = observation.screenshot_path
+        if getattr(observation, "has_blocking_overlay", False):
+            data["overlay_warning"] = (
+                "A modal/dialog overlay is open and may block background clicks. "
+                "Press Escape (send_keys 'Escape') or close it first."
+            )
+        return data

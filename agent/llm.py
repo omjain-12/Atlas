@@ -281,7 +281,13 @@ class MainLLMEngine:
                     attempt=attempt + 1,
                     system_prompt=sys_content,
                     prompt=prompt,
+                    system_chars=len(sys_content),
                     prompt_chars=len(prompt),
+                    total_prompt_chars=len(sys_content) + len(prompt),
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                    response_format={"type": "json_object"},
+                    timeout_seconds=request_timeout,
                 )
                 try:
                     request = {
@@ -306,12 +312,24 @@ class MainLLMEngine:
                     finally:
                         executor.shutdown(wait=False, cancel_futures=True)
 
-                    raw = (response.choices[0].message.content or "").strip()
+                    choice = response.choices[0]
+                    raw = (choice.message.content or "").strip()
+                    reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
                     usage_obj = getattr(response, "usage", None)
+                    prompt_details = getattr(usage_obj, "prompt_tokens_details", None) if usage_obj else None
+                    completion_details = getattr(usage_obj, "completion_tokens_details", None) if usage_obj else None
+                    raw_usage = None
+                    if usage_obj is not None and hasattr(usage_obj, "model_dump"):
+                        try:
+                            raw_usage = usage_obj.model_dump()
+                        except Exception:
+                            raw_usage = None
                     usage = {
                         "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
                         "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
                         "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
+                        "cached_tokens": int(getattr(prompt_details, "cached_tokens", 0) or 0),
+                        "reasoning_tokens": int(getattr(completion_details, "reasoning_tokens", 0) or 0),
                     }
                     cls._thread_state.last_usage = usage
                     cls._thread_state.last_model = model_name
@@ -320,10 +338,18 @@ class MainLLMEngine:
                         "response_received",
                         role=role,
                         model=model_name,
+                        response_model=getattr(response, "model", None),
+                        response_id=getattr(response, "id", None),
+                        system_fingerprint=getattr(response, "system_fingerprint", None),
                         attempt=attempt + 1,
                         duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        finish_reason=getattr(choice, "finish_reason", None),
                         usage=usage,
+                        raw_usage=raw_usage,
                         raw=raw,
+                        raw_chars=len(raw),
+                        reasoning_content=reasoning_content or None,
+                        reasoning_chars=len(reasoning_content),
                     )
                     return raw
                 except Exception as exc:
@@ -335,6 +361,10 @@ class MainLLMEngine:
                         model=model_name,
                         attempt=attempt + 1,
                         duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        timeout_seconds=request_timeout,
+                        system_chars=len(sys_content),
+                        prompt_chars=len(prompt),
+                        total_prompt_chars=len(sys_content) + len(prompt),
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )

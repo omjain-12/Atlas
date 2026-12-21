@@ -267,6 +267,102 @@ class LLMEngine:
         )
         return content
 
+    @staticmethod
+    def _extract_usage(usage_obj: Any) -> Dict[str, Any]:
+        if usage_obj is None:
+            return {}
+        prompt_details = getattr(usage_obj, "prompt_tokens_details", None)
+        completion_details = getattr(usage_obj, "completion_tokens_details", None)
+        raw_usage = None
+        if hasattr(usage_obj, "model_dump"):
+            try:
+                raw_usage = usage_obj.model_dump()
+            except Exception:
+                raw_usage = None
+        elif isinstance(usage_obj, dict):
+            raw_usage = dict(usage_obj)
+            prompt_details = raw_usage.get("prompt_tokens_details")
+            completion_details = raw_usage.get("completion_tokens_details")
+
+        def _get_int(obj: Any, key: str) -> int:
+            if obj is None:
+                return 0
+            val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+            return int(val or 0)
+
+        return {
+            "prompt_tokens": _get_int(usage_obj, "prompt_tokens"),
+            "completion_tokens": _get_int(usage_obj, "completion_tokens"),
+            "total_tokens": _get_int(usage_obj, "total_tokens"),
+            "cached_tokens": _get_int(prompt_details, "cached_tokens"),
+            "reasoning_tokens": _get_int(completion_details, "reasoning_tokens"),
+            "raw_usage": raw_usage,
+        }
+
+    @staticmethod
+    def _measure_messages(
+        request_messages: List[Dict[str, Any]], attached_images: List[str]
+    ) -> Dict[str, Any]:
+        def _text_len(content: Any) -> int:
+            if isinstance(content, str):
+                return len(content)
+            if isinstance(content, list):
+                total = 0
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        total += len(str(part.get("text") or ""))
+                return total
+            return len(str(content or ""))
+
+        def _last_text(content: Any) -> str:
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        return str(part.get("text") or "")
+            return ""
+
+        lengths = [_text_len(m.get("content")) for m in request_messages]
+        system_chars = lengths[0] if request_messages and request_messages[0].get("role") == "system" else 0
+        state_chars = lengths[-1] if request_messages else 0
+        start_hist = 1 if system_chars else 0
+        history_chars = sum(lengths[start_hist:-1]) if len(lengths) > start_hist + 1 else 0
+
+        state_key_chars: Dict[str, int] = {}
+        browser_state_key_chars: Dict[str, int] = {}
+        if request_messages:
+            last_txt = _last_text(request_messages[-1].get("content"))
+            if "\n\n[Vision Coordinate Guide]" in last_txt:
+                last_txt = last_txt.split("\n\n[Vision Coordinate Guide]", 1)[0]
+            try:
+                parsed = json.loads(last_txt)
+                if isinstance(parsed, dict):
+                    state_key_chars = {
+                        str(k): len(json.dumps(v, ensure_ascii=False, default=str))
+                        for k, v in parsed.items()
+                    }
+                    bs = parsed.get("browser_state")
+                    if isinstance(bs, dict):
+                        browser_state_key_chars = {
+                            str(k): len(json.dumps(v, ensure_ascii=False, default=str))
+                            for k, v in bs.items()
+                        }
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+        return {
+            "message_count": len(request_messages),
+            "system_chars": system_chars,
+            "history_chars": history_chars,
+            "state_chars": state_chars,
+            "prompt_chars": sum(lengths),
+            "attached_image_count": len(attached_images),
+            "attached_image_approx_bytes": sum(len(img) * 3 // 4 for img in attached_images),
+            "state_key_chars": state_key_chars,
+            "browser_state_key_chars": browser_state_key_chars,
+        }
+
     @classmethod
     def _call_with_meta(
         cls,
@@ -287,12 +383,12 @@ class LLMEngine:
             else messages
         )
         mod = _trace_mod()
-        if mod is not None:
-            clean_messages, attached_images = mod.sanitize_messages_for_trace(
-                request_messages
-            )
-        else:
-            clean_messages, attached_images = request_messages, []
+        clean_messages, attached_images = (
+            mod.sanitize_messages_for_trace(request_messages)
+            if mod is not None
+            else (request_messages, [])
+        )
+        msg_stats = cls._measure_messages(request_messages, attached_images)
         resolved_max_tokens = (
             max_tokens if max_tokens is not None else _default_max_tokens()
         )
@@ -328,12 +424,16 @@ class LLMEngine:
                         attached_images=attached_images,
                         temperature=kwargs["temperature"],
                         max_tokens=kwargs["max_tokens"],
+                        response_format=kwargs["response_format"],
+                        timeout_seconds=request_timeout,
+                        **msg_stats,
                     )
                     logger.debug(
-                        "Calling browser model={} attempt={} messages={}",
+                        "Calling browser model={} attempt={} messages={} prompt_chars={}",
                         model,
                         attempt + 1,
                         len(request_messages),
+                        msg_stats["prompt_chars"],
                     )
                     executor = ThreadPoolExecutor(max_workers=1)
                     future = executor.submit(litellm.completion, **kwargs)
@@ -347,15 +447,24 @@ class LLMEngine:
                         executor.shutdown(wait=False, cancel_futures=True)
                     choice = response.choices[0]
                     content = choice.message.content or ""
+                    reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
                     finish_reason = getattr(choice, "finish_reason", None)
+                    usage = cls._extract_usage(getattr(response, "usage", None))
                     _record_event(
                         "LLM",
                         "response_received",
                         model=model,
+                        response_model=getattr(response, "model", None),
+                        response_id=getattr(response, "id", None),
+                        system_fingerprint=getattr(response, "system_fingerprint", None),
                         attempt=attempt + 1,
                         duration_ms=round((time.monotonic() - started) * 1000.0, 2),
                         finish_reason=finish_reason,
                         raw=content or "{}",
+                        raw_chars=len(content),
+                        reasoning_content=reasoning_content or None,
+                        reasoning_chars=len(reasoning_content),
+                        usage=usage,
                     )
                     return (content or "{}"), finish_reason
                 except Exception as exc:
@@ -366,6 +475,9 @@ class LLMEngine:
                         model=model,
                         attempt=attempt + 1,
                         duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        timeout_seconds=request_timeout,
+                        prompt_chars=msg_stats["prompt_chars"],
+                        message_count=msg_stats["message_count"],
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )

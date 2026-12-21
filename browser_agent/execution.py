@@ -1,6 +1,8 @@
 import os
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
 
 from loguru import logger
 
@@ -19,6 +21,7 @@ from .models import (
     ScreenshotRef,
     ToolCall,
     ToolResult,
+    VerificationLevel,
 )
 from .observation import BrowserObservationManager
 from .planner import LocalPlanner
@@ -161,6 +164,37 @@ class BrowserExecutionController:
             logger.debug("Automatic screenshot skipped: {}", exc)
 
     @staticmethod
+    def _sync_browser_downloads(
+        state: BrowserAgentState, registry: Any
+    ) -> None:
+        get_dl = getattr(registry.session, "get_downloads", None)
+        if not callable(get_dl):
+            return
+        downloads = get_dl()
+        if not isinstance(downloads, (list, tuple)):
+            return
+        known_paths = set(str(p) for p in registry.runtime.artifacts)
+        for item in downloads:
+            p_str = str(item)
+            if p_str in known_paths:
+                continue
+            path = Path(p_str)
+            if not path.is_file():
+                continue
+            registry.runtime._register_artifact(path)
+            known_paths.add(p_str)
+            registry.runtime.remember_evidence(
+                "browser_download",
+                {
+                    "file_name": path.name,
+                    "path": str(path),
+                    "bytes": path.stat().st_size,
+                },
+                verification_level=VerificationLevel.OBSERVED,
+            )
+        state.artifact_paths = registry.runtime.artifacts[:]
+
+    @staticmethod
     def _compose_final_answer(completion: dict) -> str:
         answer = str(completion.get("answer") or "").strip()
         report_content = str(completion.get("report_content") or "").strip()
@@ -204,6 +238,8 @@ class BrowserExecutionController:
     ) -> None:
         loop_warnings = 0
         last_semantic_failed = False
+        prev_coord_click_fp: Optional[str] = None
+        prev_coord_click_tool: Optional[str] = None
         state.status = AgentStatus.EXECUTING
         record_event("STATE", "status_changed", step=0, status=state.status)
 
@@ -244,6 +280,25 @@ class BrowserExecutionController:
 
             state.current_observation = obs_manager.observe()
             registry.bind(state.current_observation)
+            BrowserExecutionController._sync_browser_downloads(state, registry)
+            if prev_coord_click_fp is not None:
+                if state.current_observation.page_fingerprint == prev_coord_click_fp:
+                    if prev_coord_click_tool == "right_click":
+                        message_manager.add(
+                            "user",
+                            "Note: previous right_click did not change the page. Native browser context menus "
+                            "('Save image as') cannot be seen or clicked by Playwright — use download_url, "
+                            "find_elements/evaluate, or DOM links instead.",
+                        )
+                    else:
+                        message_manager.add(
+                            "user",
+                            "Note: previous coordinate click did not visibly change the page state. "
+                            "Check for a blocking modal/overlay (try send_keys 'Escape') or use a DOM/JS tool instead of repeating the same click.",
+                        )
+                last_semantic_failed = False
+                prev_coord_click_fp = None
+                prev_coord_click_tool = None
             BrowserExecutionController._maybe_capture_screenshot(
                 obs_manager, registry, state, last_semantic_failed
             )
@@ -420,6 +475,7 @@ class BrowserExecutionController:
                     )
                     state.action_history.append(record)
                     state.total_actions += 1
+                    BrowserExecutionController._sync_browser_downloads(state, registry)
                     state.artifact_paths = registry.runtime.artifacts[:]
                     message_manager.record_tool_result(
                         tool_call.tool_name,
@@ -442,6 +498,12 @@ class BrowserExecutionController:
                         state.consecutive_failures += 1
                         if result.error:
                             state.errors.append(result.error)
+                            if "intercepts pointer events" in result.error.message:
+                                state.last_loop_warning = (
+                                    "A modal or overlay is intercepting pointer clicks. "
+                                    "Press Escape (send_keys 'Escape') or click its Close button before retrying underlying elements."
+                                )
+                                message_manager.add("user", state.last_loop_warning)
                         if (
                             state.consecutive_failures
                             > state.task.budget.max_consecutive_failures
@@ -451,7 +513,15 @@ class BrowserExecutionController:
                             )
                         break
 
-                    last_semantic_failed = False
+                    if (
+                        tool_call.tool_name in {"click", "double_click", "right_click"}
+                        and isinstance(result.output, dict)
+                        and result.output.get("visual_action")
+                    ):
+                        prev_coord_click_fp = state.current_observation.page_fingerprint
+                        prev_coord_click_tool = tool_call.tool_name
+                    else:
+                        last_semantic_failed = False
 
                     if tool_call.tool_name == "done":
                         try:
@@ -479,6 +549,7 @@ class BrowserExecutionController:
                                 registry.runtime.completion
                             )
                             state.verified_evidence = [reason]
+                            state.done_rejections = 0
                             state.status = AgentStatus.COMPLETED
                         elif not registry.runtime.completion["success"]:
                             state.status = AgentStatus.FAILED
@@ -486,15 +557,32 @@ class BrowserExecutionController:
                                 registry.runtime.completion
                             )
                         else:
-                            message_manager.add(
-                                "user", "Completion verification rejected: " + reason
-                            )
+                            state.done_rejections += 1
                             state.consecutive_failures += 1
-                            if (
+                            if state.done_rejections >= 4 or (
                                 state.consecutive_failures
                                 >= state.task.budget.max_consecutive_failures
                             ):
                                 state.status = AgentStatus.FAILED
+                                state.errors.append(
+                                    ExecutionError(
+                                        type=ErrorType.VALIDATION_ERROR,
+                                        message=f"Completion rejected {state.done_rejections} times: {reason}",
+                                        is_retriable=True,
+                                    )
+                                )
+                            elif state.done_rejections == 2:
+                                guidance = (
+                                    f"Completion verification rejected twice ({reason}). "
+                                    "Do NOT ping-pong switch_tab; use search_page(pattern=...) or "
+                                    "read_page_content(section=...) for missing details and pass full UUIDs from evidence_ids."
+                                )
+                                message_manager.add("user", guidance)
+                                RecoveryManager.attempt_recovery(state, guidance)
+                            else:
+                                message_manager.add(
+                                    "user", "Completion verification rejected: " + reason
+                                )
                         break
 
                     state.consecutive_failures = 0

@@ -289,6 +289,11 @@ BUILD_DOM_TREE_JS = """
         Boolean(document.querySelector('svg, img, video')) ||
         (bodyRect.width > 0 && bodyRect.height > 0 && Boolean((document.body?.innerText || '').trim()));
 
+    const modalEl = document.querySelector(
+        '[role="dialog"][aria-modal="true"], .ReactModal__Overlay, .ReactModalPortal [class*="modal" i]'
+    );
+    const hasBlockingOverlay = Boolean(modalEl && visible(modalEl));
+
     return {
         elements,
         page_text: pageText,
@@ -299,6 +304,7 @@ BUILD_DOM_TREE_JS = """
         included_interactive_elements: elements.length,
         observation_truncated: candidates.length > elements.length,
         ready_state: document.readyState,
+        has_blocking_overlay: hasBlockingOverlay,
         editor_signals: {
             canvas_count: canvases.length,
             large_canvas_count: largeCanvases.length,
@@ -682,4 +688,5 @@ class BrowserObservationManager:
             accessibility_summary=ax_summary,
             accessibility_nodes=accessibility_nodes,
             accessibility_truncated=ax_truncated,
+            has_blocking_overlay=bool(payload.get("has_blocking_overlay", False)),
         )

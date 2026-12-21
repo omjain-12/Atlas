@@ -196,6 +196,16 @@ class BrowserSessionManager:
             self._attach_page_listeners(page)
         return pages
 
+    def new_tab(self, url: str = "about:blank") -> Page:
+        if not self._context:
+            raise RuntimeError("Browser session context is not initialized.")
+        page = self._context.new_page()
+        self._active_page = page
+        self._attach_page_listeners(page)
+        if url and url != "about:blank":
+            page.goto(url, wait_until="domcontentloaded")
+        return page
+
     def navigate(self, url: str, new_tab: bool = False) -> Page:
         if new_tab:
             page = self._context.new_page()

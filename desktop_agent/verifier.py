@@ -77,7 +77,15 @@ class VerificationManager:
     @staticmethod
     def required_action_ids(state: DesktopAgentState):
         """Return evidence for explicit operations that a desktop snapshot cannot prove."""
-        request = " ".join((state.task.objective, *state.task.instructions)).lower()
+        own_instructions = [
+            str(item)
+            for item in state.task.instructions
+            if not str(item).lstrip().startswith(
+                ("Upstream task data:", "CORRECTION FROM PREVIOUS ATTEMPT:")
+            )
+        ]
+        own_objective = state.task.objective.lower()
+        request = " ".join((state.task.objective, *own_instructions)).lower()
         successful = [
             record for record in state.action_history if record.tool_result.success
         ]
@@ -101,10 +109,40 @@ class VerificationManager:
             if len(inputs) < 2 and not any(r.tool_call.tool_name == "run_powershell" for r in inputs):
                 return set()
             return {r.tool_call.call_id for r in inputs}
-        if re.search(r"\bwrite\b|\btype\s+(?!of\b)", request):
+        if re.search(r"\btype\s+(?!of\b)", request):
             return {r.tool_call.call_id for r in successful if r.tool_call.tool_name in {
                 "keyboard_type", "type_in_element",
             }}
+        if re.search(r"\bwrite\b", request):
+            if re.search(r"\b(verify|read|check|confirm|inspect)\b", own_objective) and not re.search(
+                r"\b(write|create|save|append|put|type|notepad)\b", own_objective
+            ):
+                return {
+                    r.tool_call.call_id
+                    for r in successful
+                    if r.tool_call.tool_name in {"read_file", "run_powershell"}
+                }
+            requires_gui = state.task.context.get("requires_gui") if isinstance(state.task.context, dict) else None
+            explicit_no_gui = (
+                requires_gui is False
+                or bool(re.search(
+                    r"\b(?:do not use|do not open|don't use|don't open|never use|avoid|without)\s+(?:gui|notepad)\b|requires_gui\s*=\s*false",
+                    request,
+                ))
+            )
+            wants_gui_typing = (
+                not explicit_no_gui
+                and bool(re.search(
+                    r"\b(?:open|use|in|into|using)\s+(?:the\s+|a\s+)?(?:\w+\s+){0,2}(?:notepad|word|wordpad|excel|editor|document|window|box|field|input)\b",
+                    request,
+                ))
+            )
+            allowed = (
+                {"keyboard_type", "type_in_element"}
+                if wants_gui_typing
+                else {"write_file", "run_powershell", "keyboard_type", "type_in_element"}
+            )
+            return {r.tool_call.call_id for r in successful if r.tool_call.tool_name in allowed}
         if re.search(r"\bwait\b|\bmonitor\b", request):
             return {r.tool_call.call_id for r in state.action_history if r.tool_call.tool_name in {
                 "wait_until", "wait_for_time",
@@ -142,6 +180,9 @@ Judge independently of the proposed answer. For a required workflow, verify each
 action's target and ordering from the ledger as well as the final result. A matching
 final state does not prove intermediate actions. Input-call success alone does not
 prove the intended result was produced in the requested application.
+For GUI Calculator or arithmetic tasks, compare every operand digit and operator in
+observed UI controls (e.g., CalculatorExpression) verbatim against the objective and
+verify the numeric result independently (reject dropped digits like '6000 + 36=' for '+ 360' or wrong totals).
 Reuse sufficient supplied evidence; do not demand a separate check for every step
 or proof that the chosen route used the absolute minimum calls. When rejecting,
 name the specific unmet requirement and smallest missing evidence.
@@ -193,7 +234,19 @@ Otherwise return {{"milestone_satisfied":false,"evidence":"what still needs chec
         }
         if verified:
             if not set(decision.action_ids) <= valid_ids or not set(decision.observation_ids) <= observation_ids:
-                rejection = "Cite only successful or conclusive tool IDs and observation IDs from the supplied records."
+                bad_actions = sorted(set(decision.action_ids) - valid_ids)
+                bad_obs = sorted(set(decision.observation_ids) - observation_ids)
+                details = []
+                if bad_actions:
+                    details.append(f"rejected action_ids (failed/unknown): {bad_actions}")
+                if bad_obs:
+                    details.append(f"rejected observation_ids (unknown): {bad_obs}")
+                rejection = (
+                    "Cite only successful or conclusive tool IDs and observation IDs from the supplied records."
+                    + (f" ({'; '.join(details)})." if details else "")
+                    + " Run a verification or idempotent command (e.g. Test-Path, Get-Item, or New-Item -Force) "
+                    + "to get a fresh successful tool call_id before calling TASK_COMPLETE."
+                )
             elif (required := VerificationManager.required_action_ids(state)) is not None and not (
                 required and set(decision.action_ids) & required
             ):

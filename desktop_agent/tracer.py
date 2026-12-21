@@ -28,10 +28,20 @@ def _is_enabled() -> bool:
     return value not in {"0", "false", "no", "off"}
 
 
+_TOKEN_USAGE_KEYS = {
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+}
+
+
 def _safe_value(value: Any, key: Optional[str] = None) -> Any:
     """Convert application values into JSON-safe data without leaking secrets."""
-    if key and any(
-        marker in key.lower()
+    lowered = key.lower() if key else ""
+    if key and lowered not in _TOKEN_USAGE_KEYS and any(
+        marker in lowered
         for marker in ("api_key", "authorization", "password", "secret", "token")
     ):
         return "<redacted>"

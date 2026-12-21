@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 import subprocess
 import psutil
 import re
@@ -94,12 +96,32 @@ class SystemTools:
                 execution_method="powershell",
             )
 
+    @staticmethod
+    def _resolve_user_path(path: str) -> str:
+        """Expand Windows env vars (%VAR%, $env:VAR), $HOME, and ~ for file tools."""
+        if not isinstance(path, str) or not path:
+            return path
+        resolved = path
+        if "$HOME" in resolved:
+            resolved = resolved.replace("$HOME", str(Path.home()))
+        # Case-insensitive lookup for PowerShell-style $env:VAR or ${env:VAR}
+        env_ci = {k.upper(): v for k, v in os.environ.items()}
+        resolved = re.sub(
+            r"\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?",
+            lambda m: env_ci.get(m.group(1).upper(), m.group(0)),
+            resolved,
+            flags=re.IGNORECASE,
+        )
+        resolved = os.path.expandvars(os.path.expanduser(resolved))
+        return resolved
+
     def read_file(self, path: str, offset: int = 0, limit: int = -1) -> str:
         """Read UTF-8 text from a zero-based character offset. Limit -1 reads to EOF."""
         try:
             if offset < 0 or limit < -1:
                 raise ValueError("Invalid offset or limit")
-            with open(path, "r", encoding="utf-8") as f:
+            resolved_path = self._resolve_user_path(path)
+            with open(resolved_path, "r", encoding="utf-8") as f:
                 if offset:
                     f.read(offset)
                 return f.read(limit)
@@ -109,7 +131,9 @@ class SystemTools:
     def write_file(self, path: str, content: str) -> bool:
         """Write UTF-8 text, creating the file or replacing all existing contents."""
         try:
-            with open(path, "w", encoding="utf-8") as f:
+            resolved_path = self._resolve_user_path(path)
+            Path(resolved_path).parent.mkdir(parents=True, exist_ok=True)
+            with open(resolved_path, "w", encoding="utf-8") as f:
                 f.write(content)
             return True
         except Exception as e:

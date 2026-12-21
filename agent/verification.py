@@ -9,6 +9,7 @@ from .planner import MainPlanner
 from .tracer import record_event
 
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+?\.[A-Za-z0-9]{1,8}")
+_TEXT_VERIFY_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".log"}
 
 
 class MainVerifier:
@@ -106,7 +107,12 @@ class MainVerifier:
                 p = Path(raw_path)
                 if p.is_file():
                     size = p.stat().st_size
-                    results[alias] = {"path": str(p), "exists": True, "bytes": size}
+                    entry_info: Dict[str, Any] = {"path": str(p), "exists": True, "bytes": size}
+                    if p.suffix.lower() in _TEXT_VERIFY_EXTENSIONS and 0 < size <= 32768:
+                        entry_info["content_preview"] = p.read_text(
+                            encoding="utf-8", errors="replace"
+                        )[:2500]
+                    results[alias] = entry_info
                     if alias.startswith("detected:") and size > 0:
                         state.artifact_registry.setdefault(alias.replace("detected:", "file:"), str(p))
                 else:

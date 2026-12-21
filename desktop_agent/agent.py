@@ -8,6 +8,7 @@ from .models import (
     DesktopTask,
     DesktopTaskResult,
     ExecutionMetadata,
+    ObservationScope,
     TaskBudget,
     TaskStatus,
 )
@@ -91,9 +92,15 @@ class TaskManager:
                 )
 
                 observation_manager = ObservationManager()
-                state.current_observation = observation_manager.acquire()
+                req_scope = observation_manager.determine_required_scope(state)
+                state.current_observation = (
+                    observation_manager.acquire()
+                    if req_scope == ObservationScope.UI_TREE
+                    else observation_manager.acquire(req_scope)
+                )
                 state.initial_observation = state.current_observation
-                MilestoneEvaluator.scan_and_skip_satisfied_milestones(state)
+                if req_scope != ObservationScope.WINDOW_LIST:
+                    MilestoneEvaluator.scan_and_skip_satisfied_milestones(state)
                 recorder.emit(
                     "OBSERVATION",
                     "initial_environment_scan_completed",

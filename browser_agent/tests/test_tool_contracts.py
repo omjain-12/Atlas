@@ -82,8 +82,7 @@ def test_content_pagination_is_lossless(registry):
 
 
 def test_prompt_budget_terminates_and_preserves_json(registry):
-    state = BrowserAgentState(task=BrowserTask(objective="Inspect the page"))
-    registry.describe = lambda: [{"name": "big", "description": "x" * 81000}]
+    state = BrowserAgentState(task=BrowserTask(objective="x" * 81000))
     with pytest.raises(ValueError):
         ContextManager.build(state, registry)
 

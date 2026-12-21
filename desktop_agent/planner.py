@@ -25,11 +25,12 @@ class LocalPlanner:
 Expected outcome: {task.expected_outcome}
 Constraints: {task.constraints}
 Instructions: {task.instructions}
-Use one milestone for a simple task. Add only meaningful intermediate outcomes.
+Use one milestone for a simple or single-script PowerShell/filesystem task (do NOT split create + write + verify into extra milestones). Add only meaningful intermediate outcomes.
 Return at most seven milestones. Plan results, not individual clicks or tool calls.
 Do not add default operating guidance as milestones or invent application workflows
 when the task leaves the method open. Keep required ordering in the completion conditions.
 Set requires_action=true for explicit actions such as typing, calculating,
+creating/modifying/verifying files or folders, running PowerShell commands,
 inspecting processes or monitoring an interval. Existing state cannot prove those
 actions occurred in this run. Use false for observation and desired-state goals.
 Desktop observation already inspects active and open windows, so reporting those

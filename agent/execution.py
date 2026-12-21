@@ -1,5 +1,6 @@
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+import contextvars
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
@@ -80,8 +81,11 @@ class MainExecutionController:
                     state.errors.append("MainAgent exceeded maximum orchestration iterations.")
                     break
 
-                elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
-                if elapsed > state.max_time_seconds:
+                elapsed = state.active_elapsed_seconds()
+                effective_max_time = MainExecutionController._effective_max_time_seconds(
+                    state, in_flight
+                )
+                if elapsed > effective_max_time:
                     MainExecutionController._drain_futures(in_flight, state, state_lock)
                     state.status = AgentStatus.FAILED
                     state.errors.append("MainAgent exceeded time budget.")
@@ -145,6 +149,16 @@ class MainExecutionController:
 
                     dispatched_any = False
                     for step in ready_steps:
+                        effective_max_time = MainExecutionController._effective_max_time_seconds(
+                            state, in_flight
+                        )
+                        remaining_time = effective_max_time - state.active_elapsed_seconds()
+                        min_step_margin = 5 if effective_max_time > float(state.max_time_seconds) else 20
+                        if remaining_time < min_step_margin:
+                            MainExecutionController._drain_futures(in_flight, state, state_lock)
+                            state.status = AgentStatus.FAILED
+                            state.errors.append("MainAgent exceeded time budget.")
+                            break
                         if not MainExecutionController._can_acquire_locks(step, state):
                             continue
                         MainExecutionController._acquire_locks(step, state)
@@ -184,7 +198,9 @@ class MainExecutionController:
                             },
                             worker_kwargs=prepared_kwargs,
                         )
+                        ctx = contextvars.copy_context()
                         future = pool.submit(
+                            ctx.run,
                             MainExecutionController._dispatch_step,
                             step,
                             description,
@@ -195,6 +211,9 @@ class MainExecutionController:
                         )
                         in_flight[future] = step
                         dispatched_any = True
+
+                    if state.status != AgentStatus.DELEGATING:
+                        continue
 
                     if in_flight:
                         done_futures, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
@@ -227,6 +246,8 @@ class MainExecutionController:
                     MainExecutionController._handle_error_recovery(state)
 
                 elif state.status == AgentStatus.WAITING_FOR_HUMAN:
+                    if state.pending_human_request is not None and state.human_wait_started_at is None:
+                        state.human_wait_started_at = datetime.now(timezone.utc)
                     if human_handler is None or state.pending_human_request is None:
                         break
                     MainExecutionController._resolve_human_inline(state, human_handler)
@@ -267,6 +288,23 @@ class MainExecutionController:
                 MainExecutionController._release_locks(step, state)
                 report = fut.result()
                 MainExecutionController._evaluate_result(step, report, state)
+
+    @staticmethod
+    def _effective_max_time_seconds(
+        state: AgentState, in_flight: Dict[Future, TaskStep]
+    ) -> float:
+        """Grant +90s finish grace when only fast non-GUI local synthesis/save steps remain."""
+        has_completed = any(s.status == TaskStepStatus.COMPLETED for s in state.plan)
+        if not has_completed or in_flight:
+            return float(state.max_time_seconds)
+        remaining = [s for s in state.plan if s.status == TaskStepStatus.PENDING]
+        if all(
+            s.agent_type == AgentType.MAIN
+            or (s.agent_type == AgentType.DESKTOP and not s.requires_gui)
+            for s in remaining
+        ):
+            return float(state.max_time_seconds) + 90.0
+        return float(state.max_time_seconds)
 
     @staticmethod
     def _can_acquire_locks(step: TaskStep, state: AgentState) -> bool:
@@ -394,6 +432,14 @@ class MainExecutionController:
 
         content = str(response.data.get("content") or "").strip()
         summary = str(response.data.get("summary") or content[:500]).strip()
+        if content.upper().startswith("INSUFFICIENT_UPSTREAM_DATA:"):
+            return WorkerReport(
+                status="FAILED",
+                objective_achieved=False,
+                summary=content,
+                errors=[content],
+                retriable=True,
+            )
         artifacts: Dict[str, str] = {}
         deliverables: Dict[str, str] = {}
         if content:
@@ -704,6 +750,14 @@ class MainExecutionController:
 
     @staticmethod
     def apply_human_decision(state: AgentState, decision: HumanDecision) -> None:
+        if state.human_wait_started_at is not None:
+            waited = max(
+                0.0,
+                (datetime.now(timezone.utc) - state.human_wait_started_at).total_seconds(),
+            )
+            state.human_wait_seconds += waited
+            state.human_wait_started_at = None
+
         request = state.pending_human_request
         state.human_history.append(
             {
