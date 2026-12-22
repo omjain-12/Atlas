@@ -52,7 +52,14 @@ class MainPlanner:
             record_event("PLANNING", "clarification_requested", question=question)
             return []
 
-        steps = MainPlanner._parse_steps(response.data)
+        validation_errors: List[str] = []
+        steps = MainPlanner._parse_steps(response.data, validation_errors=validation_errors)
+        validation_errors.extend(MainPlanner.validate_plan(steps))
+        if validation_errors:
+            error = "Invalid execution plan: " + "; ".join(dict.fromkeys(validation_errors))
+            state.errors.append(error)
+            record_event("PLANNING", "plan_rejected", errors=list(dict.fromkeys(validation_errors)))
+            return []
         record_event("PLANNING", "plan_created", steps=steps)
         return steps
 
@@ -74,11 +81,17 @@ class MainPlanner:
             state.errors.append(err)
             return preserved
 
+        validation_errors: List[str] = []
         new_steps = MainPlanner._parse_steps(
             response.data,
             reserved_ids={s.id for s in preserved},
             valid_external_ids={s.id for s in preserved},
+            validation_errors=validation_errors,
         )
+        validation_errors.extend(MainPlanner.validate_plan(preserved + new_steps))
+        if validation_errors:
+            record_event("PLANNING", "continuation_rejected", errors=list(dict.fromkeys(validation_errors)))
+            return []
         record_event("PLANNING", "continuation_planned", new_steps=new_steps)
         return preserved + new_steps
 
@@ -104,11 +117,17 @@ class MainPlanner:
             record_event("PLANNING", "replan_failed", reason=reason, error=response.reason)
             return None
 
+        validation_errors: List[str] = []
         new_steps = MainPlanner._parse_steps(
             response.data,
             reserved_ids={s.id for s in preserved},
             valid_external_ids={s.id for s in preserved},
+            validation_errors=validation_errors,
         )
+        validation_errors.extend(MainPlanner.validate_plan(preserved + new_steps))
+        if validation_errors:
+            record_event("PLANNING", "replan_rejected", reason=reason, errors=list(dict.fromkeys(validation_errors)))
+            return None
         if not new_steps:
             return None
         record_event("PLANNING", "replanned", reason=reason, new_steps=new_steps)
@@ -125,6 +144,46 @@ class MainPlanner:
             if step.status == TaskStepStatus.PENDING
             and all(dep in completed_ids for dep in step.dependencies)
         ]
+
+    @staticmethod
+    def validate_plan(steps: List[TaskStep]) -> List[str]:
+        """Return graph errors without mutating or dispatching the plan."""
+        errors: List[str] = []
+        ids = [step.id for step in steps]
+        seen: Set[str] = set()
+        for step in steps:
+            if not step.id:
+                errors.append("step has an empty ID")
+            elif step.id in seen:
+                errors.append(f"duplicate step ID: {step.id}")
+            seen.add(step.id)
+            if not isinstance(step.agent_type, AgentType):
+                errors.append(f"unknown agent for step {step.id}: {step.agent_type}")
+            for dependency in step.dependencies:
+                if dependency == step.id:
+                    errors.append(f"step {step.id} depends on itself")
+                elif dependency not in ids:
+                    errors.append(f"step {step.id} references unknown dependency: {dependency}")
+
+        adjacency = {step.id: [dep for dep in step.dependencies if dep in seen] for step in steps}
+        visiting: Set[str] = set()
+        visited: Set[str] = set()
+
+        def visit(step_id: str) -> None:
+            if step_id in visiting:
+                errors.append(f"dependency cycle includes step: {step_id}")
+                return
+            if step_id in visited:
+                return
+            visiting.add(step_id)
+            for dependency in adjacency.get(step_id, []):
+                visit(dependency)
+            visiting.remove(step_id)
+            visited.add(step_id)
+
+        for step_id in adjacency:
+            visit(step_id)
+        return list(dict.fromkeys(errors))
 
     @staticmethod
     def all_steps_terminal(state: AgentState) -> bool:
@@ -167,6 +226,7 @@ class MainPlanner:
         data: dict,
         reserved_ids: Optional[Set[str]] = None,
         valid_external_ids: Optional[Set[str]] = None,
+        validation_errors: Optional[List[str]] = None,
     ) -> List[TaskStep]:
         raw_steps = data.get("steps")
         if not isinstance(raw_steps, list):
@@ -185,9 +245,15 @@ class MainPlanner:
                 continue
 
             raw_agent = str(raw.get("agent_type", "BROWSER")).upper()
-            agent_type = AgentType(raw_agent) if raw_agent in AgentType.__members__ else AgentType.BROWSER
+            if raw_agent not in AgentType.__members__:
+                if validation_errors is not None:
+                    validation_errors.append(f"unknown agent type for step {idx}: {raw_agent}")
+                continue
+            agent_type = AgentType(raw_agent)
 
             raw_id = str(raw.get("id") or raw.get("step_id") or "").strip()
+            if raw_id and raw_id in used_ids and validation_errors is not None:
+                validation_errors.append(f"duplicate step ID: {raw_id}")
             step_id = raw_id or f"s{idx}"
             suffix = len(used_ids) + 1
             while not step_id or step_id in used_ids:
@@ -226,6 +292,8 @@ class MainPlanner:
                 if resolved in known_ids and resolved != step.id and resolved not in seen:
                     seen.add(resolved)
                     clean_deps.append(resolved)
+                elif validation_errors is not None:
+                    validation_errors.append(f"step {step.id} references unknown dependency: {dep}")
             step.dependencies = clean_deps
             parsed.append(step)
         return parsed

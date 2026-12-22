@@ -106,7 +106,13 @@ class MainExecutionController:
 
                 elif state.status == AgentStatus.PLANNING:
                     if state.plan:
-                        state.status = AgentStatus.DELEGATING
+                        plan_errors = MainPlanner.validate_plan(state.plan)
+                        if plan_errors:
+                            state.errors.append("Invalid execution plan: " + "; ".join(plan_errors))
+                            record_event("PLANNING", "plan_rejected", errors=plan_errors)
+                            state.status = AgentStatus.FAILED
+                        else:
+                            state.status = AgentStatus.DELEGATING
                     else:
                         state.plan = MainPlanner.create_plan(state)
                         if state.pending_human_request is not None:
