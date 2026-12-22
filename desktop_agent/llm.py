@@ -16,6 +16,26 @@ from .prompts import SYSTEM_PROMPT
 load_dotenv()
 
 
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_CODE_MAX_TOKENS = 12288
+
+
+def get_max_tokens() -> int:
+    try:
+        return max(int(os.environ.get("DESKTOP_LLM_MAX_TOKENS", str(DEFAULT_MAX_TOKENS))), 256)
+    except ValueError:
+        return DEFAULT_MAX_TOKENS
+
+
+def get_code_max_tokens() -> int:
+    base = get_max_tokens()
+    try:
+        configured = int(os.environ.get("DESKTOP_LLM_CODE_MAX_TOKENS", str(DEFAULT_CODE_MAX_TOKENS)))
+        return max(configured, base)
+    except ValueError:
+        return max(DEFAULT_CODE_MAX_TOKENS, base)
+
+
 class LLMResponseType(str, Enum):
     TOOL_CALL = "TOOL_CALL"
     TOOL_SEQUENCE = "TOOL_SEQUENCE"
@@ -37,6 +57,8 @@ class LLMResponse(BaseModel):
     evidence: Optional[str] = None
     answer: Optional[str] = None
     reason: Optional[str] = None
+    finish_reason: Optional[str] = None
+    truncated: bool = False
 
 
 class LLMEngine:
@@ -57,13 +79,24 @@ class LLMEngine:
         context: str,
         image_path: Optional[str] = None,
         timeout: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> LLMResponse:
         try:
-            if image_path:
-                raw = cls.call(context, image_path, timeout=timeout) if timeout else cls.call(context, image_path)
+            call_func = getattr(cls.call, "__func__", cls.call)
+            if call_func is _DEFAULT_CALL_FUNC:
+                raw, finish_reason = cls._call_with_meta(
+                    context,
+                    image_path=image_path,
+                    timeout=timeout,
+                    max_tokens=max_tokens,
+                )
             else:
-                raw = cls.call(context, timeout=timeout) if timeout else cls.call(context)
-            response = cls.parse_response(raw)
+                finish_reason = None
+                if image_path:
+                    raw = cls.call(context, image_path, timeout=timeout) if timeout else cls.call(context, image_path)
+                else:
+                    raw = cls.call(context, timeout=timeout) if timeout else cls.call(context)
+            response = cls.parse_response(raw, finish_reason=finish_reason)
             record_event(
                 "LLM",
                 "decision_parsed",
@@ -72,6 +105,8 @@ class LLMEngine:
                 tool_call=response.tool_call,
                 evidence=response.evidence,
                 reason=response.reason,
+                finish_reason=response.finish_reason,
+                truncated=response.truncated,
             )
             return response
         except Exception as e:
@@ -83,8 +118,36 @@ class LLMEngine:
             )
             return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=str(e), reason=str(e))
 
+    @staticmethod
+    def _looks_truncated_json(raw: str, error: Exception) -> bool:
+        if not isinstance(error, json.JSONDecodeError):
+            return False
+        msg = (error.msg or "").lower()
+        stripped = (raw or "").rstrip()
+        if not stripped:
+            return False
+        if "unterminated string" in msg:
+            return True
+        if error.pos >= max(0, len(stripped) - 8) and (
+            "expecting" in msg or "unterminated" in msg or "end of" in msg
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_max_tokens_error(error: Exception) -> bool:
+        msg = str(error).lower()
+        mentions_cap = any(
+            token in msg for token in ("max_tokens", "max_completion_tokens", "output tokens")
+        )
+        mentions_limit = any(
+            token in msg for token in ("range", "limit", "exceed", "maximum", "invalid", "too large")
+        )
+        return mentions_cap and mentions_limit
+
     @classmethod
-    def parse_response(cls, raw: str) -> LLMResponse:
+    def parse_response(cls, raw: str, finish_reason: Optional[str] = None) -> LLMResponse:
+        truncated_by_api = finish_reason == "length"
         try:
             data = json.loads(raw)
             if not isinstance(data, dict):
@@ -99,6 +162,8 @@ class LLMEngine:
                     type=LLMResponseType.TOOL_CALL,
                     tool_call=ToolCall(**data["tool_call"]),
                     intent=data.get("intent", ""),
+                    finish_reason=finish_reason,
+                    truncated=truncated_by_api,
                 )
             elif "tool_calls" in data:
                 if not isinstance(data["tool_calls"], list) or not data["tool_calls"]:
@@ -109,17 +174,23 @@ class LLMEngine:
                     type=LLMResponseType.TOOL_SEQUENCE,
                     tool_calls=[ToolCall(**call) for call in data["tool_calls"]],
                     intent=data.get("intent", ""),
+                    finish_reason=finish_reason,
+                    truncated=truncated_by_api,
                 )
             elif data.get("milestone_satisfied") is True:
                 return LLMResponse(
                     type=LLMResponseType.MILESTONE_SATISFIED,
                     evidence=data.get("evidence", ""),
+                    finish_reason=finish_reason,
+                    truncated=truncated_by_api,
                 )
             elif "milestone_satisfied" in data:
                 return LLMResponse(
                     type=LLMResponseType.MILESTONE_NOT_SATISFIED,
                     raw=raw,
                     evidence=data.get("evidence", ""),
+                    finish_reason=finish_reason,
+                    truncated=truncated_by_api,
                 )
             elif data.get("task_complete") is True:
                 return LLMResponse(
@@ -128,10 +199,15 @@ class LLMEngine:
                     observation_ids=data.get("observation_ids", []),
                     answer=data.get("answer", ""),
                     evidence=data.get("evidence", ""),
+                    finish_reason=finish_reason,
+                    truncated=truncated_by_api,
                 )
             elif data.get("needs_human") is True:
                 return LLMResponse(
-                    type=LLMResponseType.NEEDS_HUMAN, reason=data.get("reason", "")
+                    type=LLMResponseType.NEEDS_HUMAN,
+                    reason=data.get("reason", ""),
+                    finish_reason=finish_reason,
+                    truncated=truncated_by_api,
                 )
             else:
                 raise ValueError("Response has no supported decision")
@@ -142,7 +218,14 @@ class LLMEngine:
                     f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
                     for item in error.errors()
                 )
-            return LLMResponse(type=LLMResponseType.PARSE_ERROR, raw=raw, reason=reason)
+            is_truncated = truncated_by_api or cls._looks_truncated_json(raw, error)
+            return LLMResponse(
+                type=LLMResponseType.PARSE_ERROR,
+                raw=raw,
+                reason=reason,
+                finish_reason=finish_reason,
+                truncated=is_truncated,
+            )
 
     @staticmethod
     def _extract_usage(response: Any) -> tuple[Dict[str, int], Optional[Dict[str, Any]]]:
@@ -170,7 +253,24 @@ class LLMEngine:
         prompt: str,
         image_path: Optional[str] = None,
         timeout: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> str:
+        raw, _ = cls._call_with_meta(
+            prompt,
+            image_path=image_path,
+            timeout=timeout,
+            max_tokens=max_tokens,
+        )
+        return raw
+
+    @classmethod
+    def _call_with_meta(
+        cls,
+        prompt: str,
+        image_path: Optional[str] = None,
+        timeout: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> tuple[str, Optional[str]]:
         model_name = (
             os.environ.get("DESKTOP_EXECUTION_MODELS")
             or os.environ.get("EXECUTION_MODELS_FULL")
@@ -178,10 +278,9 @@ class LLMEngine:
         ).split(",")[0].strip()
         if model_name.startswith("openai/"):
             model_name = model_name[7:]
-        try:
-            max_tokens = max(int(os.environ.get("DESKTOP_LLM_MAX_TOKENS", "2048")), 256)
-        except ValueError:
-            max_tokens = 2048
+        resolved_max_tokens = (
+            max(int(max_tokens), 256) if max_tokens is not None else get_max_tokens()
+        )
         content = prompt
         if image_path:
             model_name = os.environ.get("DESKTOP_AGENT_VISION_MODEL", "")
@@ -197,6 +296,7 @@ class LLMEngine:
         record_event(
             "LLM", "request_started", model=model_name, system_prompt=SYSTEM_PROMPT,
             prompt=prompt, image_path=image_path,
+            max_tokens=resolved_max_tokens,
             system_chars=len(SYSTEM_PROMPT),
             prompt_chars=len(prompt),
             total_prompt_chars=len(SYSTEM_PROMPT) + len(prompt),
@@ -209,14 +309,32 @@ class LLMEngine:
                     {"role": "user", "content": content},
                 ],
                 "temperature": 0.0,
-                "max_tokens": max_tokens,
+                "max_tokens": resolved_max_tokens,
                 "response_format": {"type": "json_object"},
             }
             if timeout:
                 request["timeout"] = timeout
-            response = cls.get_client().chat.completions.create(**request)
+            try:
+                response = cls.get_client().chat.completions.create(**request)
+            except Exception as cap_error:
+                if cls._is_max_tokens_error(cap_error) and resolved_max_tokens > DEFAULT_MAX_TOKENS:
+                    fallback_tokens = 8192 if resolved_max_tokens > 8192 else DEFAULT_MAX_TOKENS
+                    record_event(
+                        "LLM",
+                        "max_tokens_fallback",
+                        model=model_name,
+                        requested_max_tokens=resolved_max_tokens,
+                        fallback_max_tokens=fallback_tokens,
+                        error=str(cap_error),
+                    )
+                    request["max_tokens"] = fallback_tokens
+                    resolved_max_tokens = fallback_tokens
+                    response = cls.get_client().chat.completions.create(**request)
+                else:
+                    raise
             choice = response.choices[0]
             raw = choice.message.content
+            finish_reason = getattr(choice, "finish_reason", None)
             reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
             usage, raw_usage = cls._extract_usage(response)
             record_event(
@@ -226,7 +344,8 @@ class LLMEngine:
                 response_model=getattr(response, "model", None),
                 response_id=getattr(response, "id", None),
                 duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-                finish_reason=getattr(choice, "finish_reason", None),
+                max_tokens=resolved_max_tokens,
+                finish_reason=finish_reason,
                 usage=usage,
                 raw_usage=raw_usage,
                 raw=raw,
@@ -234,7 +353,7 @@ class LLMEngine:
                 reasoning_content=reasoning_content or None,
                 reasoning_chars=len(reasoning_content),
             )
-            return raw
+            return raw, finish_reason
         except Exception as error:
             record_event(
                 "LLM",
@@ -245,3 +364,6 @@ class LLMEngine:
                 error=str(error),
             )
             raise
+
+
+_DEFAULT_CALL_FUNC = LLMEngine.call.__func__

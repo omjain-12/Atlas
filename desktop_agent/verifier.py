@@ -113,9 +113,9 @@ class VerificationManager:
             return {r.tool_call.call_id for r in successful if r.tool_call.tool_name in {
                 "keyboard_type", "type_in_element",
             }}
-        if re.search(r"\bwrite\b", request):
+        if re.search(r"\b(?:write|create|save|generate|export|build)\b", request):
             if re.search(r"\b(verify|read|check|confirm|inspect)\b", own_objective) and not re.search(
-                r"\b(write|create|save|append|put|type|notepad)\b", own_objective
+                r"\b(write|create|save|generate|export|build|append|put|type|notepad)\b", own_objective
             ):
                 return {
                     r.tool_call.call_id
@@ -123,10 +123,20 @@ class VerificationManager:
                     if r.tool_call.tool_name in {"read_file", "run_powershell"}
                 }
             requires_gui = state.task.context.get("requires_gui") if isinstance(state.task.context, dict) else None
+            programmatic_office_goal = bool(
+                re.search(
+                    r"\.(?:xlsx|xls|csv|pdf)\b|\b(?:excel\s+workbook|spreadsheet\s+workbook|pdf\s+(?:version|file|document|report|itinerary))\b",
+                    own_objective,
+                )
+            ) and not re.search(
+                r"\b(?:open\s+(?:microsoft\s+)?excel|inside\s+(?:microsoft\s+)?excel|type\s+into\s+excel|in\s+the\s+open\s+excel)\b",
+                own_objective,
+            )
             explicit_no_gui = (
                 requires_gui is False
+                or programmatic_office_goal
                 or bool(re.search(
-                    r"\b(?:do not use|do not open|don't use|don't open|never use|avoid|without)\s+(?:gui|notepad)\b|requires_gui\s*=\s*false",
+                    r"\b(?:do not use|do not open|don't use|don't open|never use|avoid|without)\s+(?:gui|notepad|excel)\b|requires_gui\s*=\s*false",
                     request,
                 ))
             )
@@ -137,10 +147,19 @@ class VerificationManager:
                     request,
                 ))
             )
+            if not wants_gui_typing and not re.search(r"\bwrite\b", request) and not programmatic_office_goal:
+                return None
             allowed = (
                 {"keyboard_type", "type_in_element"}
                 if wants_gui_typing
-                else {"write_file", "run_powershell", "keyboard_type", "type_in_element"}
+                else {
+                    "write_file",
+                    "run_powershell",
+                    "create_excel_workbook",
+                    "create_pdf_from_html",
+                    "keyboard_type",
+                    "type_in_element",
+                }
             )
             return {r.tool_call.call_id for r in successful if r.tool_call.tool_name in allowed}
         if re.search(r"\bwait\b|\bmonitor\b", request):
@@ -183,6 +202,7 @@ prove the intended result was produced in the requested application.
 For GUI Calculator or arithmetic tasks, compare every operand digit and operator in
 observed UI controls (e.g., CalculatorExpression) verbatim against the objective and
 verify the numeric result independently (reject dropped digits like '6000 + 36=' for '+ 360' or wrong totals).
+For Excel (.xlsx) or PDF (.pdf) deliverables, verify non-empty valid output from create_excel_workbook, create_pdf_from_html, or a generation script (never accept 0-byte New-Item files).
 Reuse sufficient supplied evidence; do not demand a separate check for every step
 or proof that the chosen route used the absolute minimum calls. When rejecting,
 name the specific unmet requirement and smallest missing evidence.

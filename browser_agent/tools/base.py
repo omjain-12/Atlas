@@ -663,7 +663,14 @@ class ToolRuntime:
                 or y is None
                 or not (0 <= x < current["width"] and 0 <= y < current["height"])
             ):
-                raise ValueError("Coordinates must be inside the screenshot viewport.")
+                width = current["width"]
+                height = current["height"]
+                raise ValueError(
+                    f"Coordinates ({x}, {y}) are outside the viewport ({width}x{height}). "
+                    f"Pass CSS pixels in x=0..{width - 1}, y=0..{height - 1}, "
+                    "set normalized=true for 0..1000 coordinates, "
+                    "or use element_ref+observation_id instead."
+                )
         return shot, current
 
     def resolve_coordinates(
@@ -681,7 +688,9 @@ class ToolRuntime:
             return int(round(x)), int(round(y))
         _, current = self.validate_screenshot(screenshot_id)
         if not (0 <= x <= 1000 and 0 <= y <= 1000):
-            raise ValueError("Normalized coordinates must be between 0 and 1000.")
+            raise ValueError(
+                f"Normalized coordinates ({x}, {y}) must be between 0 and 1000."
+            )
         width = max(int(current["width"]), 1)
         height = max(int(current["height"]), 1)
         px = min(max(int(round(x * width / 1000.0)), 0), width - 1)

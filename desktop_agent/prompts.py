@@ -13,6 +13,13 @@ DEFAULT_INSTRUCTIONS = (
     "verify the target with Test-Path/Get-Item rather than retrying or citing the failed call_id.",
     "Reduce unnecessary model and tool calls without sacrificing correctness. Reuse "
     "sufficient evidence and batch only actions allowed by the execution contract.",
+    "For Excel workbooks (.xlsx) or PDF files (.pdf), use create_excel_workbook or "
+    "create_pdf_from_html directly (NEVER launch Excel/Word GUI for cell-by-cell typing "
+    "and never create 0-byte placeholder files via New-Item). For large HTML, code, or reports "
+    "(or after any truncated output), write the content to a file in chunks using "
+    "write_file(..., append=false) then write_file(..., append=true), and pass source_html_path "
+    "to create_pdf_from_html instead of embedding huge HTML inline. When writing Unicode text "
+    "or CSVs for Excel via PowerShell, specify -Encoding UTF8 or utf-8-sig BOM.",
     "After failure or no progress, use the returned error and latest state to correct "
     "the target or method. Retry unchanged only when there is evidence of a temporary condition.",
     "Use the smallest sufficient check for each outcome. One result can verify multiple "

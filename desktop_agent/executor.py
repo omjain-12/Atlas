@@ -14,7 +14,7 @@ from .models import (
 )
 from .observer import ObservationManager
 from .context import ContextManager
-from .llm import LLMEngine, LLMResponseType
+from .llm import LLMEngine, LLMResponseType, get_code_max_tokens, get_max_tokens
 from .recovery import LoopGuard
 from .recovery import RecoveryManager
 from .planner import LocalPlanner
@@ -53,10 +53,36 @@ class ToolExecutor:
         return result
 
 
+_CODE_OUTPUT_PATTERN = re.compile(
+    r"(?:\bcreate_pdf_from_html\b|\bcreate_excel_workbook\b|\bwrite_file\b|"
+    r"\.(?:html?|pdf|xlsx|xlsm|csv|py|js|ts|tsx|jsx|css|json|sql|xml|ya?ml|md)\b|"
+    r"\b(?:html|pdf|excel|workbook|spreadsheet|code|script|program|source file|web\s*page|report)\b)",
+    re.IGNORECASE,
+)
+
+
 class ExecutionController:
+    @staticmethod
+    def _needs_code_max_tokens(state: DesktopAgentState, milestone) -> bool:
+        text = " ".join(
+            part
+            for part in (
+                getattr(milestone, "description", "") or "",
+                getattr(milestone, "completion_condition", "") or "",
+                getattr(milestone, "expected_outcome", "") or "",
+                state.task.objective or "",
+                state.verification_feedback or "",
+            )
+            if part
+        )
+        return bool(_CODE_OUTPUT_PATTERN.search(text))
+
     @staticmethod
     def run(state: DesktopAgentState):
         obs_manager = ObservationManager()
+        active_milestone_id = None
+        escalated_max_tokens = False
+        truncation_escalations = 0
 
         while state.status == AgentStatus.EXECUTING:
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
@@ -75,6 +101,11 @@ class ExecutionController:
             if not current_milestone:
                 VerificationManager.check_completion(state)
                 continue
+
+            if current_milestone.milestone_id != active_milestone_id:
+                active_milestone_id = current_milestone.milestone_id
+                escalated_max_tokens = False
+                truncation_escalations = 0
 
             stagnation = LoopGuard.detect_no_progress(state)
             if stagnation:
@@ -98,10 +129,29 @@ class ExecutionController:
                 if state.vision_active and state.current_observation and os.environ.get("DESKTOP_AGENT_VISION_MODEL")
                 else None
             )
+            normal_max_tokens = get_max_tokens()
+            code_max_tokens = get_code_max_tokens()
+            request_max_tokens = (
+                code_max_tokens
+                if (
+                    escalated_max_tokens
+                    or ExecutionController._needs_code_max_tokens(state, current_milestone)
+                )
+                else normal_max_tokens
+            )
             response = (
-                LLMEngine.decide(context_prompt, image_path, timeout=remaining_seconds)
+                LLMEngine.decide(
+                    context_prompt,
+                    image_path,
+                    timeout=remaining_seconds,
+                    max_tokens=request_max_tokens,
+                )
                 if image_path
-                else LLMEngine.decide(context_prompt, timeout=remaining_seconds)
+                else LLMEngine.decide(
+                    context_prompt,
+                    timeout=remaining_seconds,
+                    max_tokens=request_max_tokens,
+                )
             )
             state.llm_calls += 1
 
@@ -162,7 +212,27 @@ class ExecutionController:
                 state.consecutive_failures += 1
 
             else:
-                state.verification_feedback = f"Decision response could not be parsed: {response.reason or 'Invalid response format'}"
+                if response.truncated:
+                    if request_max_tokens < code_max_tokens and truncation_escalations < 1:
+                        escalated_max_tokens = True
+                        truncation_escalations += 1
+                        state.verification_feedback = (
+                            f"Your previous JSON response was truncated at max_tokens={request_max_tokens}. "
+                            f"Retrying with a higher output limit ({code_max_tokens}). Keep the response focused "
+                            "or write large HTML/code in chunks using write_file(append=true)."
+                        )
+                        continue
+                    state.verification_feedback = (
+                        f"Your previous JSON response was truncated at max_tokens={request_max_tokens} "
+                        "before valid JSON completed. Do NOT embed the entire HTML/code/content in one tool call. "
+                        "Write it in smaller chunks using write_file(path=..., content=..., append=false) for part 1 "
+                        "and write_file(..., append=true) for remaining chunks, then pass source_html_path to "
+                        "create_pdf_from_html (or keep HTML/CSS compact)."
+                    )
+                else:
+                    state.verification_feedback = (
+                        f"Decision response could not be parsed: {response.reason or 'Invalid response format'}"
+                    )
                 state.consecutive_failures += 1
                 if state.consecutive_failures > 3:
                     ExecutionController._fail(state, "repeated_llm_parse_errors")

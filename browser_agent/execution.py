@@ -498,18 +498,45 @@ class BrowserExecutionController:
                         state.consecutive_failures += 1
                         if result.error:
                             state.errors.append(result.error)
-                            if "intercepts pointer events" in result.error.message:
-                                state.last_loop_warning = (
-                                    "A modal or overlay is intercepting pointer clicks. "
-                                    "Press Escape (send_keys 'Escape') or click its Close button before retrying underlying elements."
+                        warning = LoopGuard.detect_loop(
+                            state.action_history, state.current_observation
+                        )
+                        if warning:
+                            prev_warning = state.last_loop_warning
+                            state.last_loop_warning = warning
+                            loop_warnings += 1
+                            logger.warning("Loop warning {} (on failure): {}", loop_warnings, warning)
+                            record_event(
+                                "STATE",
+                                "loop_warning",
+                                step=state.step_number,
+                                count=loop_warnings,
+                                warning=warning,
+                            )
+                            if warning != prev_warning:
+                                message_manager.add("user", warning)
+                        repeat_fail_count = LoopGuard.repeated_failure_count(
+                            state.action_history
+                        )
+                        if repeat_fail_count >= 4:
+                            state.status = AgentStatus.FAILED
+                            state.errors.append(
+                                ExecutionError(
+                                    type=ErrorType.SYSTEM_ERROR,
+                                    message=(
+                                        f"Aborted after the same action ({tool_call.tool_name}) "
+                                        f"failed {repeat_fail_count} times with identical parameters."
+                                    ),
+                                    is_retriable=False,
                                 )
-                                message_manager.add("user", state.last_loop_warning)
-                        if (
+                            )
+                        elif (
                             state.consecutive_failures
                             > state.task.budget.max_consecutive_failures
                         ):
                             RecoveryManager.attempt_recovery(
-                                state, "Repeated browser tool failures."
+                                state,
+                                warning or "Repeated browser tool failures.",
                             )
                         break
 

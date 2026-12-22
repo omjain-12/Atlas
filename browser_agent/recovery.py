@@ -24,8 +24,17 @@ class RecoveryManager:
 
     @staticmethod
     def attempt_recovery(state: BrowserAgentState, reason: str) -> bool:
-        hint = RecoveryManager.escalation_hint(state)
-        message = f"{reason} {hint}".strip()
+        reason_lower = (reason or "").lower()
+        already_actionable = any(
+            marker in reason_lower
+            for marker in (
+                "outside the viewport",
+                "normalized=true",
+                "read_page_content",
+                "do not retry the same call",
+            )
+        )
+        message = reason.strip() if already_actionable else f"{reason} {RecoveryManager.escalation_hint(state)}".strip()
         if not LocalPlanner.mark_replan(state, message):
             state.status = AgentStatus.FAILED
             return False

@@ -93,7 +93,33 @@ class CoreTools:
         elif condition == "url":
             page.wait_for_url(lambda url: value in url, timeout=timeout_ms)
         elif condition == "network_idle":
-            page.wait_for_load_state("networkidle", timeout=timeout_ms)
+            try:
+                page.wait_for_load_state("networkidle", timeout=timeout_ms)
+            except Exception as exc:
+                if "timeout" not in str(exc).lower():
+                    raise
+                try:
+                    ready_state = page.evaluate("() => document.readyState")
+                except Exception:
+                    ready_state = "unknown"
+                if ready_state in {"interactive", "complete"}:
+                    return {
+                        "condition_met": False,
+                        "condition": condition,
+                        "page_loaded": True,
+                        "ready_state": ready_state,
+                        "url": page.url,
+                        "warning": (
+                            f"Page already reached readyState='{ready_state}', "
+                            f"but background network requests did not settle within {timeout_ms}ms. "
+                            "Proceed to observe/interact instead of retrying network_idle."
+                        ),
+                        "verification_level": VerificationLevel.OBSERVED.value,
+                    }
+                raise TimeoutError(
+                    f"Timed out after {timeout_ms}ms waiting for network_idle; "
+                    f"page readyState is still '{ready_state}'."
+                ) from exc
         elif condition == "editor_ready":
             page.wait_for_function(
                 """() => Boolean(

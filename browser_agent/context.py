@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 from typing import Any, Dict, List
 
@@ -97,6 +98,7 @@ class ContextManager:
             if isinstance(downloads, (list, tuple)) and downloads:
                 browser_state["recent_downloads"] = [str(p) for p in downloads[-10:]]
         payload: Dict[str, Any] = {
+            "current_datetime": datetime.now().astimezone().isoformat(timespec="seconds"),
             "task": {
                 "objective": task.objective,
                 "instructions": task.instructions,
@@ -212,8 +214,8 @@ class ContextManager:
         if el.placeholder and el.placeholder != label:
             parts.append(f'ph="{el.placeholder[:60]}"')
         if el.href:
-            href = el.href[:120]
-            if not href.startswith("javascript:"):
+            href = el.href[:512]
+            if not href.startswith(("javascript:", "data:")):
                 parts.append(f'href="{href}"')
         return " ".join(parts)
 
@@ -271,6 +273,15 @@ class ContextManager:
             data["headings"] = observation.headings[:50]
         if observation.screenshot_ref:
             data["screenshot_ref"] = observation.screenshot_ref.model_dump(mode="json")
+            vp = observation.viewport_size or {}
+            w = vp.get("width")
+            h = vp.get("height")
+            if w and h:
+                data["coordinate_guide"] = (
+                    f"Active screenshot matches viewport {w}x{h} CSS pixels "
+                    f"(x=0..{w - 1}, y=0..{h - 1}). Pass normalized=true for 0..1000 coordinates, "
+                    "or prefer element_ref+observation_id."
+                )
         if observation.screenshot_path:
             data["screenshot_path"] = observation.screenshot_path
         if getattr(observation, "has_blocking_overlay", False):

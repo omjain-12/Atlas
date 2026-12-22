@@ -1,3 +1,4 @@
+import base64
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -72,6 +73,44 @@ class ArtifactTools:
         self.runtime._register_artifact(path)
         return {"path": str(path), "bytes": path.stat().st_size}
 
+    @staticmethod
+    def _fetch_via_page(page, url: str, max_bytes: int) -> Optional[tuple[bytes, str]]:
+        """Fallback in-page fetch for hosts returning 401/403/429 to raw APIRequestContext."""
+        if not hasattr(page, "evaluate"):
+            return None
+        try:
+            payload = page.evaluate(
+                """async ({url, maxBytes}) => {
+                    try {
+                        const res = await fetch(url, {credentials: 'include'});
+                        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+                        if (!res.ok) return {ok: false, status: res.status, contentType: ctype};
+                        const buf = await res.arrayBuffer();
+                        if (!buf || buf.byteLength === 0) return {ok: false, status: res.status, empty: true};
+                        if (buf.byteLength > maxBytes) return {ok: false, status: res.status, tooLarge: buf.byteLength};
+                        const bytes = new Uint8Array(buf);
+                        let bin = '';
+                        const chunk = 0x8000;
+                        for (let i = 0; i < bytes.length; i += chunk) {
+                            bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+                        }
+                        return {ok: true, status: res.status, contentType: ctype, b64: btoa(bin)};
+                    } catch (e) {
+                        return {ok: false, error: String(e)};
+                    }
+                }""",
+                {"url": url, "maxBytes": max_bytes},
+            )
+        except Exception:
+            return None
+        if not isinstance(payload, dict) or not payload.get("ok") or not isinstance(payload.get("b64"), str):
+            return None
+        try:
+            raw = base64.b64decode(payload["b64"], validate=True)
+            return raw, str(payload.get("contentType") or "")
+        except Exception:
+            return None
+
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def download_url(
         self,
@@ -93,23 +132,51 @@ class ArtifactTools:
         if req is None:
             raise RuntimeError("Browser context request client is unavailable.")
 
-        resp = req.get(url, timeout=15000)
+        max_bytes = 50 * 1024 * 1024
+        page_url = str(getattr(page, "url", "") or "")
+        req_headers = {
+            "User-Agent": "AtlasBrowserAgent/1.0 (+https://localhost; research) Mozilla/5.0",
+            "Accept": "*/*",
+        }
+        if page_url.startswith(("http://", "https://")):
+            req_headers["Referer"] = page_url
+
+        try:
+            resp = req.get(url, headers=req_headers, timeout=15000)
+        except TypeError:
+            resp = req.get(url, timeout=15000)
+
         status = getattr(resp, "status", 0)
         ok = getattr(resp, "ok", 200 <= status < 400)
-        if not ok:
-            raise ValueError(f"Download failed with HTTP status {status} for {url}")
+        data: Optional[bytes] = None
+        content_type = ""
 
-        data = resp.body()
-        if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
-            raise ValueError(f"Downloaded empty response from {url}")
-        max_bytes = 50 * 1024 * 1024
+        if ok:
+            raw_data = resp.body()
+            if not isinstance(raw_data, (bytes, bytearray)) or len(raw_data) == 0:
+                raise ValueError(f"Downloaded empty response from {url}")
+            data = bytes(raw_data)
+            headers = getattr(resp, "headers", {}) or {}
+            content_type = str(
+                headers.get("content-type", headers.get("Content-Type", ""))
+            ).lower()
+        else:
+            if status in {401, 403, 429}:
+                fallback = self._fetch_via_page(page, url, min(max_bytes, 15 * 1024 * 1024))
+                if fallback is not None:
+                    data, content_type = fallback
+            if data is None:
+                hint = (
+                    " Do not retry the exact same URL with download_url — click the page's native "
+                    "Download button or pick an alternate image URL/source."
+                    if status in {401, 403, 429}
+                    else ""
+                )
+                raise ValueError(f"Download failed with HTTP status {status} for {url}.{hint}")
+
         if len(data) > max_bytes:
             raise ValueError(f"Downloaded file exceeds 50 MB limit ({len(data)} bytes).")
 
-        headers = getattr(resp, "headers", {}) or {}
-        content_type = str(
-            headers.get("content-type", headers.get("Content-Type", ""))
-        ).lower()
         binary_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".pdf", ".zip"}
         if Path(safe_name).suffix.lower() in binary_exts and "text/html" in content_type:
             raise ValueError(

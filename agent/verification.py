@@ -1,6 +1,7 @@
 from pathlib import Path
 import re
 from typing import Any, Dict, List
+import zipfile
 
 from .agent_state import AgentState, AgentStatus, TaskStepStatus
 from .context import MainContextManager
@@ -107,13 +108,47 @@ class MainVerifier:
                 p = Path(raw_path)
                 if p.is_file():
                     size = p.stat().st_size
+                    ext = p.suffix.lower()
                     entry_info: Dict[str, Any] = {"path": str(p), "exists": True, "bytes": size}
-                    if p.suffix.lower() in _TEXT_VERIFY_EXTENSIONS and 0 < size <= 32768:
-                        entry_info["content_preview"] = p.read_text(
-                            encoding="utf-8", errors="replace"
-                        )[:2500]
+                    if size == 0:
+                        entry_info["valid_format"] = False
+                        entry_info["error"] = "File is 0 bytes (empty)."
+                    elif ext in _TEXT_VERIFY_EXTENSIONS:
+                        if size <= 32768:
+                            preview = p.read_text(encoding="utf-8", errors="replace")[:2500]
+                            entry_info["content_preview"] = preview
+                            entry_info["valid_format"] = bool(preview.strip())
+                        else:
+                            entry_info["valid_format"] = True
+                    elif ext == ".xlsx":
+                        if not zipfile.is_zipfile(p):
+                            entry_info["valid_format"] = False
+                            entry_info["error"] = "Invalid .xlsx archive (not a ZIP container)."
+                        else:
+                            try:
+                                import openpyxl
+
+                                wb = openpyxl.load_workbook(str(p), read_only=True, data_only=False)
+                                try:
+                                    entry_info["valid_format"] = len(wb.sheetnames) > 0
+                                    entry_info["sheets"] = list(wb.sheetnames)
+                                    entry_info["sheet_rows"] = {
+                                        name: wb[name].max_row for name in wb.sheetnames
+                                    }
+                                finally:
+                                    wb.close()
+                            except Exception as exc:
+                                entry_info["valid_format"] = False
+                                entry_info["error"] = f"Corrupt .xlsx workbook: {exc}"
+                    elif ext == ".pdf":
+                        with p.open("rb") as f:
+                            header = f.read(5)
+                        is_valid_pdf = size >= 200 and header == b"%PDF-"
+                        entry_info["valid_format"] = is_valid_pdf
+                        if not is_valid_pdf:
+                            entry_info["error"] = f"Invalid PDF file (bytes={size}, header={header!r})."
                     results[alias] = entry_info
-                    if alias.startswith("detected:") and size > 0:
+                    if alias.startswith("detected:") and size > 0 and entry_info.get("valid_format", True):
                         state.artifact_registry.setdefault(alias.replace("detected:", "file:"), str(p))
                 else:
                     results[alias] = {"path": raw_path, "exists": False}

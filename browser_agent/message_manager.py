@@ -40,7 +40,7 @@ class MessageManager:
             "For long reports, tables, or detailed comparisons, save the full deliverable with write_file(file_name='report.md', ...) and call done(answer='concise summary', report_file='report.md', evidence_ids=[...]). "
             "Use needs_human=true with an exact human_reason for logins, CAPTCHAs, security checks, payments, or unsafe irreversible actions. "
             "Verify the requested outcome before finishing, and complete only via the done tool citing full keys from evidence_ids (already listed per visited URL) instead of switching tabs solely to re-observe; never invent IDs and never use the top-level done flag. "
-            "When asked to download web files or images, use download_url(url, filename) directly (prefer full-resolution image URLs; avoid data:image/ or encrypted-tbn0.gstatic.com thumbnails when the full source image URL is accessible).\n\n"
+            "When asked to download web files or images, use download_url(url, filename) directly (prefer full-resolution image URLs; avoid data:image/ or encrypted-tbn0.gstatic.com thumbnails when the full source image URL is accessible). If download_url fails with HTTP 401/403/429, do not retry the exact same URL — click the site's native Download button or switch sources. Once the requested download appears in recent_downloads or workspace_files with non-zero bytes, stop searching extra sites and proceed to done.\n\n"
             "Response JSON schema:\n"
             '{"evaluation": "what the current state means", '
             '"memory": "short durable status/pointers only (save extracted records in scratch/ files, not here)", '

@@ -1,9 +1,11 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
 import psutil
 import re
-from typing import List, Dict
+from typing import Any, Dict, List, Optional
 
 from ..models import ErrorType, ExecutionError, ToolResult, ToolStatus
 
@@ -128,17 +130,356 @@ class SystemTools:
         except Exception as e:
             return f"Error reading file: {str(e)}"
 
-    def write_file(self, path: str, content: str) -> bool:
-        """Write UTF-8 text, creating the file or replacing all existing contents."""
+    def write_file(self, path: str, content: str, append: bool = False) -> bool:
+        """Write UTF-8 text, creating/replacing the file or appending when append=True."""
         try:
             resolved_path = self._resolve_user_path(path)
             Path(resolved_path).parent.mkdir(parents=True, exist_ok=True)
-            with open(resolved_path, "w", encoding="utf-8") as f:
+            mode = "a" if append else "w"
+            with open(resolved_path, mode, encoding="utf-8") as f:
                 f.write(content)
             return True
         except Exception as e:
             print(f"Error writing file: {str(e)}")
             return False
+
+    def create_excel_workbook(
+        self,
+        path: str,
+        sheets: List[Dict[str, Any]],
+    ) -> ToolResult:
+        """Create formatted multi-sheet .xlsx with Excel formulas; sheets=[{name,title,columns,rows,formulas,number_formats}].
+
+        Each entry in `sheets` supports:
+        - `name`: sheet tab name (up to 31 chars)
+        - `title`: optional banner title on row 1
+        - `columns`: list of column header strings
+        - `rows`: list of row lists (or dicts keyed by column name); strings starting with '=' become live formulas
+        - `formulas`: optional dict {'E10': '=SUM(E3:E9)'} or list [{'cell': 'E10', 'formula': '=SUM(E3:E9)'}]
+        - `number_formats`: optional dict mapping column letter ('D') or cell ('E10') to format (e.g. '₹#,##0')
+        - `column_widths`: optional dict mapping column letter ('A') to width number
+        """
+        try:
+            if not path or not isinstance(sheets, list) or not sheets:
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.VALIDATION_ERROR,
+                        message="Provide a target .xlsx path and a non-empty list of sheet definitions.",
+                    ),
+                )
+            resolved_path = Path(self._resolve_user_path(path))
+            if resolved_path.suffix.lower() != ".xlsx":
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.VALIDATION_ERROR,
+                        message=f"Target path must end with .xlsx (got {resolved_path.name}).",
+                    ),
+                )
+
+            import openpyxl
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+            from openpyxl.utils import get_column_letter
+
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            wb = openpyxl.Workbook()
+            default_ws = wb.active
+
+            title_font = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+            title_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+            header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+            header_fill = PatternFill(start_color="2563EB", end_color="2563EB", fill_type="solid")
+            body_font = Font(name="Calibri", size=10, color="111827")
+            bold_font = Font(name="Calibri", size=10, bold=True, color="111827")
+            zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+            thin_side = Side(style="thin", color="CBD5E1")
+            cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+            total_rows = 0
+            formula_cells = 0
+            used_names: set[str] = set()
+
+            for idx, spec in enumerate(sheets):
+                if not isinstance(spec, dict):
+                    continue
+                raw_name = re.sub(r"[:\\/?*\[\]]", "-", str(spec.get("name") or f"Sheet{idx + 1}")).strip() or f"Sheet{idx + 1}"
+                sheet_name = raw_name[:31]
+                suffix = 2
+                while sheet_name in used_names:
+                    tag = f" ({suffix})"
+                    sheet_name = raw_name[: 31 - len(tag)] + tag
+                    suffix += 1
+                used_names.add(sheet_name)
+
+                ws = wb.create_sheet(title=sheet_name)
+                columns = list(spec.get("columns") or spec.get("headers") or [])
+                raw_rows = list(spec.get("rows") or [])
+                if not columns and raw_rows and isinstance(raw_rows[0], dict):
+                    columns = list(raw_rows[0].keys())
+
+                col_count = max(len(columns), max((len(r) for r in raw_rows if isinstance(r, (list, tuple, dict))), default=1))
+                row_cursor = 1
+
+                title_text = str(spec.get("title") or "").strip()
+                if title_text:
+                    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max(col_count, 1))
+                    tcell = ws.cell(row=1, column=1, value=title_text)
+                    tcell.font = title_font
+                    tcell.fill = title_fill
+                    tcell.alignment = Alignment(horizontal="left", vertical="center")
+                    ws.row_dimensions[1].height = 26
+                    row_cursor = 2
+
+                header_row = None
+                if columns:
+                    header_row = row_cursor
+                    for c_idx, col_name in enumerate(columns, start=1):
+                        cell = ws.cell(row=row_cursor, column=c_idx, value=str(col_name))
+                        cell.font = header_font
+                        cell.fill = header_fill
+                        cell.border = cell_border
+                        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                    ws.row_dimensions[row_cursor].height = 22
+                    ws.freeze_panes = ws.cell(row=row_cursor + 1, column=1)
+                    row_cursor += 1
+
+                for r_offset, row_item in enumerate(raw_rows):
+                    if isinstance(row_item, dict):
+                        values = [row_item.get(col, "") for col in columns] if columns else list(row_item.values())
+                    elif isinstance(row_item, (list, tuple)):
+                        values = list(row_item)
+                    else:
+                        values = [row_item]
+
+                    row_is_total = any(isinstance(v, str) and v.strip().lower().startswith("total") for v in values[:2])
+                    for c_idx, val in enumerate(values, start=1):
+                        cell = ws.cell(row=row_cursor, column=c_idx, value=val)
+                        cell.font = bold_font if row_is_total else body_font
+                        if r_offset % 2 == 1 and not row_is_total:
+                            cell.fill = zebra_fill
+                        cell.border = cell_border
+                        cell.alignment = Alignment(vertical="top", wrap_text=True)
+                        if isinstance(val, str) and val.startswith("="):
+                            formula_cells += 1
+                    row_cursor += 1
+                    total_rows += 1
+
+                formulas = spec.get("formulas")
+                formula_items: List[tuple[str, str]] = []
+                if isinstance(formulas, dict):
+                    formula_items = [(str(k), str(v)) for k, v in formulas.items()]
+                elif isinstance(formulas, list):
+                    for item in formulas:
+                        if isinstance(item, dict) and item.get("cell") and item.get("formula"):
+                            formula_items.append((str(item["cell"]), str(item["formula"])))
+
+                for cell_ref, formula_expr in formula_items:
+                    expr = formula_expr if formula_expr.startswith("=") else f"={formula_expr}"
+                    fcell = ws[cell_ref]
+                    fcell.value = expr
+                    fcell.font = bold_font
+                    fcell.border = cell_border
+                    formula_cells += 1
+
+                num_formats = spec.get("number_formats") or {}
+                if isinstance(num_formats, dict):
+                    for target_key, fmt in num_formats.items():
+                        key = str(target_key).strip().upper()
+                        if re.fullmatch(r"[A-Z]{1,3}", key):
+                            start_r = (header_row + 1) if header_row else 1
+                            for r in range(start_r, max(ws.max_row + 1, start_r)):
+                                ws[f"{key}{r}"].number_format = str(fmt)
+                        elif ":" in key and not any(ch.isdigit() for ch in key):
+                            c1, c2 = key.split(":", 1)
+                            start_r = (header_row + 1) if header_row else 1
+                            for col_idx in range(openpyxl.utils.column_index_from_string(c1), openpyxl.utils.column_index_from_string(c2) + 1):
+                                col_let = get_column_letter(col_idx)
+                                for r in range(start_r, max(ws.max_row + 1, start_r)):
+                                    ws[f"{col_let}{r}"].number_format = str(fmt)
+                        else:
+                            ws[key].number_format = str(fmt)
+
+                explicit_widths = spec.get("column_widths") or {}
+                for c_idx in range(1, max(ws.max_column, 1) + 1):
+                    col_letter = get_column_letter(c_idx)
+                    if isinstance(explicit_widths, dict) and col_letter in explicit_widths:
+                        ws.column_dimensions[col_letter].width = float(explicit_widths[col_letter])
+                        continue
+                    max_len = 10
+                    for r_idx in range(1 if not title_text else 2, ws.max_row + 1):
+                        val = ws.cell(row=r_idx, column=c_idx).value
+                        if val is None or (isinstance(val, str) and val.startswith("=")):
+                            continue
+                        for line in str(val).splitlines():
+                            max_len = max(max_len, len(line))
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 54)
+
+            if len(wb.sheetnames) > 1 and default_ws in wb.worksheets:
+                wb.remove(default_ws)
+
+            wb.save(str(resolved_path))
+            size = resolved_path.stat().st_size
+            wb_check = openpyxl.load_workbook(str(resolved_path), read_only=True, data_only=False)
+            try:
+                verified_sheets = list(wb_check.sheetnames)
+            finally:
+                wb_check.close()
+
+            if size <= 0 or not verified_sheets:
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message="Generated workbook failed non-empty readback verification.",
+                    ),
+                )
+
+            return ToolResult(
+                success=True,
+                status=ToolStatus.SUCCEEDED,
+                output={
+                    "path": str(resolved_path),
+                    "bytes": size,
+                    "sheets": verified_sheets,
+                    "rows_written": total_rows,
+                    "formula_cells": formula_cells,
+                },
+                execution_method="openpyxl",
+            )
+        except Exception as exc:
+            return ToolResult(
+                success=False,
+                status=ToolStatus.FAILED,
+                error=ExecutionError(
+                    type=ErrorType.SYSTEM_ERROR,
+                    message=f"Failed to create Excel workbook: {exc}",
+                ),
+                execution_method="openpyxl",
+            )
+
+    def create_pdf_from_html(
+        self,
+        path: str,
+        html: str = "",
+        source_html_path: str = "",
+        page_format: str = "A4",
+        landscape: bool = False,
+    ) -> ToolResult:
+        """Render an HTML document or snippet into a clean, print-formatted PDF file using headless Chromium."""
+        try:
+            resolved_path = Path(self._resolve_user_path(path))
+            if resolved_path.suffix.lower() != ".pdf":
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.VALIDATION_ERROR,
+                        message=f"Target path must end with .pdf (got {resolved_path.name}).",
+                    ),
+                )
+
+            content_html = (html or "").strip()
+            if not content_html and source_html_path:
+                src = Path(self._resolve_user_path(source_html_path))
+                if not src.is_file():
+                    return ToolResult(
+                        success=False,
+                        status=ToolStatus.FAILED,
+                        error=ExecutionError(
+                            type=ErrorType.VALIDATION_ERROR,
+                            message=f"source_html_path does not exist: {src}",
+                        ),
+                    )
+                content_html = src.read_text(encoding="utf-8", errors="replace").strip()
+
+            if not content_html:
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.VALIDATION_ERROR,
+                        message="Provide non-empty `html` content or `source_html_path`.",
+                    ),
+                )
+
+            if "<html" not in content_html.lower():
+                content_html = (
+                    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                    "<style>body{font-family:Segoe UI,Arial,sans-serif;font-size:12px;color:#111827;line-height:1.45;}"
+                    "h1{font-size:20px;color:#1e3a5f;margin-bottom:6px;}h2{font-size:15px;color:#1d4ed8;margin-top:16px;}"
+                    "table{width:100%;border-collapse:collapse;margin:10px 0;}th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;}"
+                    "th{background:#f1f5f9;}</style></head><body>"
+                    f"{content_html}</body></html>"
+                )
+            elif "charset" not in content_html.lower():
+                content_html = re.sub(
+                    r"(?i)(<head[^>]*>)",
+                    r"\1<meta charset='utf-8'>",
+                    content_html,
+                    count=1,
+                )
+
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
+
+            def _render_sync() -> None:
+                from playwright.sync_api import sync_playwright
+
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    try:
+                        page = browser.new_page()
+                        page.set_content(content_html, wait_until="load")
+                        page.pdf(
+                            path=str(resolved_path),
+                            format=page_format,
+                            landscape=landscape,
+                            print_background=True,
+                            margin={"top": "14mm", "right": "14mm", "bottom": "14mm", "left": "14mm"},
+                        )
+                    finally:
+                        browser.close()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(_render_sync).result(timeout=60)
+
+            size = resolved_path.stat().st_size if resolved_path.is_file() else 0
+            header = resolved_path.read_bytes()[:5] if size >= 5 else b""
+            if size < 200 or header != b"%PDF-":
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message=f"Generated PDF failed validation (bytes={size}, header={header!r}).",
+                    ),
+                    execution_method="playwright_pdf",
+                )
+
+            return ToolResult(
+                success=True,
+                status=ToolStatus.SUCCEEDED,
+                output={
+                    "path": str(resolved_path),
+                    "bytes": size,
+                    "format": page_format,
+                    "valid_pdf": True,
+                },
+                execution_method="playwright_pdf",
+            )
+        except Exception as exc:
+            return ToolResult(
+                success=False,
+                status=ToolStatus.FAILED,
+                error=ExecutionError(
+                    type=ErrorType.SYSTEM_ERROR,
+                    message=f"Failed to create PDF: {exc}",
+                ),
+                execution_method="playwright_pdf",
+            )
 
     def list_processes(self, name: str = "") -> List[Dict]:
         """Filter by case-insensitive process name substring, e.g. Code.exe."""

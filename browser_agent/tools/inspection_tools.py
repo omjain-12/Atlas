@@ -14,6 +14,31 @@ class InspectionTools:
     def __init__(self, runtime):
         self.runtime = runtime
 
+    @staticmethod
+    def _find_section_offset(text: str, headings: list[str], section: str) -> Optional[int]:
+        """Locate a section heading line in extracted text before falling back to substring match."""
+        needle = section.strip()
+        if not needle or not text:
+            return None
+        esc = re.escape(needle)
+        patterns = [
+            rf"(?im)^(?:#{{1,6}}\s+)?{esc}\s*$",
+            rf"(?im)^(?:#{{1,6}}\s+)?[^\n]{{0,12}}{esc}[^\n]{{0,45}}$",
+        ]
+        for pat in patterns:
+            m = re.search(pat, text)
+            if m:
+                return m.start()
+        needle_lower = needle.lower()
+        for h in headings or []:
+            h_clean = str(h or "").strip()
+            if h_clean and needle_lower in h_clean.lower():
+                m = re.search(rf"(?im)^(?:#{{1,6}}\s+)?{re.escape(h_clean)}\s*$", text)
+                if m:
+                    return m.start()
+        idx = text.lower().find(needle_lower)
+        return idx if idx != -1 else None
+
     @action(mutating=False, interaction_method=InteractionMethod.INSPECTION)
     def read_page_content(
         self,
@@ -31,9 +56,9 @@ class InspectionTools:
         effective_start = start
         matched_section = None
         if section and start == 0:
-            idx = text.lower().find(section.strip().lower())
-            if idx != -1:
-                effective_start = max(0, idx - 150)
+            idx = self._find_section_offset(text, content.get("headings", []), section)
+            if idx is not None:
+                effective_start = max(0, idx - 80)
                 matched_section = section.strip()
         end = min(effective_start + max_chars, len(text))
         slice_text = text[effective_start:end]

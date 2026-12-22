@@ -68,6 +68,66 @@ def _load_benchmarks() -> List[Dict[str, Any]]:
         return []
 
 
+def _list_run_history(runs_root: Path = DEFAULT_RUNS_ROOT, limit: int = 50) -> List[Dict[str, Any]]:
+    if not runs_root.is_dir():
+        return []
+    entries: List[Tuple[float, Dict[str, Any]]] = []
+    for child in runs_root.iterdir():
+        if not child.is_dir():
+            continue
+        result_file = child / "result.json"
+        trace_html = child / "trace.html"
+        trace_jsonl = child / "trace.jsonl"
+        ref_file = result_file if result_file.is_file() else (trace_jsonl if trace_jsonl.is_file() else child)
+        try:
+            mtime = ref_file.stat().st_mtime
+        except OSError:
+            continue
+        status = "IN_PROGRESS"
+        objective = ""
+        steps_completed = 0
+        steps_total = 0
+        if result_file.is_file():
+            try:
+                data = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+                status = str(data.get("status") or "UNKNOWN")
+                objective = str(data.get("objective") or "")
+                steps_completed = int(data.get("steps_completed") or 0)
+                steps_total = int(data.get("steps_total") or 0)
+            except Exception:
+                status = "UNKNOWN"
+        entries.append(
+            (
+                mtime,
+                {
+                    "session_id": child.name,
+                    "status": status,
+                    "objective": objective,
+                    "steps_completed": steps_completed,
+                    "steps_total": steps_total,
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                    "has_trace_html": trace_html.is_file(),
+                    "has_trace_jsonl": trace_jsonl.is_file(),
+                },
+            )
+        )
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in entries[:limit]]
+
+
+def _resolve_history_trace(session_id: str, runs_root: Path = DEFAULT_RUNS_ROOT) -> Optional[Path]:
+    sid = (session_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        return None
+    root = runs_root.resolve()
+    trace_path = (root / sid / "trace.html").resolve()
+    try:
+        trace_path.relative_to(root)
+    except ValueError:
+        return None
+    return trace_path if trace_path.is_file() else None
+
+
 def _default_agent_factory(human_handler: Callable[[HumanInterventionRequest], Any]) -> MainAgent:
     return MainAgent(
         browser_agent=BrowserAgent(),
@@ -693,6 +753,28 @@ def _make_handler(manager: LiveRunManager):
                 self.close_connection = True
                 return
 
+            if path == "/api/history":
+                self._send_json(HTTPStatus.OK, {"runs": _list_run_history()})
+                return
+
+            if path == "/api/history/trace":
+                qs = parse_qs(parsed.query)
+                sid = (qs.get("session_id") or [""])[0]
+                trace_path = _resolve_history_trace(sid)
+                if trace_path is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Trace HTML not found"})
+                    return
+                html_bytes = trace_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                self.close_connection = True
+                return
+
             if path == "/api/state":
                 qs = parse_qs(parsed.query)
                 after = int((qs.get("after") or ["0"])[0] or "0")
@@ -898,6 +980,36 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
   button.primary:hover:not(:disabled) { background: #0369a1; }
+
+  /* History modal */
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(5, 8, 15, 0.72);
+    z-index: 1000; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: min(860px, 100%); max-height: 82vh; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+  .modal-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-bottom: 1px solid var(--border); font-weight: 700;
+  }
+  .modal-body { padding: 12px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .history-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2);
+  }
+  .history-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+  .history-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .history-sid { font-family: var(--mono); color: var(--text); }
+  .history-obj { font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .history-link {
+    text-decoration: none; white-space: nowrap; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--accent); color: var(--accent); font-size: 12px; font-weight: 600;
+  }
+  .history-link:hover { background: rgba(56, 189, 248, 0.12); }
   button.warn { background: rgba(251,191,36,0.16); border-color: var(--warn); color: var(--warn); }
   select {
     border-radius: 8px; border: 1px solid var(--border); background: #0c1220; color: var(--text);
@@ -1037,6 +1149,7 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
       <button id="loadBenchBtn">Load Preset</button>
       <button id="splitBtn">Split Parallel View: OFF</button>
       <button id="autoScrollBtn">Auto-scroll: ON</button>
+      <button id="historyBtn">History</button>
       <button id="resetBtn">New Session / Clear</button>
     </div>
     <div id="hitlBanner" class="hitl-banner">
@@ -1076,6 +1189,18 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
         <input id="searchBox" class="search-box" type="text" placeholder="Filter text / tool / url..." />
       </div>
       <div id="panesGrid" class="panes-grid"></div>
+    </div>
+  </div>
+</div>
+
+<div id="historyModal" class="modal-backdrop">
+  <div class="modal">
+    <div class="modal-head">
+      <span>MainAgent Run History</span>
+      <button id="closeHistoryBtn">Close</button>
+    </div>
+    <div id="historyList" class="modal-body">
+      <div class="empty-state">Loading runs...</div>
     </div>
   </div>
 </div>
@@ -1563,6 +1688,54 @@ el("autoScrollBtn").onclick = () => {
   state.autoScroll = !state.autoScroll;
   el("autoScrollBtn").textContent = "Auto-scroll: " + (state.autoScroll ? "ON" : "OFF");
 };
+async function openHistory() {
+  const modal = el("historyModal");
+  const list = el("historyList");
+  modal.classList.add("open");
+  list.innerHTML = '<div class="empty-state">Loading runs...</div>';
+  try {
+    const res = await fetch("/api/history");
+    const data = await res.json();
+    const runs = data.runs || [];
+    if (!runs.length) {
+      list.innerHTML = '<div class="empty-state">No MainAgent runs found yet.</div>';
+      return;
+    }
+    list.innerHTML = runs.map((r) => {
+      const sid = esc(r.session_id);
+      const shortSid = esc((r.session_id || "").slice(0, 8));
+      const status = esc(r.status || "UNKNOWN");
+      const obj = esc(r.objective || "(no objective)");
+      const steps = `${r.steps_completed || 0}/${r.steps_total || 0}`;
+      const time = esc(r.updated_at || "");
+      const action = r.has_trace_html
+        ? `<a class="history-link" href="/api/history/trace?session_id=${encodeURIComponent(r.session_id)}" target="_blank">Open Trace</a>`
+        : `<span style="font-size:11px;color:var(--muted)">No HTML trace</span>`;
+      return `
+        <div class="history-row">
+          <div class="history-meta">
+            <div class="history-top">
+              <span class="badge status-${status}">${status}</span>
+              <span class="history-sid" title="${sid}">${shortSid}</span>
+              <span>${steps} steps</span>
+              <span>${time}</span>
+            </div>
+            <div class="history-obj" title="${obj}">${obj}</div>
+          </div>
+          ${action}
+        </div>
+      `;
+    }).join("");
+  } catch (err) {
+    list.innerHTML = `<div class="empty-state">Failed to load history: ${esc(err.message)}</div>`;
+  }
+}
+
+el("historyBtn").onclick = openHistory;
+el("closeHistoryBtn").onclick = () => el("historyModal").classList.remove("open");
+el("historyModal").addEventListener("click", (e) => {
+  if (e.target === el("historyModal")) el("historyModal").classList.remove("open");
+});
 el("resetBtn").onclick = async () => {
   try { await postJson("/api/reset", {}); } catch (err) { alert(err.message); }
 };

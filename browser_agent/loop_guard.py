@@ -6,6 +6,15 @@ from .models import ActionRecord, BrowserObservation
 
 
 class LoopGuard:
+    READ_ONLY_TOOLS = {
+        "read_page_content",
+        "search_page",
+        "inspect_accessibility",
+        "inspect_editor",
+        "find_elements",
+        "get_dropdown_options",
+    }
+
     @staticmethod
     def _action_key(record: ActionRecord) -> tuple:
         args = {
@@ -21,6 +30,19 @@ class LoopGuard:
         if err is None:
             return ""
         return str(getattr(err, "message", "") or err)
+
+    @staticmethod
+    def repeated_failure_count(history: List[ActionRecord], window: int = 8) -> int:
+        """Count how many times the latest failed action key has failed in the recent window."""
+        if not history or history[-1].tool_result.success:
+            return 0
+        target_key = LoopGuard._action_key(history[-1])
+        return sum(
+            1
+            for record in history[-window:]
+            if not record.tool_result.success
+            and LoopGuard._action_key(record) == target_key
+        )
 
     @staticmethod
     def _used_screenshot(records: List[ActionRecord]) -> bool:
@@ -45,6 +67,70 @@ class LoopGuard:
                 "A modal or overlay is intercepting pointer clicks. "
                 "Press Escape (send_keys 'Escape') or click its Close button before retrying underlying elements."
             )
+
+        if len(history) >= 2:
+            latest = history[-1]
+            prev = history[-2]
+            latest_key = LoopGuard._action_key(latest)
+            prev_key = LoopGuard._action_key(prev)
+            if (
+                not latest.tool_result.success
+                and not prev.tool_result.success
+                and latest_key == prev_key
+            ):
+                err_text = LoopGuard._error_text(latest)
+                err_lower = err_text.lower()
+                if "outside the viewport" in err_lower or "coordinates" in err_lower:
+                    return (
+                        f"Repeated invalid coordinate action ({latest.tool_call.tool_name}) failed twice: "
+                        f"{err_text[:200]} Do NOT repeat those coordinates — use element_ref+observation_id, "
+                        "adjust x/y inside the viewport bounds, or pass normalized=true for 0..1000 coordinates."
+                    )
+                return (
+                    f"Repeated failed action ({latest.tool_call.tool_name}) with the same parameters "
+                    f"failed twice ({err_text[:180] or 'tool error'}). Do NOT retry the same call — "
+                    "change the parameters, inspect state, or switch to a different tool."
+                )
+
+            if (
+                latest.tool_result.success
+                and prev.tool_result.success
+                and latest.tool_call.tool_name in LoopGuard.READ_ONLY_TOOLS
+                and latest_key == prev_key
+                and latest.page_fingerprint == prev.page_fingerprint
+            ):
+                if latest.tool_call.tool_name == "read_page_content":
+                    return (
+                        "You already called read_page_content with these exact parameters and the page content "
+                        "did not change. Use a different start offset (next_start), section=..., "
+                        "search_page(pattern=...), or interact with the next element instead of re-reading from the same offset."
+                    )
+                return (
+                    f"You already ran {latest.tool_call.tool_name} with these exact parameters on this unchanged page. "
+                    "Use a different query/scope or move on to the next action."
+                )
+
+        if len(history) >= 3:
+            latest = history[-1]
+            if (
+                latest.tool_result.success
+                and latest.tool_call.tool_name == "read_page_content"
+            ):
+                latest_key = LoopGuard._action_key(latest)
+                same_reads = [
+                    r
+                    for r in history[-4:]
+                    if r.tool_result.success
+                    and r.tool_call.tool_name == "read_page_content"
+                    and LoopGuard._action_key(r) == latest_key
+                    and r.page_fingerprint == latest.page_fingerprint
+                ]
+                if len(same_reads) >= 2:
+                    return (
+                        "Repeated read_page_content with the same offset/parameters returned unchanged page content "
+                        "(even after scrolling). Use next_start, section=..., search_page(pattern=...), or interact "
+                        "with a specific element instead of re-reading from the same offset."
+                    )
 
         if (
             sum(1 for r in history[-4:] if r.tool_call.tool_name == "right_click") >= 2

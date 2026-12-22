@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Union
 
@@ -77,6 +78,7 @@ class MainAgent:
                 if intent == MessageIntent.NEW_TASK:
                     self._start_new_task(user_message)
                 elif intent == MessageIntent.MODIFICATION:
+                    self._reset_turn_budget()
                     if self._state.plan:
                         new_plan = MainPlanner.replan(self._state, f"User modified task: {user_message}")
                         self._state.plan = new_plan if new_plan is not None else []
@@ -89,6 +91,7 @@ class MainAgent:
                     }:
                         if user_message.strip() and user_message.strip() not in self._state.task.requirements:
                             self._state.task.requirements.append(f"Follow-up: {user_message.strip()}")
+                        self._reset_turn_budget()
                         self._state.plan = MainPlanner.plan_continuation(self._state, user_message)
                         self._state.status = AgentStatus.DELEGATING if self._state.plan else AgentStatus.PLANNING
                     elif self._state.status == AgentStatus.WAITING_FOR_HUMAN:
@@ -155,6 +158,14 @@ class MainAgent:
 
     def get_state(self) -> AgentState:
         return self._state
+
+    def _reset_turn_budget(self) -> None:
+        """Reset wall-clock budget, replan counter, and prior errors for a new follow-up turn."""
+        self._state.start_time = datetime.now(timezone.utc)
+        self._state.human_wait_started_at = None
+        self._state.human_wait_seconds = 0.0
+        self._state.replan_count = 0
+        self._state.errors = []
 
     def _start_new_task(self, objective: str) -> None:
         session_id = self._state.session_id
