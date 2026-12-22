@@ -120,6 +120,9 @@ class TaskStep(BaseModel):
     produced_artifacts: Dict[str, str] = Field(default_factory=dict)
     worker_report: Optional[WorkerReport] = None
     trace_path: Optional[str] = None
+    operation_key: str = ""
+    plan_generation: int = 0
+    attempt_id: int = 0
 
 
 class UserMessage(BaseModel):
@@ -191,6 +194,9 @@ class AgentState(BaseModel):
     desktop_locked_by: Optional[str] = None
 
     replan_count: int = 0
+    plan_generation: int = 0
+    retry_ledger: Dict[str, int] = Field(default_factory=dict)
+    obsolete_reports: List[Dict[str, Any]] = Field(default_factory=list)
     max_replans: int = 3
     max_time_seconds: int = 900
     human_wait_started_at: Optional[datetime] = None

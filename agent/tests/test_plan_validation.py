@@ -1,7 +1,10 @@
 import unittest
 from unittest.mock import patch
 
-from agent.agent_state import AgentState, AgentStatus, AgentType, TaskStep
+from concurrent.futures import Future
+import threading
+
+from agent.agent_state import AgentState, AgentStatus, AgentType, TaskStep, TaskStepStatus, WorkerReport
 from agent.execution import MainExecutionController
 from agent.llm import MainLLMEngine, MainLLMResponse, MainLLMResponseType
 from agent.planner import MainPlanner
@@ -43,6 +46,41 @@ class PlanValidationTests(unittest.TestCase):
             TaskStep(id="s3", description="summarize", agent_type=AgentType.MAIN, dependencies=["s1", "s2"], requires_gui=False),
         ]
         self.assertEqual(MainPlanner.validate_plan(steps), [])
+
+    def test_retry_budget_follows_operation_across_recreated_steps(self):
+        state = AgentState()
+        for index in range(3):
+            step = TaskStep(id=f"s{index}", description="same operation", agent_type=AgentType.DESKTOP)
+            state.plan = [step]
+            MainExecutionController._evaluate_result(
+                step,
+                WorkerReport(status="FAILED", objective_achieved=False, summary="temporary failure"),
+                state,
+            )
+        self.assertEqual(state.retry_ledger[step.operation_key], 3)
+        self.assertEqual(step.status, TaskStepStatus.FAILED)
+
+        replacement = TaskStep(id="replacement", description="same operation", agent_type=AgentType.DESKTOP)
+        state.plan = [replacement]
+        MainExecutionController._evaluate_result(
+            replacement,
+            WorkerReport(status="FAILED", objective_achieved=False, summary="same failure"),
+            state,
+        )
+        self.assertEqual(replacement.status, TaskStepStatus.FAILED)
+        self.assertEqual(state.retry_ledger[replacement.operation_key], 4)
+
+    def test_stale_worker_report_is_recorded_but_not_applied(self):
+        state = AgentState(plan_generation=2)
+        step = TaskStep(id="s1", description="old", plan_generation=1, attempt_id=1)
+        state.plan = [step]
+        future = Future()
+        future.set_result(WorkerReport(status="COMPLETED", summary="old result"))
+        MainExecutionController._drain_futures(
+            {future: (step, 1, 1)}, state, threading.Lock()
+        )
+        self.assertEqual(step.status, TaskStepStatus.PENDING)
+        self.assertEqual(len(state.obsolete_reports), 1)
 
 
 if __name__ == "__main__":

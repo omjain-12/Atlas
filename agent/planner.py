@@ -279,6 +279,7 @@ class MainPlanner:
                 requires_gui=requires_gui,
                 requires_human_approval=MainPlanner._parse_bool(raw.get("requires_human_approval"), False),
                 approval_prompt=raw.get("approval_prompt") or None,
+                operation_key=str(raw.get("operation_key") or f"{agent_type.value}:{desc.casefold()}").strip(),
             )
             staged.append((step, MainPlanner._parse_dependencies(raw)))
 

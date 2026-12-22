@@ -75,7 +75,7 @@ class MainExecutionController:
         iterations = 0
 
         pool = ThreadPoolExecutor(max_workers=4)
-        in_flight: Dict[Future, TaskStep] = {}
+        in_flight: Dict[Future, tuple[TaskStep, int, int]] = {}
         cancelled_exit = False
         try:
             while True:
@@ -112,6 +112,7 @@ class MainExecutionController:
                             record_event("PLANNING", "plan_rejected", errors=plan_errors)
                             state.status = AgentStatus.FAILED
                         else:
+                            MainExecutionController._activate_plan(state)
                             state.status = AgentStatus.DELEGATING
                     else:
                         state.plan = MainPlanner.create_plan(state)
@@ -120,6 +121,7 @@ class MainExecutionController:
                         elif not state.plan:
                             state.status = AgentStatus.FAILED
                         else:
+                            MainExecutionController._activate_plan(state)
                             state.status = AgentStatus.DELEGATING
 
                 elif state.status == AgentStatus.DELEGATING:
@@ -183,6 +185,10 @@ class MainExecutionController:
                             continue
                         MainExecutionController._acquire_locks(step, state)
                         step.status = TaskStepStatus.RUNNING
+                        step.plan_generation = state.plan_generation
+                        step.attempt_id += 1
+                        dispatch_generation = state.plan_generation
+                        dispatch_attempt = step.attempt_id
                         description = MainExecutionController._inject_artifacts(
                             step.description, state.artifact_registry
                         )
@@ -214,7 +220,8 @@ class MainExecutionController:
                                 ),
                                 "dependencies": list(step.dependencies),
                                 "requires_gui": step.requires_gui,
-                                "attempt": step.retry_count + 1,
+                                "attempt": dispatch_attempt,
+                                "plan_generation": dispatch_generation,
                             },
                             worker_kwargs=prepared_kwargs,
                         )
@@ -229,7 +236,7 @@ class MainExecutionController:
                             state,
                             prepared_kwargs,
                         )
-                        in_flight[future] = step
+                        in_flight[future] = (step, dispatch_generation, dispatch_attempt)
                         dispatched_any = True
 
                     if state.status != AgentStatus.DELEGATING:
@@ -248,10 +255,31 @@ class MainExecutionController:
                         if not done_futures:
                             continue
                         for fut in done_futures:
-                            step = in_flight.pop(fut)
+                            step, dispatch_generation, dispatch_attempt = in_flight.pop(fut)
                             with state_lock:
                                 MainExecutionController._release_locks(step, state)
                                 report = fut.result()
+                                if (
+                                    dispatch_generation != state.plan_generation
+                                    or step.plan_generation != dispatch_generation
+                                    or step.attempt_id != dispatch_attempt
+                                    or step not in state.plan
+                                ):
+                                    state.obsolete_reports.append({
+                                        "step_id": step.id,
+                                        "plan_generation": dispatch_generation,
+                                        "attempt_id": dispatch_attempt,
+                                        "status": report.status,
+                                        "summary": report.summary,
+                                    })
+                                    record_event(
+                                        "WORKER",
+                                        "worker_report_obsolete",
+                                        step_id=step.id,
+                                        plan_generation=dispatch_generation,
+                                        attempt_id=dispatch_attempt,
+                                    )
+                                    continue
                                 MainExecutionController._evaluate_result(step, report, state)
                             if state.status != AgentStatus.DELEGATING:
                                 MainExecutionController._drain_futures(in_flight, state, state_lock)
@@ -326,8 +354,14 @@ class MainExecutionController:
         record_event("STATE", "run_cancelled", reason="Cancelled by user.")
 
     @staticmethod
+    def _activate_plan(state: AgentState) -> None:
+        state.plan_generation += 1
+        for step in state.plan:
+            step.plan_generation = state.plan_generation
+
+    @staticmethod
     def _drain_futures(
-        in_flight: Dict[Future, TaskStep],
+        in_flight: Dict[Future, tuple[TaskStep, int, int]],
         state: AgentState,
         state_lock: threading.Lock,
     ) -> None:
@@ -335,10 +369,31 @@ class MainExecutionController:
             return
         done_futures, _ = wait(list(in_flight.keys()))
         for fut in done_futures:
-            step = in_flight.pop(fut)
+            step, dispatch_generation, dispatch_attempt = in_flight.pop(fut)
             with state_lock:
                 MainExecutionController._release_locks(step, state)
                 report = fut.result()
+                if (
+                    dispatch_generation != state.plan_generation
+                    or step.plan_generation != dispatch_generation
+                    or step.attempt_id != dispatch_attempt
+                    or step not in state.plan
+                ):
+                    state.obsolete_reports.append({
+                        "step_id": step.id,
+                        "plan_generation": dispatch_generation,
+                        "attempt_id": dispatch_attempt,
+                        "status": report.status,
+                        "summary": report.summary,
+                    })
+                    record_event(
+                        "WORKER",
+                        "worker_report_obsolete",
+                        step_id=step.id,
+                        plan_generation=dispatch_generation,
+                        attempt_id=dispatch_attempt,
+                    )
+                    continue
                 MainExecutionController._evaluate_result(step, report, state)
 
     @staticmethod
@@ -656,10 +711,14 @@ class MainExecutionController:
             detail_parts = [report.summary] + report.unmet_conditions + report.errors
             detail = "; ".join(p for p in detail_parts if p).strip() or "Worker failed."
             step.retry_feedback.append(detail)
-            step.retry_count += 1
-            if not report.retriable or step.retry_count > step.max_retries:
+            operation_key = step.operation_key or f"{step.agent_type.value}:{step.description.casefold()}"
+            step.operation_key = operation_key
+            attempts = state.retry_ledger.get(operation_key, 0) + 1
+            state.retry_ledger[operation_key] = attempts
+            step.retry_count = max(step.retry_count + 1, attempts)
+            if not report.retriable or attempts > step.max_retries:
                 step.status = TaskStepStatus.FAILED
-                step.result_summary = f"Failed after {step.retry_count} attempt(s): {detail}"
+                step.result_summary = f"Failed after {attempts} operation attempt(s): {detail}"
                 state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
             else:
                 step.status = TaskStepStatus.PENDING
