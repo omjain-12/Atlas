@@ -110,7 +110,10 @@ class WorkerAdapter:
                 "Operate strictly inside the web browser. Do NOT perform desktop OS tasks (Notepad, Explorer, etc.); downstream steps handle desktop actions."
             )
             instructions.append(
-                "Navigate to the target URL and inspect the loaded page before requesting login help (the persistent profile may already be signed in). Only set needs_human=true if an observed login, 2FA, CAPTCHA, or confirmation gate blocks you."
+                "Navigate to the target URL and inspect the loaded page before requesting login help (the persistent profile may already be signed in). "
+                "For OPTIONAL sign-in popups/modals/banners on public tasks that do not need an account, dismiss them (Escape, Close, Not now, Continue as guest) and continue — do NOT ask the user to log in. "
+                "Only set needs_human=true when login is MANDATORY for the task (email, private GitHub/repos, personalized or account-only data/actions, or a hard auth wall with no guest access), or for 2FA/CAPTCHA/confirmation gates. "
+                "Never ask for passwords, OTPs, or 2FA codes in chat; ask the user to sign in directly in the open Chrome window and click Done."
             )
         elif step.agent_type == AgentType.DESKTOP:
             constraints.append(
@@ -251,8 +254,10 @@ class WorkerAdapter:
             status = raw_status
         elif raw_status == "WAITING_FOR_HUMAN":
             status = "WAITING_FOR_HUMAN"
-        else:
+        elif raw_status == "COMPLETED":
             status = "COMPLETED"
+        else:
+            status = "FAILED"
 
         summary = getattr(result, "summary", None)
         summary = summary if isinstance(summary, str) else ""
@@ -283,6 +288,10 @@ class WorkerAdapter:
         if isinstance(raw_errors, list):
             retriable_flags: List[bool] = []
             for err in raw_errors:
+                if isinstance(err, str):
+                    if err and err not in errors:
+                        errors.append(err)
+                    continue
                 msg = getattr(err, "message", None)
                 err_type = _enum_str(getattr(err, "type", None)) or "ERROR"
                 if isinstance(msg, str) and msg:

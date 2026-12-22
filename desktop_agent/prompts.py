@@ -69,6 +69,11 @@ Evidence and completion
   evidence and actual supplied IDs. On incomplete work, state what is missing rather than
   claiming success. Ask for human help only when an essential decision, permission or
   capability is unavailable; handle routine recoverable errors with the available tools.
+- Login policy: dismiss optional sign-in, One-Tap, or upsell dialogs when the task does
+  not require an account. Request human help (needs_human=true) only when signing in,
+  2FA, or an OS permission prompt is mandatory for the requested work (e.g. email,
+  private GitHub/repos, or personalized/account-only actions). Never ask for passwords,
+  OTPs, or 2FA codes in chat; tell the user to sign in directly in the app/browser window.
 """
     + "\nDefault instructions\n"
     + "\n".join(f"- {item}" for item in DEFAULT_INSTRUCTIONS)
