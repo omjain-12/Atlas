@@ -305,8 +305,21 @@ class MainExecutionController:
                         if waiting_step is not None:
                             state.status = AgentStatus.WAITING_FOR_HUMAN
                         else:
-                            state.status = AgentStatus.ERROR_RECOVERY
-                            state.errors.append("No executable steps available and plan is incomplete.")
+                            pending = [
+                                f"{s.id}:{s.status.value} deps={','.join(s.dependencies) or '-'}"
+                                for s in state.plan
+                                if s.status not in {
+                                    TaskStepStatus.COMPLETED,
+                                    TaskStepStatus.FAILED,
+                                    TaskStepStatus.SKIPPED,
+                                    TaskStepStatus.CANCELLED,
+                                    TaskStepStatus.BLOCKED,
+                                }
+                            ]
+                            reason = "Scheduler stalled: no executable steps remain for the incomplete plan."
+                            state.errors.append(reason + (" " + "; ".join(pending) if pending else ""))
+                            record_event("SCHEDULER", "stalled", pending_steps=pending)
+                            state.status = AgentStatus.FAILED
 
                 elif state.status == AgentStatus.EVALUATING:
                     state.status = AgentStatus.DELEGATING
@@ -883,7 +896,10 @@ class MainExecutionController:
     def _handle_error_recovery(state: AgentState) -> None:
         failed_steps = [s for s in state.plan if s.status == TaskStepStatus.FAILED]
         if not failed_steps:
-            state.status = AgentStatus.DELEGATING
+            reason = "Recovery stopped: no failed step explains the incomplete plan."
+            state.errors.append(reason)
+            record_event("RECOVERY", "recovery_stalled", reason=reason)
+            state.status = AgentStatus.FAILED
             return
 
         retriable = [

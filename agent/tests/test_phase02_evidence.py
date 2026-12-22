@@ -4,7 +4,7 @@ from pathlib import Path
 
 from agent.agent_state import AgentState, AgentType, TaskStep, TaskStepStatus, WorkerReport
 from agent.artifact_evidence import filenames_in_text, paths_in_text, referenced_paths, register_artifacts
-from agent.data_contract import compact_browser_contract, semantic_contract_errors, validate_downstream_records
+from agent.data_contract import build_browser_contract, compact_browser_contract, semantic_contract_errors, validate_downstream_records
 from agent.worker_adapter import WorkerAdapter
 from agent.verification import MainVerifier
 
@@ -15,6 +15,20 @@ class EvidenceTests(unittest.TestCase):
         compact = compact_browser_contract(content)
         self.assertIn('"tables"', compact)
         self.assertNotIn('repeated narrative', compact)
+
+    def test_browser_contract_normalizes_json_array_and_columns_data_shapes(self):
+        step = TaskStep(id='s1', description='Extract rows', agent_type=AgentType.BROWSER)
+        report = WorkerReport(
+            status='COMPLETED',
+            summary='Rows: [{"SupplierID":"S001","Name":"Supplier 1","City":"City 1"}]',
+            deliverable_contents={
+                'source.json': '{"tables":[{"columns":["SupplierID","Name","City"],"data":[["S001","Supplier 1","City 1"]]}]}'
+            },
+        )
+        payload = build_browser_contract(step, report)
+        self.assertEqual(len(payload['tables']), 1)
+        self.assertEqual(payload['tables'][0]['rows'][0]['SupplierID'], 'S001')
+        self.assertEqual(payload['tables'][0]['columns'], ['SupplierID', 'Name', 'City'])
 
     def _browser_and_desktop_state(self, root: Path, output_rows: str):
         state = AgentState(run_dir=str(root))

@@ -92,6 +92,17 @@ class PlanValidationTests(unittest.TestCase):
         self.assertEqual(remaining, 1)
         future.cancel()
 
+    def test_scheduler_reports_stall_instead_of_looping(self):
+        state = AgentState(status=AgentStatus.PLANNING)
+        state.plan = [
+            TaskStep(id="s1", description="failed source", status=TaskStepStatus.FAILED),
+            TaskStep(id="s2", description="blocked output", dependencies=["s1"]),
+        ]
+        MainExecutionController._run_loop(state)
+        self.assertEqual(state.status, AgentStatus.FAILED)
+        self.assertTrue(any("Scheduler stalled" in error for error in state.errors))
+        self.assertFalse(any("maximum orchestration iterations" in error for error in state.errors))
+
 
 if __name__ == "__main__":
     unittest.main()

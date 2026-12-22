@@ -68,12 +68,73 @@ def extract_markdown_tables(text: str) -> List[Dict[str, Any]]:
     return tables
 
 
+def _normalise_table(table: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(table, dict):
+        return None
+    raw_columns = table.get("columns") or table.get("headers")
+    raw_rows = table.get("rows")
+    if raw_rows is None:
+        raw_rows = table.get("data")
+    if not isinstance(raw_columns, list) or not raw_columns or not isinstance(raw_rows, list):
+        return None
+    columns = [_clean_cell(value) for value in raw_columns]
+    rows: List[Dict[str, str]] = []
+    for raw_row in raw_rows:
+        if isinstance(raw_row, dict):
+            rows.append({column: _clean_cell(raw_row.get(column, "")) for column in columns})
+        elif isinstance(raw_row, (list, tuple)) and len(raw_row) == len(columns):
+            rows.append(dict(zip(columns, [_clean_cell(value) for value in raw_row])))
+        else:
+            return None
+    return {
+        "name": str(table.get("name") or "table"),
+        "columns": columns,
+        "headers": columns,
+        "rows": rows,
+    }
+
+
+def _normalise_tables(payload: Any) -> List[Dict[str, Any]]:
+    if isinstance(payload, dict) and isinstance(payload.get("tables"), list):
+        candidates = payload["tables"]
+    elif isinstance(payload, list):
+        candidates = [{"columns": list(payload[0].keys()), "rows": payload}] if payload and all(isinstance(row, dict) for row in payload) else []
+    else:
+        candidates = [payload]
+    tables: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        normalized = _normalise_table(candidate)
+        if normalized:
+            signature = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+            if not any(json.dumps(existing, ensure_ascii=False, sort_keys=True) == signature for existing in tables):
+                tables.append(normalized)
+    return tables
+
+
+def _extract_json_tables(text: str) -> List[Dict[str, Any]]:
+    text = text or ""
+    candidates = [text]
+    start = text.find("[")
+    end = text.rfind("]")
+    if start >= 0 and end > start:
+        candidates.append(text[start:end + 1])
+    tables: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        tables.extend(_normalise_tables(payload))
+    return tables
+
+
 def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
     summary = str(getattr(report, "summary", "") or "")
     answer = str(getattr(report, "answer", "") or "")
     evidence = [str(item) for item in (getattr(report, "evidence", []) or [])]
     source_text = "\n\n".join(part for part in [summary, answer, *evidence] if part)
     tables = extract_markdown_tables(source_text)
+    tables.extend(_extract_json_tables(source_text))
     for name, content in (getattr(report, "deliverable_contents", {}) or {}).items():
         suffix = Path(str(name)).suffix.lower()
         if suffix == ".csv":
@@ -81,23 +142,29 @@ def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
                 rows = list(csv.reader(io.StringIO(str(content))))
                 if rows and len(rows) > 1:
                     headers = [_clean_cell(item) for item in rows[0]]
-                    tables.append({
-                        "headers": headers,
-                        "rows": [
-                            dict(zip(headers, [_clean_cell(item) for item in row]))
-                            for row in rows[1:] if len(row) == len(headers)
-                        ],
+                    table = _normalise_table({
+                        "columns": headers,
+                        "data": [row for row in rows[1:] if len(row) == len(headers)],
                     })
+                    if table:
+                        tables.append(table)
             except csv.Error:
                 pass
         elif suffix == ".json":
             try:
                 payload = json.loads(str(content))
-                if isinstance(payload, list) and payload and all(isinstance(row, dict) for row in payload):
-                    headers = list(payload[0].keys())
-                    tables.append({"headers": headers, "rows": payload})
+                tables.extend(_normalise_tables(payload))
             except json.JSONDecodeError:
                 pass
+
+    unique_tables: List[Dict[str, Any]] = []
+    for table in tables:
+        normalized = _normalise_table(table)
+        if normalized:
+            signature = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+            if not any(json.dumps(existing, ensure_ascii=False, sort_keys=True) == signature for existing in unique_tables):
+                unique_tables.append(normalized)
+    tables = unique_tables
 
     return {
         "schema_version": 1,
@@ -183,8 +250,7 @@ def _source_tables(contract_path: Path) -> List[Dict[str, Any]]:
         payload = json.loads(contract_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return []
-    tables = payload.get("tables") if isinstance(payload, dict) else None
-    return [table for table in tables or [] if isinstance(table, dict)]
+    return _normalise_tables(payload)
 
 
 def _browser_contract_paths(state: Any) -> List[Path]:
