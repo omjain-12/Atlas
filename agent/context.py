@@ -168,6 +168,8 @@ Reason: {reason}
 {_CAPABILITY_GUIDE}
 
 Generate a revised DAG for ONLY the remaining uncompleted work. Do NOT repeat or reuse any Preserved Step IDs; use fresh IDs and put required upstream IDs under "dependencies" (not "depends_on").
+Preserve all completed outputs and artifact paths. If the remaining issue is missing proof, prefer one focused verification step using the exact registered paths instead of recreating completed work or splitting one atomic operation into multiple production steps.
+Every downstream filesystem step must receive and use the exact paths from Available Artifacts or the run objective; never search default user folders when a run-scoped path is available.
 Never hardcode calculated totals or "Match confirmed" text into write_file for a verification step — require run_powershell to dynamically evaluate the expression and compare honestly against observed values.
 Output strictly JSON using exact keys ("id", "description", "agent_type", "dependencies", "instructions", "constraints", "expected_outcome", "requires_gui", "requires_human_approval", "approval_prompt"):
 {_STEP_JSON_SCHEMA}"""
@@ -339,6 +341,7 @@ Respond strictly JSON:
             "Verify whether the entire user objective has been genuinely accomplished.\n"
             "Judge strictly against concrete step results, deliverables, and verified disk checks.\n"
             "Check content_preview and valid_format in verified_files_on_disk to confirm written files exist, are non-empty (valid_format!=false, bytes>0), contain genuine extracted facts (not generic placeholder text), and satisfy all calculations or comparisons accurately. NEVER mark objective_achieved=true if any requested .xlsx, .pdf, .csv, or text file is missing, 0 bytes, or has valid_format=false.\n\n"
+            "When __semantic_contract__ is present, treat it as a deterministic source-to-output audit. Any listed mismatch means the objective is not achieved, even when the output has valid structure, the expected row count, or plausible-looking values. Never accept values that are not grounded in an upstream artifact.\n\n"
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
             'Respond strictly JSON: {"objective_achieved": true/false, "answer": "final user-facing answer summarizing results/paths", '
             '"evidence": ["observed proof items"], "unmet_conditions": ["anything missing if false"]}'

@@ -1,6 +1,7 @@
 import os
 import json
 import base64
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -8,6 +9,7 @@ from enum import Enum
 from pydantic import BaseModel, Field, ValidationError
 from openai import OpenAI
 from dotenv import load_dotenv
+from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
 from .models import ToolCall, ExecutionError, ErrorType
 from .tracer import record_event
 from .prompts import SYSTEM_PROMPT
@@ -314,8 +316,20 @@ class LLMEngine:
             }
             if timeout:
                 request["timeout"] = timeout
+            def _invoke(req_kwargs: Dict[str, Any]):
+                raise_if_cancelled()
+                executor = ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(cls.get_client().chat.completions.create, **req_kwargs)
+                try:
+                    return wait_future_cancellable(future, timeout=timeout)
+                except FuturesTimeoutError as exc:
+                    raise TimeoutError(f"DesktopAgent LLM call to {model_name} exceeded {timeout}s.") from exc
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
             try:
-                response = cls.get_client().chat.completions.create(**request)
+                response = _invoke(request)
+            except RunCancelledError:
+                raise
             except Exception as cap_error:
                 if cls._is_max_tokens_error(cap_error) and resolved_max_tokens > DEFAULT_MAX_TOKENS:
                     fallback_tokens = 8192 if resolved_max_tokens > 8192 else DEFAULT_MAX_TOKENS
@@ -329,7 +343,7 @@ class LLMEngine:
                     )
                     request["max_tokens"] = fallback_tokens
                     resolved_max_tokens = fallback_tokens
-                    response = cls.get_client().chat.completions.create(**request)
+                    response = _invoke(request)
                 else:
                     raise
             choice = response.choices[0]
@@ -354,6 +368,8 @@ class LLMEngine:
                 reasoning_chars=len(reasoning_content),
             )
             return raw, finish_reason
+        except RunCancelledError:
+            raise
         except Exception as error:
             record_event(
                 "LLM",

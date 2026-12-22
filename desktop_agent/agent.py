@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 from openai import APIConnectionError, APITimeoutError
 
+from capabilities.cancellation import RunCancelledError
+
 from .com_context import com_initialized
 from .models import (
     AgentStatus,
@@ -121,6 +123,17 @@ class TaskManager:
                     answer=result.answer,
                     outcome=result.outcome,
                     total_actions=state.total_actions,
+                )
+                return result
+            except RunCancelledError:
+                state.status = AgentStatus.CANCELLED
+                state.terminal_reason = "Task cancelled by user."
+                record_event("STATE", "status_changed", status=state.status, reason="cancelled")
+                result = ResultManager.build(state)
+                recorder.emit(
+                    "TASK", "task_finished", status=result.status,
+                    summary=result.summary, answer=result.answer,
+                    outcome=result.outcome, total_actions=state.total_actions,
                 )
                 return result
             except (APIConnectionError, APITimeoutError) as error:

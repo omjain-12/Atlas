@@ -6,6 +6,8 @@ from pathlib import Path
 import threading
 from typing import Any, Callable, Dict, Optional
 
+from capabilities.cancellation import RunCancelledError, is_cancelled
+
 from .agent_state import (
     AgentState,
     AgentStatus,
@@ -20,6 +22,7 @@ from .agent_state import (
     WorkerReport,
 )
 from .artifact_evidence import register_artifacts
+from .data_contract import validate_downstream_records
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
@@ -71,10 +74,16 @@ class MainExecutionController:
         state_lock = threading.Lock()
         iterations = 0
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            in_flight: Dict[Future, TaskStep] = {}
-
+        pool = ThreadPoolExecutor(max_workers=4)
+        in_flight: Dict[Future, TaskStep] = {}
+        cancelled_exit = False
+        try:
             while True:
+                if is_cancelled():
+                    cancelled_exit = True
+                    MainExecutionController._mark_cancelled(state)
+                    break
+
                 iterations += 1
                 if iterations > MainExecutionController.MAX_ITERATIONS:
                     MainExecutionController._drain_futures(in_flight, state, state_lock)
@@ -150,6 +159,10 @@ class MainExecutionController:
 
                     dispatched_any = False
                     for step in ready_steps:
+                        if is_cancelled():
+                            cancelled_exit = True
+                            MainExecutionController._mark_cancelled(state)
+                            break
                         effective_max_time = MainExecutionController._effective_max_time_seconds(
                             state, in_flight
                         )
@@ -217,7 +230,17 @@ class MainExecutionController:
                         continue
 
                     if in_flight:
-                        done_futures, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                        done_futures, _ = wait(
+                            list(in_flight.keys()),
+                            timeout=0.5,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        if is_cancelled():
+                            cancelled_exit = True
+                            MainExecutionController._mark_cancelled(state)
+                            break
+                        if not done_futures:
+                            continue
                         for fut in done_futures:
                             step = in_flight.pop(fut)
                             with state_lock:
@@ -274,6 +297,27 @@ class MainExecutionController:
                 else:
                     state.status = AgentStatus.FAILED
                     break
+        except RunCancelledError:
+            cancelled_exit = True
+            MainExecutionController._mark_cancelled(state)
+            raise
+        finally:
+            if cancelled_exit:
+                for fut in list(in_flight.keys()):
+                    fut.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True)
+
+    @staticmethod
+    def _mark_cancelled(state: AgentState) -> None:
+        state.status = AgentStatus.CANCELLED
+        state.pending_human_request = None
+        for step in state.plan:
+            if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
+                step.status = TaskStepStatus.CANCELLED
+                step.result_summary = step.result_summary or "Cancelled by user."
+        record_event("STATE", "run_cancelled", reason="Cancelled by user.")
 
     @staticmethod
     def _drain_futures(
@@ -411,7 +455,8 @@ class MainExecutionController:
                 else WorkerAdapter.build_task_kwargs(step, description, state, browser_agent)
             )
             result = browser_agent.execute_task(description, **kwargs)
-            return WorkerAdapter.extract_report(step, result)
+            report = WorkerAdapter.extract_report(step, result)
+            return WorkerAdapter.persist_browser_result(state, step, report)
 
         if step.agent_type == AgentType.DESKTOP:
             if desktop_agent is None:
@@ -501,7 +546,28 @@ class MainExecutionController:
         if report.trace_path:
             step.trace_path = report.trace_path
 
-        register_artifacts(state, step, report.artifacts)
+        evidence_text = [
+            state.task.objective,
+            *state.task.requirements,
+            *state.task.constraints,
+            step.description,
+            step.expected_outcome,
+            *step.instructions,
+            *step.constraints,
+            report.summary,
+            report.answer,
+            *report.evidence,
+        ]
+        register_artifacts(state, step, report.artifacts, texts=evidence_text)
+
+        contract_errors = validate_downstream_records(state, step)
+        if contract_errors:
+            for error in contract_errors:
+                if error not in report.errors:
+                    report.errors.append(error)
+                if error not in report.unmet_conditions:
+                    report.unmet_conditions.append(error)
+            report.objective_achieved = False
 
         record_event(
             "WORKER",
@@ -565,6 +631,18 @@ class MainExecutionController:
                 step_succeeded=False,
                 summary=reason,
                 rejection_reason=reason,
+            )
+            return
+
+        if is_cancelled():
+            step.status = TaskStepStatus.CANCELLED
+            step.result_summary = report.summary or "Cancelled by user."
+            state.status = AgentStatus.CANCELLED
+            MainExecutionController._record_step_evaluated(
+                step,
+                step_succeeded=False,
+                summary=step.result_summary,
+                rejection_reason=step.result_summary,
             )
             return
 
@@ -772,6 +850,9 @@ class MainExecutionController:
             return True
 
         raw_reply = human_handler(request)
+        if is_cancelled():
+            MainExecutionController._mark_cancelled(state)
+            return False
         if isinstance(raw_reply, HumanDecision):
             decision = raw_reply
         elif isinstance(raw_reply, bool):

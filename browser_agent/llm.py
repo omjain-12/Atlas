@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
+
 from .models import AgentOutput, ToolCall
 
 
@@ -435,10 +437,11 @@ class LLMEngine:
                         len(request_messages),
                         msg_stats["prompt_chars"],
                     )
+                    raise_if_cancelled()
                     executor = ThreadPoolExecutor(max_workers=1)
                     future = executor.submit(litellm.completion, **kwargs)
                     try:
-                        response = future.result(timeout=hard_timeout)
+                        response = wait_future_cancellable(future, timeout=hard_timeout)
                     except FuturesTimeoutError as exc:
                         raise TimeoutError(
                             f"LLM call to {model} exceeded {hard_timeout:g}s wall-clock deadline."
@@ -467,6 +470,8 @@ class LLMEngine:
                         usage=usage,
                     )
                     return (content or "{}"), finish_reason
+                except RunCancelledError:
+                    raise
                 except Exception as exc:
                     last_error = exc
                     _record_event(

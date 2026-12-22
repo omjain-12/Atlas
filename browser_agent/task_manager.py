@@ -2,6 +2,8 @@ from contextlib import nullcontext
 
 from loguru import logger
 
+from capabilities.cancellation import RunCancelledError
+
 from .execution import BrowserExecutionController
 from .message_manager import MessageManager
 from .models import (
@@ -100,12 +102,16 @@ class BrowserTaskManager:
                 registry.runtime.directory,
                 task=task,
             ) as recorder:
-                BrowserExecutionController.run(
-                    state,
-                    observation_manager,
-                    registry,
-                    message_manager,
-                )
+                try:
+                    BrowserExecutionController.run(
+                        state,
+                        observation_manager,
+                        registry,
+                        message_manager,
+                    )
+                except RunCancelledError:
+                    state.status = AgentStatus.CANCELLED
+                    record_event("STATE", "status_changed", status=state.status, reason="cancelled")
                 state.artifact_paths = registry.runtime.artifacts[:]
                 result = ResultManager.build(state)
                 record_event("RESULT", "task_finished", result=result)

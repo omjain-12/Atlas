@@ -3,7 +3,8 @@ from typing import Any, Dict, List
 import zipfile
 
 from .agent_state import AgentState, AgentStatus, TaskStepStatus
-from .artifact_evidence import file_evidence, paths_in_text
+from .artifact_evidence import file_evidence, referenced_paths
+from .data_contract import semantic_contract_errors
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
@@ -41,6 +42,17 @@ class MainVerifier:
             step_summaries.append(entry)
 
         verified_files = MainVerifier._verify_files_on_disk(state)
+        contract_errors = semantic_contract_errors(state)
+        verified_files["__semantic_contract__"] = {
+            "valid_format": not contract_errors,
+            "errors": contract_errors,
+        }
+        if contract_errors:
+            reason = "Semantic accuracy contract failed: " + "; ".join(contract_errors)
+            state.status = AgentStatus.FAILED
+            state.errors.extend(item for item in contract_errors if item not in state.errors)
+            record_event("VERIFICATION", "objective_rejected", reason=reason, unmet=contract_errors)
+            return
         prompt = MainContextManager.build_verification_prompt(
             state, step_summaries, verified_files
         )
@@ -61,6 +73,7 @@ class MainVerifier:
         if achieved:
             state.status = AgentStatus.COMPLETED
             state.final_answer = answer or MainVerifier._fallback_answer(state)
+            state.errors.clear()
             record_event(
                 "VERIFICATION",
                 "objective_verified",
@@ -84,16 +97,12 @@ class MainVerifier:
     @staticmethod
     def _verify_files_on_disk(state: AgentState) -> Dict[str, Any]:
         candidates: Dict[str, str] = dict(state.artifact_registry)
+        referenced = [state.task.objective, *state.task.requirements, *state.task.constraints]
         for step in state.plan:
-            for text in (step.answer, step.result_summary, step.expected_outcome):
-                if not text:
-                    continue
-                for match in paths_in_text(text):
-                    candidates.setdefault(f"detected:{match}", match)
-        for text in [state.task.objective, *state.task.requirements]:
-            for match in paths_in_text(text):
-                if Path(match).is_file():
-                    candidates.setdefault(f"detected:{match}", match)
+            referenced.extend((step.description, step.answer, step.result_summary, step.expected_outcome))
+            referenced.extend(step.instructions)
+            referenced.extend(step.constraints)
+        candidates.update(referenced_paths(referenced, [state.run_dir]))
 
         results: Dict[str, Any] = {}
         for alias, raw_path in candidates.items():

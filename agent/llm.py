@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 from openai import APIConnectionError, APITimeoutError, AuthenticationError, BadRequestError, OpenAI
 from pydantic import BaseModel, Field
 
+from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
+
 from .tracer import record_event
 
 load_dotenv()
@@ -281,6 +283,7 @@ class MainLLMEngine:
 
         for model_name in models:
             for attempt in range(2):
+                raise_if_cancelled()
                 started = time.monotonic()
                 record_event(
                     "LLM",
@@ -313,7 +316,7 @@ class MainLLMEngine:
                     executor = ThreadPoolExecutor(max_workers=1)
                     future = executor.submit(client.chat.completions.create, **request)
                     try:
-                        response = future.result(timeout=hard_timeout)
+                        response = wait_future_cancellable(future, timeout=hard_timeout)
                     except FuturesTimeoutError as exc:
                         raise TimeoutError(
                             f"MainAgent LLM call to {model_name} exceeded {hard_timeout:g}s."
@@ -361,6 +364,8 @@ class MainLLMEngine:
                         reasoning_chars=len(reasoning_content),
                     )
                     return raw
+                except RunCancelledError:
+                    raise
                 except Exception as exc:
                     last_error = exc
                     record_event(

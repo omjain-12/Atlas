@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
 from .tracer import ensure_session_run_dir
 from .artifact_evidence import paths_in_text
+from .data_contract import persist_browser_contract
 
 _PLUMBING_FILENAMES = {
     "observations.jsonl",
@@ -102,6 +103,15 @@ class WorkerAdapter:
                 retry_note += " If a previous attempt already created the target folder or moved some files out of artifacts\\, check destination paths with Test-Path before re-moving source artifacts."
             instructions.append(retry_note)
 
+        if state.artifact_registry:
+            paths = ", ".join(
+                f"{alias}={path}" for alias, path in state.artifact_registry.items()
+            )
+            instructions.append(
+                "Use these exact run-scoped artifact paths when reading or verifying files; do not substitute a default folder: "
+                + paths
+            )
+
         instructions.extend(item for item in step.instructions if item)
 
         if step.agent_type == AgentType.BROWSER:
@@ -118,6 +128,16 @@ class WorkerAdapter:
             constraints.append(
                 "Operate strictly on the Windows desktop and local filesystem using the provided content and paths."
             )
+            contract_paths = WorkerAdapter._upstream_contract_paths(step, state)
+            if contract_paths:
+                instructions.append(
+                    "AUTHORITATIVE UPSTREAM DATA CONTRACT: read the following Browser result artifact(s) before "
+                    "writing any output: " + ", ".join(contract_paths) + ". Copy the records and field values "
+                    "exactly from the contract. Do not invent, enrich, normalize, or substitute names, locations, "
+                    "IDs, dates, or numbers. For tabular output, preserve the exact source headers and rows. If "
+                    "the contract does not contain the required records, stop and report insufficient upstream data "
+                    "instead of guessing."
+                )
 
         expected_outcome = step.expected_outcome.strip() or description
         task_context = dict(state.shared_workspace)
@@ -133,6 +153,20 @@ class WorkerAdapter:
             candidate_kwargs["budget"] = budget
 
         return WorkerAdapter._filter_supported_kwargs(worker_agent, candidate_kwargs)
+
+    @staticmethod
+    def _upstream_contract_paths(step: TaskStep, state: AgentState) -> List[str]:
+        step_map = {item.id: item for item in state.plan}
+        paths: List[str] = []
+        for dependency_id in step.dependencies:
+            dependency = step_map.get(dependency_id)
+            if not dependency:
+                continue
+            for alias, path in dependency.produced_artifacts.items():
+                if "browser_result" in alias.casefold() or path.casefold().endswith("_browser_result.json"):
+                    if path not in paths:
+                        paths.append(path)
+        return paths
 
     @staticmethod
     def _filter_supported_kwargs(worker_agent: Any, candidate_kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -237,6 +271,11 @@ class WorkerAdapter:
             return ""
 
         combined = "\n\n".join(sections)
+        if state.artifact_registry:
+            registry = "\n".join(
+                f"- {alias}: {path}" for alias, path in state.artifact_registry.items()
+            )
+            combined += f"\n\n[Run artifact registry]\n{registry}"
         if len(combined) <= _INLINE_HANDOFF_LIMIT or (is_main_consumer and len(combined) <= 32000):
             return "Upstream task data:\n" + combined
 
@@ -381,7 +420,7 @@ class WorkerAdapter:
             human_prompt = extracted.get("prompt") or human_reason
             human_context = extracted.get("context") or {}
 
-        return WorkerReport(
+        report = WorkerReport(
             status=status,
             objective_achieved=objective_achieved,
             verification_level=verification_level,
@@ -399,6 +438,29 @@ class WorkerAdapter:
             human_context=human_context,
             metadata=metadata_dict,
         )
+        return report
+
+    @staticmethod
+    def persist_browser_result(state: AgentState, step: TaskStep, report: WorkerReport) -> WorkerReport:
+        if step.agent_type != AgentType.BROWSER:
+            return report
+        try:
+            path = persist_browser_contract(state, step, report)
+        except OSError as exc:
+            report.errors.append(f"BROWSER_CONTRACT_WRITE_ERROR: {exc}")
+            report.objective_achieved = False
+            report.retriable = False
+            return report
+        if path:
+            alias = f"{step.id}:browser_result"
+            report.artifacts[alias] = path
+            try:
+                report.deliverable_contents["browser_result.json"] = Path(path).read_text(
+                    encoding="utf-8"
+                )[:_MAX_DELIVERABLE_CHARS]
+            except OSError:
+                pass
+        return report
 
     @staticmethod
     def _extract_human_from_trace(trace_path: Optional[str]) -> Dict[str, Any]:

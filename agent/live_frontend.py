@@ -14,13 +14,16 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import queue
+import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
+import uuid
 import webbrowser
 
 from dotenv import load_dotenv
@@ -30,6 +33,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from agent import HumanInterventionRequest, MainAgent
+from capabilities.cancellation import RunCancelledError
 from agent.tracer import (
     DEFAULT_RUNS_ROOT,
     add_live_listener as add_main_listener,
@@ -259,6 +263,8 @@ class LiveRunManager:
             is_fresh = self._agent is None or self._status in {"IDLE"}
             if is_fresh:
                 self._agent = self._agent_factory(self._handle_human_intervention)
+            if hasattr(self._agent, "reset_cancel"):
+                self._agent.reset_cancel()
             if is_fresh and hasattr(self._agent, "get_state"):
                 from agent.benchmark_presets import record_submission
                 record_submission(prompt, self._agent.get_state().session_id)
@@ -281,6 +287,28 @@ class LiveRunManager:
             self._run_thread = thread
             thread.start()
             return {"started": True, "objective": prompt}
+
+    def stop_task(self) -> Dict[str, Any]:
+        with self._lock:
+            if not self._running:
+                raise RuntimeError("No task is currently running.")
+            self._status = "CANCELLING"
+            self._channels["main"]["status"] = "CANCELLING"
+            agent = self._agent
+            if agent is not None and hasattr(agent, "cancel"):
+                agent.cancel()
+            if self._pending_hitl is not None:
+                self._hitl_reply = "Cancel"
+                self._hitl_event.set()
+            self._publish_synthetic_locked(
+                channel_id="main",
+                source="MAIN",
+                phase="STATE",
+                event="cancel_requested",
+                data={"reason": "Stop requested from frontend."},
+            )
+            self._broadcast_locked({"type": "snapshot", "snapshot": self.snapshot()})
+            return {"stopping": True, "status": self._status}
 
     def _run_worker(self, agent: Any, prompt: str) -> None:
         try:
@@ -305,6 +333,14 @@ class LiveRunManager:
                         self._register_path_locked(p)
                 self._final_result = dumped
                 self._channels["main"]["status"] = raw_status
+                self._broadcast_locked({"type": "snapshot", "snapshot": self.snapshot()})
+        except RunCancelledError:
+            with self._lock:
+                self._running = False
+                self._finished_at = time.time()
+                self._status = "CANCELLED"
+                self._final_result = {"status": "CANCELLED", "summary": "Task cancelled by user."}
+                self._channels["main"]["status"] = "CANCELLED"
                 self._broadcast_locked({"type": "snapshot", "snapshot": self.snapshot()})
         except Exception as exc:
             with self._lock:
@@ -715,7 +751,12 @@ class LiveRunManager:
             self._subscribers[:] = [q for q in self._subscribers if q not in dead]
 
 
-def _make_handler(manager: LiveRunManager):
+def _make_handler(
+    manager: LiveRunManager,
+    *,
+    boot_id: str = "",
+    on_restart: Optional[Callable[[bool], None]] = None,
+):
     class LiveFrontendHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -789,6 +830,7 @@ def _make_handler(manager: LiveRunManager):
                 self._send_json(
                     HTTPStatus.OK,
                     {
+                        "boot_id": boot_id,
                         "snapshot": manager.snapshot(),
                         "events": manager.get_events_since(after),
                         "benchmarks": _load_benchmarks(),
@@ -884,6 +926,10 @@ def _make_handler(manager: LiveRunManager):
                     out = manager.start_task(str(body.get("objective") or ""))
                     self._send_json(HTTPStatus.OK, out)
                     return
+                if path == "/api/stop":
+                    out = manager.stop_task()
+                    self._send_json(HTTPStatus.OK, out)
+                    return
                 if path == "/api/hitl":
                     out = manager.submit_hitl_reply(str(body.get("reply") or ""))
                     self._send_json(HTTPStatus.OK, out)
@@ -891,6 +937,26 @@ def _make_handler(manager: LiveRunManager):
                 if path == "/api/reset":
                     out = manager.reset_session()
                     self._send_json(HTTPStatus.OK, out)
+                    return
+                if path == "/api/restart":
+                    force = bool(body.get("force", False))
+                    if manager.snapshot().get("running") and not force:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "A task is currently running. Confirm to force restart."},
+                        )
+                        return
+                    if on_restart is None:
+                        self._send_json(
+                            HTTPStatus.NOT_IMPLEMENTED,
+                            {"error": "Restart is not enabled for this server instance."},
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"restarting": True, "boot_id": boot_id, "pid": os.getpid()},
+                    )
+                    on_restart(force)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except ValueError as exc:
@@ -908,14 +974,28 @@ class AtlasThreadingServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def _build_restart_command(host: str, port: int) -> List[str]:
+    entry = Path(sys.argv[0]) if sys.argv else ROOT_DIR / "frontend.py"
+    if entry.name == "__main__.py" or not entry.is_file():
+        cmd = [sys.executable, "-m", "agent.live_frontend"]
+    else:
+        cmd = [sys.executable, str(entry.resolve())]
+    cmd.extend(["--host", host, "--port", str(port), "--no-open"])
+    return cmd
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     manager: Optional[LiveRunManager] = None,
+    boot_id: Optional[str] = None,
+    on_restart: Optional[Callable[[bool], None]] = None,
 ) -> Tuple[AtlasThreadingServer, LiveRunManager]:
     live_manager = manager or LiveRunManager()
-    handler = _make_handler(live_manager)
+    server_boot_id = boot_id or uuid.uuid4().hex[:12]
+    handler = _make_handler(live_manager, boot_id=server_boot_id, on_restart=on_restart)
     server = AtlasThreadingServer((host, port), handler)
+    server.boot_id = server_boot_id  # type: ignore[attr-defined]
     return server, live_manager
 
 
@@ -924,7 +1004,21 @@ def serve_live_frontend(
     port: int = 8765,
     open_browser: bool = True,
 ) -> None:
-    server, manager = create_server(host=host, port=port)
+    restart_requested = threading.Event()
+    server_holder: List[AtlasThreadingServer] = []
+
+    def _request_restart(_force: bool) -> None:
+        if restart_requested.is_set():
+            return
+        restart_requested.set()
+        def _stop() -> None:
+            time.sleep(0.2)
+            if server_holder:
+                server_holder[0].shutdown()
+        threading.Thread(target=_stop, name="AtlasRestartTrigger", daemon=True).start()
+
+    server, manager = create_server(host=host, port=port, on_restart=_request_restart)
+    server_holder.append(server)
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}/"
     print(f"Atlas Live Test Console running at: {url}")
@@ -936,9 +1030,15 @@ def serve_live_frontend(
     except KeyboardInterrupt:
         print("\nShutting down Atlas Live Test Console...")
     finally:
-        server.shutdown()
+        if not restart_requested.is_set():
+            server.shutdown()
         server.server_close()
         manager.close()
+
+    if restart_requested.is_set():
+        cmd = _build_restart_command(host=host, port=actual_port)
+        print(f"Restarting Atlas Live Test Console: {' '.join(cmd)}")
+        subprocess.Popen(cmd, cwd=str(ROOT_DIR))
 
 
 _FRONTEND_HTML = r"""<!DOCTYPE html>
@@ -982,7 +1082,7 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
   }
   .status-IDLE { color: var(--muted); }
   .status-RUNNING { color: var(--browser); border-color: rgba(34,211,238,0.4); background: rgba(34,211,238,0.08); }
-  .status-WAITING_FOR_HUMAN { color: var(--warn); border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.1); }
+  .status-WAITING_FOR_HUMAN, .status-CANCELLING { color: var(--warn); border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.1); }
   .status-COMPLETED { color: var(--ok); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.08); }
   .status-FAILED, .status-CANCELLED { color: var(--err); border-color: rgba(248,113,113,0.4); background: rgba(248,113,113,0.08); }
   .metrics { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
@@ -1040,6 +1140,8 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
   }
   .history-link:hover { background: rgba(56, 189, 248, 0.12); }
   button.warn { background: rgba(251,191,36,0.16); border-color: var(--warn); color: var(--warn); }
+  button.danger { background: rgba(248,113,113,0.16); border-color: var(--err); color: var(--err); }
+  button.danger:hover:not(:disabled) { background: rgba(248,113,113,0.28); border-color: var(--err); }
   select {
     border-radius: 8px; border: 1px solid var(--border); background: #0c1220; color: var(--text);
     padding: 6px 8px; font-size: 12px; max-width: 340px;
@@ -1172,6 +1274,7 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
     <div class="composer-row">
       <textarea id="taskInput" placeholder="Enter a task for MainAgent (Ctrl+Enter to run, or enter follow-up after completion)..."></textarea>
       <button id="runBtn" class="primary">Run Task</button>
+      <button id="stopBtn" class="danger" disabled title="Cancel the active run and interrupt in-flight LLM/tool calls">Stop Run</button>
     </div>
     <div class="controls-row">
       <select id="benchSelect"><option value="">-- Choose benchmark preset --</option></select>
@@ -1180,6 +1283,7 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
       <button id="autoScrollBtn">Auto-scroll: ON</button>
       <button id="historyBtn">History</button>
       <button id="resetBtn">New Session / Clear</button>
+      <button id="restartBtn" class="warn" title="Restart the Python frontend server process to load updated code">Restart Server</button>
     </div>
     <div id="benchmarkInfo" style="white-space:pre-wrap;padding:8px;font-size:13px" aria-live="polite"></div>
     <div id="hitlBanner" class="hitl-banner">
@@ -1237,6 +1341,8 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
 
 <script>
 const state = {
+  bootId: null,
+  restarting: false,
   snapshot: null,
   events: [],
   seenSeq: 0,
@@ -1373,6 +1479,10 @@ function renderHeader() {
 
   el("runBtn").disabled = !!snap.running;
   el("resetBtn").disabled = !!snap.running;
+  const stopBtn = el("stopBtn");
+  const isCancelling = st === "CANCELLING";
+  stopBtn.disabled = !snap.running || isCancelling;
+  stopBtn.textContent = isCancelling ? "Stopping..." : "Stop Run";
 
   const hb = el("hitlBanner");
   if (snap.pending_hitl) {
@@ -1593,6 +1703,18 @@ async function runTask() {
   }
 }
 
+async function stopTask() {
+  const btn = el("stopBtn");
+  btn.disabled = true;
+  btn.textContent = "Stopping...";
+  try {
+    await postJson("/api/stop", {});
+  } catch (err) {
+    alert(err.message);
+    renderHeader();
+  }
+}
+
 async function sendHitl(reply) {
   try {
     await postJson("/api/hitl", { reply });
@@ -1686,6 +1808,7 @@ setInterval(() => {
 async function bootstrap() {
   const res = await fetch("/api/state?after=0");
   const data = await res.json();
+  state.bootId = data.boot_id || null;
   state.snapshot = data.snapshot;
   state.benchmarks = data.benchmarks || [];
   applyEvents(data.events);
@@ -1704,6 +1827,7 @@ async function bootstrap() {
 }
 
 el("runBtn").onclick = runTask;
+el("stopBtn").onclick = stopTask;
 el("taskInput").addEventListener("keydown", (e) => { if (e.ctrlKey && e.key === "Enter") runTask(); });
 el("hitlReplyInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendCustomHitl(); });
 el("loadBenchBtn").onclick = async () => {
@@ -1782,6 +1906,56 @@ el("historyModal").addEventListener("click", (e) => {
 el("resetBtn").onclick = async () => {
   try { await postJson("/api/reset", {}); } catch (err) { alert(err.message); }
 };
+async function restartServer() {
+  if (state.restarting) return;
+  const isRunning = !!(state.snapshot && state.snapshot.running);
+  if (isRunning && !confirm("A task is currently running. Restart the frontend server anyway?")) {
+    return;
+  }
+  const btn = el("restartBtn");
+  const origLabel = btn.textContent;
+  state.restarting = true;
+  btn.disabled = true;
+  btn.textContent = "Restarting...";
+  const oldBootId = state.bootId;
+  if (state.es) { state.es.close(); state.es = null; }
+  try {
+    await postJson("/api/restart", { force: isRunning });
+  } catch (err) {
+    state.restarting = false;
+    btn.disabled = false;
+    btn.textContent = origLabel;
+    connectStream();
+    alert("Restart failed: " + err.message);
+    return;
+  }
+  const deadline = Date.now() + 20000;
+  const poll = async () => {
+    if (Date.now() > deadline) {
+      state.restarting = false;
+      btn.disabled = false;
+      btn.textContent = origLabel;
+      connectStream();
+      alert("Server did not come back within 20 seconds. Check the terminal.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/state?after=0", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.boot_id && data.boot_id !== oldBootId) {
+          window.location.reload();
+          return;
+        }
+      }
+    } catch (_err) {
+      // Expected while the server is restarting.
+    }
+    setTimeout(poll, 400);
+  };
+  setTimeout(poll, 500);
+}
+el("restartBtn").onclick = restartServer;
 document.querySelectorAll(".filter-chip").forEach((chip) => {
   chip.onclick = () => {
     document.querySelectorAll(".filter-chip").forEach((c) => c.classList.remove("on"));

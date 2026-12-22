@@ -3,6 +3,8 @@ from time import monotonic
 import os
 import re
 
+from capabilities.cancellation import is_cancelled
+
 from .models import (
     ActionRecord,
     AgentStatus,
@@ -85,6 +87,12 @@ class ExecutionController:
         truncation_escalations = 0
 
         while state.status == AgentStatus.EXECUTING:
+            if is_cancelled():
+                state.status = AgentStatus.CANCELLED
+                state.terminal_reason = "Task cancelled by user."
+                record_event("STATE", "status_changed", status=state.status, reason="cancelled")
+                break
+
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
             if elapsed >= state.task.budget.max_time_seconds:
                 ExecutionController._fail(state, "time_budget_exhausted")
@@ -291,6 +299,12 @@ class ExecutionController:
             else None
         )
         for index, tool_call in enumerate(tool_calls):
+            if is_cancelled():
+                stop_sequence("cancelled")
+                state.status = AgentStatus.CANCELLED
+                state.terminal_reason = "Task cancelled by user."
+                record_event("STATE", "status_changed", status=state.status, reason="cancelled")
+                return
             objective = state.task.objective.lower()
             creating_document = re.search(r"\b(create|start|make)\b.*\b(new|document|note|file)\b", objective)
             keys = [str(key).lower() for key in tool_call.arguments.get("keys", [])]

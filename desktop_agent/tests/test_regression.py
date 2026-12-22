@@ -158,6 +158,30 @@ class VerificationRegressionTests(unittest.TestCase):
         self.assertEqual(self.state.status, AgentStatus.EXECUTING)
         self.assertIn("Perform the requested operation", self.state.verification_feedback)
 
+    def test_csv_type_headers_do_not_turn_export_into_typing_goal(self):
+        task = DesktopTask(
+            objective="Create a CSV file with SupplierID,Name,City columns",
+            instructions=["Do not include type headers."],
+            context={"requires_gui": False},
+        )
+        state = DesktopAgentState(
+            task=task,
+            trajectory=LocalTrajectory(objective=task.objective, milestones=[Milestone(
+                description="Create CSV",
+                completion_condition="CSV exists",
+                requires_action=True,
+            )]),
+        )
+        action = ToolCall(tool_name="run_powershell", arguments={"command": "Export-Csv"})
+        state.action_history.append(ActionRecord(
+            milestone_id=state.trajectory.milestones[0].milestone_id,
+            observation=self.observation,
+            llm_intent="Create CSV",
+            tool_call=action,
+            tool_result=ToolResult(success=True),
+        ))
+        self.assertEqual(VerificationManager.required_action_ids(state), {action.call_id})
+
     def test_planning_timeout_returns_failed_result(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             "os.environ", {"DESKTOP_AGENT_TRACE_DIR": directory}

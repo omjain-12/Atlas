@@ -3,12 +3,80 @@ import unittest
 from pathlib import Path
 
 from agent.agent_state import AgentState, AgentType, TaskStep, TaskStepStatus, WorkerReport
-from agent.artifact_evidence import paths_in_text, register_artifacts
+from agent.artifact_evidence import filenames_in_text, paths_in_text, referenced_paths, register_artifacts
+from agent.data_contract import semantic_contract_errors, validate_downstream_records
 from agent.worker_adapter import WorkerAdapter
 from agent.verification import MainVerifier
 
 
 class EvidenceTests(unittest.TestCase):
+    def _browser_and_desktop_state(self, root: Path, output_rows: str):
+        state = AgentState(run_dir=str(root))
+        browser = TaskStep(id='s1', description='Extract supplier rows', agent_type=AgentType.BROWSER,
+                           status=TaskStepStatus.COMPLETED)
+        browser.worker_report = WorkerReport(
+            status='COMPLETED',
+            summary=(
+                '| SupplierID | Name | City |\n'
+                '|---|---|---|\n'
+                '| S001 | Supplier 1 | City 1 |\n'
+                '| S002 | Supplier 2 | City 2 |\n'
+            ),
+        )
+        browser.worker_report = WorkerAdapter.persist_browser_result(state, browser, browser.worker_report)
+        register_artifacts(state, browser, browser.worker_report.artifacts)
+
+        output = root / 'suppliers.csv'
+        output.write_text(output_rows, encoding='utf-8')
+        desktop = TaskStep(id='s2', description='Write supplier CSV', agent_type=AgentType.DESKTOP,
+                           dependencies=['s1'], status=TaskStepStatus.COMPLETED,
+                           produced_artifacts={'s2:suppliers.csv': str(output)})
+        desktop.worker_report = WorkerReport(status='COMPLETED', artifacts={'s2:suppliers.csv': str(output)})
+        state.plan = [browser, desktop]
+        return state, browser, desktop, output
+
+    def test_browser_result_is_persisted_as_structured_contract(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, browser, _, _ = self._browser_and_desktop_state(
+                root, 'SupplierID,Name,City\nS001,Supplier 1,City 1\nS002,Supplier 2,City 2\n'
+            )
+            contract = Path(browser.worker_report.artifacts['s1:browser_result'])
+            payload = __import__('json').loads(contract.read_text(encoding='utf-8'))
+            self.assertEqual(payload['contract_type'], 'atlas.browser.result')
+            self.assertEqual(payload['tables'][0]['rows'][0]['Name'], 'Supplier 1')
+            self.assertIn('s1:browser_result', state.artifact_registry)
+
+    def test_desktop_contract_is_exactly_checked(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, _, desktop, _ = self._browser_and_desktop_state(
+                root, 'SupplierID,Name,City\nS001,Acme Corporation,New York\nS002,Supplier 2,City 2\n'
+            )
+            errors = validate_downstream_records(state, desktop)
+            self.assertTrue(errors)
+            self.assertIn('row 2', errors[0])
+            self.assertTrue(semantic_contract_errors(state))
+
+    def test_desktop_contract_accepts_exact_rows_and_is_passed_directly(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, browser, desktop, _ = self._browser_and_desktop_state(
+                root, 'SupplierID,Name,City\nS001,Supplier 1,City 1\nS002,Supplier 2,City 2\n'
+            )
+            errors = validate_downstream_records(state, desktop)
+            self.assertEqual(errors, [])
+            kwargs = WorkerAdapter.build_task_kwargs(
+                desktop, desktop.description, state, type('Worker', (), {'execute_task': lambda self, *a, **k: None})()
+            )
+            instructions = '\n'.join(kwargs['instructions'])
+            self.assertIn(browser.worker_report.artifacts['s1:browser_result'], instructions)
+            self.assertIn('Copy the records and field values exactly', instructions)
+
+    def test_filename_detection_does_not_capture_prose_as_a_path(self):
+        names = filenames_in_text('Confirmed successful export of 12 unique suppliers to suppliers.csv')
+        self.assertEqual(names, ['suppliers.csv'])
+
     def test_full_paths_and_distinct_aliases(self):
         with tempfile.TemporaryDirectory() as td:
             first = Path(td) / 'Notes for Friday' / 'report.txt'
@@ -34,6 +102,25 @@ class EvidenceTests(unittest.TestCase):
             register_artifacts(state, step, {'note': str(path)})
             self.assertEqual(state.artifact_metadata['note']['producer_step'], 's1')
             self.assertIn('évidence', state.artifact_metadata['note']['content_preview'])
+
+    def test_bare_output_names_resolve_next_to_run_scoped_full_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'run folder'
+            root.mkdir()
+            source = root / 'source.csv'
+            output = root / 'clean.csv'
+            source.write_text('ID,Amount\nA1,20\n', encoding='utf-8')
+            output.write_text('ID,Amount\nA1,20\n', encoding='utf-8')
+            state = AgentState()
+            step = TaskStep(id='s1', description='Create clean.csv')
+            register_artifacts(
+                state,
+                step,
+                {},
+                texts=[f'Read {source}; create clean.csv and verify it.'],
+            )
+            self.assertEqual(state.artifact_registry['s1:clean.csv'], str(output))
+            self.assertIn(str(output), referenced_paths([f'Read {source}; create clean.csv']).values())
 
     def test_long_source_preserves_tail_and_never_claims_full_access(self):
         with tempfile.TemporaryDirectory() as td:

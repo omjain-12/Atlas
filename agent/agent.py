@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 from typing import Optional, Union
+
+from capabilities.cancellation import RunCancelledError, bind_cancel_event
 
 from .agent_state import (
     AgentState,
@@ -34,8 +37,21 @@ class MainAgent:
         self._desktop_agent = desktop_agent
         self._human_handler = human_handler
         self._state = AgentState()
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Signal cooperative cancellation to the active run and its workers."""
+        self._cancel_event.set()
+
+    def reset_cancel(self) -> None:
+        """Clear cancellation state before starting a fresh run."""
+        self._cancel_event.clear()
 
     def run(self, user_message: str) -> MainTaskResult:
+        with bind_cancel_event(self._cancel_event):
+            return self._run_with_cancel(user_message)
+
+    def _run_with_cancel(self, user_message: str) -> MainTaskResult:
         message = UserMessage(content=user_message)
         self._state.chat_history.append(message)
 
@@ -110,12 +126,19 @@ class MainAgent:
                     constraints=self._state.task.constraints,
                     status=self._state.status,
                 )
-                MainExecutionController.run(
-                    self._state,
-                    browser_agent=self._browser_agent,
-                    desktop_agent=self._desktop_agent,
-                    human_handler=self._human_handler,
-                )
+                try:
+                    MainExecutionController.run(
+                        self._state,
+                        browser_agent=self._browser_agent,
+                        desktop_agent=self._desktop_agent,
+                        human_handler=self._human_handler,
+                    )
+                except RunCancelledError:
+                    self._state.status = AgentStatus.CANCELLED
+                    for step in self._state.plan:
+                        if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
+                            step.status = TaskStepStatus.CANCELLED
+                            step.result_summary = step.result_summary or "Cancelled by user."
 
             result = self._build_result()
             record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
@@ -123,6 +146,10 @@ class MainAgent:
             return result
 
     def respond_to_human(self, decision: Union[HumanDecision, str, bool]) -> MainTaskResult:
+        with bind_cancel_event(self._cancel_event):
+            return self._respond_to_human_with_cancel(decision)
+
+    def _respond_to_human_with_cancel(self, decision: Union[HumanDecision, str, bool]) -> MainTaskResult:
         if isinstance(decision, str):
             return self.run(decision)
         if isinstance(decision, bool):
@@ -145,12 +172,19 @@ class MainAgent:
                 self._state.trace_path = str(recorder.path)
             MainExecutionController.apply_human_decision(self._state, decision)
             if self._state.status not in {AgentStatus.CANCELLED, AgentStatus.COMPLETED, AgentStatus.FAILED}:
-                MainExecutionController.run(
-                    self._state,
-                    browser_agent=self._browser_agent,
-                    desktop_agent=self._desktop_agent,
-                    human_handler=self._human_handler,
-                )
+                try:
+                    MainExecutionController.run(
+                        self._state,
+                        browser_agent=self._browser_agent,
+                        desktop_agent=self._desktop_agent,
+                        human_handler=self._human_handler,
+                    )
+                except RunCancelledError:
+                    self._state.status = AgentStatus.CANCELLED
+                    for step in self._state.plan:
+                        if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
+                            step.status = TaskStepStatus.CANCELLED
+                            step.result_summary = step.result_summary or "Cancelled by user."
             result = self._build_result()
             record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
             recorder.write_result(result)

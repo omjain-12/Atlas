@@ -1,0 +1,250 @@
+"""Structured handoff and semantic checks for cross-agent data flows."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional
+
+
+_TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
+_TEXT_EXTENSIONS = {".csv", ".json"}
+_TRANSFORM_TERMS = (
+    "aggregate",
+    "calculate",
+    "clean",
+    "compute",
+    "derive",
+    "filter",
+    "join",
+    "merge",
+    "normalize",
+    "redact",
+    "summarize",
+    "transform",
+)
+
+
+def _clean_cell(value: Any) -> str:
+    return str(value if value is not None else "").strip()
+
+
+def _split_markdown_row(line: str) -> List[str]:
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [_clean_cell(cell) for cell in text.split("|")]
+
+
+def extract_markdown_tables(text: str) -> List[Dict[str, Any]]:
+    """Extract simple Markdown tables without interpreting non-table prose."""
+    lines = (text or "").splitlines()
+    tables: List[Dict[str, Any]] = []
+    index = 0
+    while index + 2 < len(lines):
+        header = lines[index].strip()
+        separator = lines[index + 1].strip()
+        if "|" not in header or not _TABLE_SEPARATOR.match(separator):
+            index += 1
+            continue
+
+        headers = _split_markdown_row(header)
+        rows: List[Dict[str, str]] = []
+        index += 2
+        while index < len(lines) and "|" in lines[index] and lines[index].strip():
+            values = _split_markdown_row(lines[index])
+            if len(values) != len(headers):
+                break
+            rows.append(dict(zip(headers, values)))
+            index += 1
+        if headers and rows:
+            tables.append({"headers": headers, "rows": rows})
+        continue
+    return tables
+
+
+def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
+    summary = str(getattr(report, "summary", "") or "")
+    answer = str(getattr(report, "answer", "") or "")
+    evidence = [str(item) for item in (getattr(report, "evidence", []) or [])]
+    source_text = "\n\n".join(part for part in [summary, answer, *evidence] if part)
+    tables = extract_markdown_tables(source_text)
+    for name, content in (getattr(report, "deliverable_contents", {}) or {}).items():
+        suffix = Path(str(name)).suffix.lower()
+        if suffix == ".csv":
+            try:
+                rows = list(csv.reader(io.StringIO(str(content))))
+                if rows and len(rows) > 1:
+                    headers = [_clean_cell(item) for item in rows[0]]
+                    tables.append({
+                        "headers": headers,
+                        "rows": [
+                            dict(zip(headers, [_clean_cell(item) for item in row]))
+                            for row in rows[1:] if len(row) == len(headers)
+                        ],
+                    })
+            except csv.Error:
+                pass
+        elif suffix == ".json":
+            try:
+                payload = json.loads(str(content))
+                if isinstance(payload, list) and payload and all(isinstance(row, dict) for row in payload):
+                    headers = list(payload[0].keys())
+                    tables.append({"headers": headers, "rows": payload})
+            except json.JSONDecodeError:
+                pass
+
+    return {
+        "schema_version": 1,
+        "contract_type": "atlas.browser.result",
+        "source_step_id": str(getattr(step, "id", "")),
+        "source_agent": "BROWSER",
+        "status": str(getattr(report, "status", "")),
+        "summary": summary,
+        "answer": answer,
+        "evidence": evidence,
+        "artifacts": dict(getattr(report, "artifacts", {}) or {}),
+        "deliverable_contents": dict(getattr(report, "deliverable_contents", {}) or {}),
+        "tables": tables,
+        "source_text": source_text,
+    }
+
+
+def persist_browser_contract(state: Any, step: Any, report: Any) -> Optional[str]:
+    """Persist an immutable, run-scoped Browser result for downstream workers."""
+    raw_run_dir = str(getattr(state, "run_dir", "") or "").strip()
+    if not raw_run_dir:
+        return None
+    run_dir = Path(raw_run_dir)
+    target_dir = run_dir / "handoffs"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{step.id}_browser_result.json"
+    payload = build_browser_contract(step, report)
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(target)
+
+
+def _normalise_headers(headers: Iterable[Any]) -> List[str]:
+    return [_clean_cell(value).casefold() for value in headers]
+
+
+def _normalise_rows(rows: Iterable[Dict[str, Any]], headers: Iterable[str]) -> List[List[str]]:
+    return [[_clean_cell(row.get(header, "")) for header in headers] for row in rows]
+
+
+def _read_records(path: Path) -> Optional[tuple[List[str], List[List[str]]]]:
+    if not path.is_file() or path.suffix.lower() not in _TEXT_EXTENSIONS:
+        return None
+    try:
+        if path.suffix.lower() == ".csv":
+            with path.open("r", encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.reader(stream))
+            if not rows:
+                return None
+            return [_clean_cell(item) for item in rows[0]], [
+                [_clean_cell(item) for item in row] for row in rows[1:]
+            ]
+
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+            payload = payload["rows"]
+        if not isinstance(payload, list) or not payload or not all(isinstance(row, dict) for row in payload):
+            return None
+        headers = list(payload[0].keys())
+        return [_clean_cell(item) for item in headers], _normalise_rows(payload, headers)
+    except (OSError, UnicodeError, json.JSONDecodeError, csv.Error):
+        return None
+
+
+def _source_tables(contract_path: Path) -> List[Dict[str, Any]]:
+    try:
+        payload = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return []
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    return [table for table in tables or [] if isinstance(table, dict)]
+
+
+def _browser_contract_paths(state: Any) -> List[Path]:
+    paths: List[Path] = []
+    registry = getattr(state, "artifact_registry", {}) or {}
+    for alias, raw_path in registry.items():
+        if "browser_result" in str(alias).casefold() or str(raw_path).endswith("_browser_result.json"):
+            path = Path(raw_path)
+            if path.is_file() and path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _requires_exact_handoff(state: Any, step: Any) -> bool:
+    text_parts = [getattr(state.task, "objective", ""), getattr(step, "description", ""),
+                  getattr(step, "expected_outcome", ""), *(getattr(step, "instructions", []) or [])]
+    text = " ".join(str(part or "").casefold() for part in text_parts)
+    return not any(re.search(rf"\b{re.escape(term)}\b", text) for term in _TRANSFORM_TERMS)
+
+
+def validate_downstream_records(state: Any, step: Any) -> List[str]:
+    """Compare tabular Desktop outputs with exact tabular Browser source records."""
+    if getattr(step, "agent_type", None).value != "DESKTOP":
+        return []
+    if not _requires_exact_handoff(state, step):
+        return []
+    contracts = _browser_contract_paths(state)
+    if not contracts:
+        return []
+
+    source_tables: List[tuple[Path, Dict[str, Any]]] = []
+    for contract in contracts:
+        source_tables.extend((contract, table) for table in _source_tables(contract))
+    if not source_tables:
+        return []
+
+    output_paths = list((getattr(step, "produced_artifacts", {}) or {}).values())
+    report = getattr(step, "worker_report", None)
+    if report is not None:
+        output_paths.extend((getattr(report, "artifacts", {}) or {}).values())
+
+    errors: List[str] = []
+    for raw_path in dict.fromkeys(output_paths):
+        output_path = Path(raw_path)
+        parsed = _read_records(output_path)
+        if parsed is None:
+            continue
+        output_headers, output_rows = parsed
+        output_header_key = _normalise_headers(output_headers)
+        for contract_path, table in source_tables:
+            source_headers = [_clean_cell(item) for item in table.get("headers", [])]
+            if _normalise_headers(source_headers) != output_header_key:
+                continue
+            source_rows = table.get("rows", [])
+            expected = _normalise_rows(source_rows, source_headers)
+            if output_rows == expected:
+                continue
+            if len(output_rows) != len(expected):
+                errors.append(
+                    f"Accuracy contract mismatch for {output_path.name}: expected {len(expected)} rows "
+                    f"from {contract_path.name}, found {len(output_rows)}."
+                )
+            else:
+                for row_number, (actual, wanted) in enumerate(zip(output_rows, expected), start=2):
+                    if actual != wanted:
+                        errors.append(
+                            f"Accuracy contract mismatch for {output_path.name} row {row_number}: "
+                            f"expected {wanted!r} from {contract_path.name}, found {actual!r}."
+                        )
+                        break
+            break
+    return errors
+
+
+def semantic_contract_errors(state: Any) -> List[str]:
+    errors: List[str] = []
+    for step in getattr(state, "plan", []) or []:
+        if getattr(step, "status", None).value in {"COMPLETED", "FAILED"}:
+            errors.extend(validate_downstream_records(state, step))
+    return list(dict.fromkeys(errors))

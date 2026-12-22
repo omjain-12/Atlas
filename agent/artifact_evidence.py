@@ -10,11 +10,57 @@ PATH_PATTERN = re.compile(
     rf"[A-Za-z]:\\[^\r\n\"'<>|]*?\.(?:{EXTENSIONS})(?=$|[\s\"'<>|,;:)])",
     re.IGNORECASE,
 )
+FILENAME_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9_./\\])([A-Za-z0-9][A-Za-z0-9_-]*\.(?:{EXTENSIONS}))(?=$|[\s\"'<>|,;:)])",
+    re.IGNORECASE,
+)
+QUOTED_FILENAME_PATTERN = re.compile(
+    rf"[\"']([^\"'\r\n]+?\.(?:{EXTENSIONS}))[\"']",
+    re.IGNORECASE,
+)
+
+
+def _is_plumbing_artifact(path_str: str) -> bool:
+    path = Path(path_str)
+    if path.name.lower() in {"observations.jsonl", "actions.jsonl", "trace.jsonl", "trace.html", "result.json"}:
+        return True
+    return path.name.lower().startswith("run_") and path.suffix.lower() == ".jsonl"
 
 
 def paths_in_text(text: str) -> list[str]:
     """Extract full Windows paths, including spaces, without assuming basename uniqueness."""
     return list(dict.fromkeys(m.group(0) for m in PATH_PATTERN.finditer(text or "")))
+
+
+def filenames_in_text(text: str) -> list[str]:
+    names = []
+    matches = list(FILENAME_PATTERN.finditer(text or "")) + list(QUOTED_FILENAME_PATTERN.finditer(text or ""))
+    for match in matches:
+        name = match.group(1).strip()
+        for prefix in ("create ", "write ", "save ", "generate ", "the "):
+            if name.lower().startswith(prefix):
+                name = name[len(prefix):].strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def referenced_paths(texts: Iterable[str], fallback_dirs: Iterable[str] = ()) -> Dict[str, str]:
+    combined = "\n".join(str(text or "") for text in texts)
+    full_paths = paths_in_text(combined)
+    directories = list(dict.fromkeys(str(Path(path).parent) for path in full_paths))
+    if not directories:
+        directories = [str(Path(path)) for path in fallback_dirs if path]
+
+    found: Dict[str, str] = {}
+    for raw_path in full_paths:
+        found[f"detected:{raw_path}"] = raw_path
+
+    for directory in directories:
+        for filename in filenames_in_text(combined):
+            candidate = str(Path(directory) / filename)
+            found.setdefault(f"detected:{candidate}", candidate)
+    return found
 
 
 def file_evidence(raw_path: str, *, preview_chars: int = 2500) -> Dict[str, Any]:
@@ -41,7 +87,12 @@ def file_evidence(raw_path: str, *, preview_chars: int = 2500) -> Dict[str, Any]
         return result
 
 
-def register_artifacts(state: Any, step: Any, artifacts: Dict[str, str]) -> None:
+def register_artifacts(
+    state: Any,
+    step: Any,
+    artifacts: Dict[str, str],
+    texts: Iterable[str] = (),
+) -> None:
     for alias, raw_path in artifacts.items():
         if not alias or not raw_path:
             continue
@@ -50,6 +101,20 @@ def register_artifacts(state: Any, step: Any, artifacts: Dict[str, str]) -> None
         info = file_evidence(raw_path)
         info["producer_step"] = step.id
         info["role"] = "internal" if "handoff" in alias or "synthesis" in alias else "deliverable"
+        state.artifact_metadata[alias] = info
+
+    for alias, raw_path in referenced_paths(texts).items():
+        path = Path(raw_path)
+        if not path.is_file() or _is_plumbing_artifact(raw_path):
+            continue
+        alias = f"{step.id}:{path.name}"
+        if alias in state.artifact_registry:
+            continue
+        state.artifact_registry[alias] = str(path)
+        step.produced_artifacts[alias] = str(path)
+        info = file_evidence(str(path))
+        info["producer_step"] = step.id
+        info["role"] = "deliverable"
         state.artifact_metadata[alias] = info
 
 

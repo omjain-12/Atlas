@@ -109,7 +109,7 @@ class VerificationManager:
             if len(inputs) < 2 and not any(r.tool_call.tool_name == "run_powershell" for r in inputs):
                 return set()
             return {r.tool_call.call_id for r in inputs}
-        if re.search(r"\btype\s+(?!of\b)", request):
+        if re.search(r"\btype\s+(?!of\b|headers?\b)(?:into|in|on|the|a|an|your|this|that|text|value)\b", request):
             return {r.tool_call.call_id for r in successful if r.tool_call.tool_name in {
                 "keyboard_type", "type_in_element",
             }}
@@ -125,7 +125,7 @@ class VerificationManager:
             requires_gui = state.task.context.get("requires_gui") if isinstance(state.task.context, dict) else None
             programmatic_office_goal = bool(
                 re.search(
-                    r"\.(?:xlsx|xls|csv|pdf)\b|\b(?:excel\s+workbook|spreadsheet\s+workbook|pdf\s+(?:version|file|document|report|itinerary))\b",
+                    r"\.(?:xlsx|xls|csv|pdf)\b|\b(?:csv|json|text|markdown|log)\s+(?:file|document)\b|\b(?:excel\s+workbook|spreadsheet\s+workbook|pdf\s+(?:version|file|document|report|itinerary))\b",
                     own_objective,
                 )
             ) and not re.search(

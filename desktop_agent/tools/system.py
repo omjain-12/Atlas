@@ -5,7 +5,10 @@ from pathlib import Path
 import subprocess
 import psutil
 import re
+import time
 from typing import Any, Dict, List, Optional
+
+from capabilities.cancellation import get_cancel_event, is_cancelled
 
 from ..models import ErrorType, ExecutionError, ToolResult, ToolStatus
 
@@ -34,40 +37,95 @@ class SystemTools:
     def run_powershell(self, command: str) -> ToolResult:
         """Run a PowerShell command and return stdout, stderr, exit code, and status."""
         try:
-            result = subprocess.run(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$ErrorActionPreference = 'Stop'; " + command,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            output = result.stdout.strip()
-            error_output = result.stderr.strip()
+            cancel_event = get_cancel_event()
+            cmd = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; " + command,
+            ]
+            if cancel_event is None:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                stdout_text = result.stdout
+                stderr_text = result.stderr
+                returncode = result.returncode
+            else:
+                if cancel_event.is_set():
+                    return ToolResult(
+                        success=False,
+                        status=ToolStatus.FAILED,
+                        output="",
+                        error=ExecutionError(
+                            type=ErrorType.SYSTEM_ERROR,
+                            message="PowerShell command cancelled by user.",
+                        ),
+                        execution_method="powershell",
+                        metadata={"cancelled": True},
+                    )
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 30.0
+                while True:
+                    if is_cancelled():
+                        proc.kill()
+                        try:
+                            out, err = proc.communicate(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            out, err = "", ""
+                        return ToolResult(
+                            success=False,
+                            status=ToolStatus.FAILED,
+                            output=(out or "").strip(),
+                            error=ExecutionError(
+                                type=ErrorType.SYSTEM_ERROR,
+                                message="PowerShell command cancelled by user.",
+                            ),
+                            execution_method="powershell",
+                            metadata={"cancelled": True, "stderr": (err or "").strip()},
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.kill()
+                        out, err = proc.communicate()
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=30, output=out, stderr=err)
+                    try:
+                        stdout_text, stderr_text = proc.communicate(timeout=min(0.2, remaining))
+                        returncode = proc.returncode
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            output = stdout_text.strip()
+            error_output = stderr_text.strip()
             if error_output:
                 output = "\n".join(part for part in (output, error_output) if part)
-            if result.returncode != 0:
+            if returncode != 0:
                 return ToolResult(
                     success=False,
                     status=ToolStatus.FAILED,
                     output=output,
                     error=ExecutionError(
                         type=ErrorType.SYSTEM_ERROR,
-                        message=error_output or output or f"PowerShell exited with code {result.returncode}.",
+                        message=error_output or output or f"PowerShell exited with code {returncode}.",
                     ),
                     execution_method="powershell",
-                    metadata={"returncode": result.returncode, "stderr": error_output},
+                    metadata={"returncode": returncode, "stderr": error_output},
                 )
             return ToolResult(
                 success=True,
                 status=ToolStatus.SUCCEEDED,
                 output=output,
                 execution_method="powershell",
-                metadata={"returncode": result.returncode, "stderr": error_output},
+                metadata={"returncode": returncode, "stderr": error_output},
             )
         except subprocess.TimeoutExpired as error:
             output = (error.stdout or error.stderr or "PowerShell command timed out.")

@@ -259,3 +259,194 @@ def test_live_frontend_streams_parallel_workers_hitl_and_artifacts(tmp_path):
         server.shutdown()
         server.server_close()
         manager.close()
+
+
+def test_live_frontend_restart_endpoint_and_button():
+    restarts = []
+    manager = LiveRunManager(agent_factory=lambda _h: None, attach_tracers=False)
+    server, _ = create_server(
+        host="127.0.0.1",
+        port=0,
+        manager=manager,
+        boot_id="boot-test-1",
+        on_restart=lambda force: restarts.append(force),
+    )
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert 'id="restartBtn"' in html
+            assert "Restart Server" in html
+
+        code, state = _http_json(f"http://127.0.0.1:{port}/api/state?after=0")
+        assert code == 200
+        assert state["boot_id"] == "boot-test-1"
+
+        # Refuse non-forced restart while running.
+        manager._running = True
+        try:
+            _http_json(f"http://127.0.0.1:{port}/api/restart", {})
+            raise AssertionError("Expected 409 Conflict when running without force")
+        except Exception as exc:
+            assert getattr(exc, "code", None) == 409
+        assert restarts == []
+
+        # Allow forced restart while running.
+        code, res = _http_json(f"http://127.0.0.1:{port}/api/restart", {"force": True})
+        assert code == 200
+        assert res["restarting"] is True
+        assert res["boot_id"] == "boot-test-1"
+        assert restarts == [True]
+
+        # Allow normal restart when idle.
+        manager._running = False
+        code, res = _http_json(f"http://127.0.0.1:{port}/api/restart", {})
+        assert code == 200
+        assert res["restarting"] is True
+        assert restarts == [True, False]
+    finally:
+        server.shutdown()
+        server.server_close()
+        manager.close()
+
+
+def test_live_frontend_restart_not_enabled():
+    manager = LiveRunManager(agent_factory=lambda _h: None, attach_tracers=False)
+    server, _ = create_server(host="127.0.0.1", port=0, manager=manager)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        try:
+            _http_json(f"http://127.0.0.1:{port}/api/restart", {})
+            raise AssertionError("Expected 501 Not Implemented when restart disabled")
+        except Exception as exc:
+            assert getattr(exc, "code", None) == 501
+    finally:
+        server.shutdown()
+        server.server_close()
+        manager.close()
+
+
+def test_live_frontend_stop_cancels_active_run(tmp_path):
+    from capabilities.cancellation import get_cancel_event, wait_future_cancellable
+    from concurrent.futures import ThreadPoolExecutor
+
+    started_evt = threading.Event()
+    worker_cancelled = threading.Event()
+
+    class BlockingDesktopWorker:
+        def execute_task(self, objective, **kwargs):
+            started_evt.set()
+            evt = get_cancel_event()
+            assert evt is not None, "Expected cancel_event propagated to worker thread"
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(time.sleep, 10.0)
+                try:
+                    wait_future_cancellable(fut, timeout=10.0, poll_interval=0.05)
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    if evt.is_set():
+                        worker_cancelled.set()
+            return SimpleNamespace(
+                status=SimpleNamespace(value="COMPLETED"),
+                summary="Should not complete",
+                answer="",
+                outcome=None,
+                errors=[],
+                execution_metadata=None,
+                artifacts=[],
+            )
+
+    llm_responses = iter([
+        json.dumps({
+            "steps": [
+                {
+                    "id": "s1",
+                    "description": "Long desktop step",
+                    "agent_type": "DESKTOP",
+                    "dependencies": [],
+                    "requires_gui": False,
+                },
+            ]
+        }),
+    ])
+
+    manager = LiveRunManager(
+        agent_factory=lambda h: MainAgent(desktop_agent=BlockingDesktopWorker(), human_handler=h),
+        attach_tracers=False,
+    )
+    server, _ = create_server(host="127.0.0.1", port=0, manager=manager)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert 'id="stopBtn"' in html
+            assert "Stop Run" in html
+
+        # Stopping while idle returns 409.
+        try:
+            _http_json(f"http://127.0.0.1:{port}/api/stop", {})
+            raise AssertionError("Expected 409 when stopping idle server")
+        except Exception as exc:
+            assert getattr(exc, "code", None) == 409
+
+        with patch.object(MainLLMEngine, "call", side_effect=lambda *a, **kw: next(llm_responses)), patch(
+            "agent.tracer.DEFAULT_RUNS_ROOT", tmp_path / "main-runs"
+        ):
+            code, res = _http_json(
+                f"http://127.0.0.1:{port}/api/run",
+                {"objective": "Run a slow task"},
+            )
+            assert code == 200 and res["started"] is True
+            assert started_evt.wait(timeout=5.0), "Worker did not start in time"
+
+            t0 = time.monotonic()
+            stop_code, stop_res = _http_json(f"http://127.0.0.1:{port}/api/stop", {})
+            assert stop_code == 200
+            assert stop_res["stopping"] is True
+
+            deadline = time.time() + 5.0
+            final_snap = None
+            while time.time() < deadline:
+                _, st = _http_json(f"http://127.0.0.1:{port}/api/state?after=0")
+                if not st["snapshot"]["running"]:
+                    final_snap = st["snapshot"]
+                    break
+                time.sleep(0.05)
+
+            elapsed = time.monotonic() - t0
+            assert final_snap is not None, "Run did not stop within 5 seconds"
+            assert final_snap["status"] == "CANCELLED"
+            assert worker_cancelled.wait(timeout=2.0), "Worker did not observe cancel_event"
+            assert elapsed < 3.0
+    finally:
+        server.shutdown()
+        server.server_close()
+        manager.close()
+
+
+def test_run_powershell_respects_cancel_event():
+    from capabilities.cancellation import bind_cancel_event
+    from desktop_agent.tools.system import SystemTools
+
+    evt = threading.Event()
+    timer = threading.Timer(0.4, evt.set)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with bind_cancel_event(evt):
+            res = SystemTools().run_powershell("Start-Sleep -Seconds 15")
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - t0
+    assert res.success is False
+    assert res.metadata.get("cancelled") is True
+    assert elapsed < 4.0

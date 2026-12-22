@@ -6,6 +6,8 @@ from typing import Any, Optional
 
 from loguru import logger
 
+from capabilities.cancellation import is_cancelled
+
 from .context import ContextManager
 from .llm import LLMEngine, LLMResponseType
 from .loop_guard import LoopGuard
@@ -244,6 +246,16 @@ class BrowserExecutionController:
         record_event("STATE", "status_changed", step=0, status=state.status)
 
         while state.status == AgentStatus.EXECUTING:
+            if is_cancelled():
+                state.status = AgentStatus.CANCELLED
+                record_event(
+                    "STATE",
+                    "status_changed",
+                    step=state.step_number,
+                    status=state.status,
+                    reason="cancelled",
+                )
+                break
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
             if state.total_actions >= state.task.budget.max_actions:
                 state.status = AgentStatus.FAILED
@@ -438,6 +450,16 @@ class BrowserExecutionController:
                 for tool_call in response.output.actions[
                     : state.task.budget.max_actions_per_step
                 ]:
+                    if is_cancelled():
+                        state.status = AgentStatus.CANCELLED
+                        record_event(
+                            "STATE",
+                            "status_changed",
+                            step=state.step_number,
+                            status=state.status,
+                            reason="cancelled",
+                        )
+                        break
                     if state.total_actions >= state.task.budget.max_actions:
                         break
                     if (

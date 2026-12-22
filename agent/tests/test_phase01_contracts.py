@@ -29,6 +29,19 @@ class Phase01Contracts(unittest.TestCase):
             MainVerifier.verify(state)
         self.assertEqual(state.status, AgentStatus.FAILED)
 
+    def test_successful_final_verification_clears_transient_errors(self):
+        state = AgentState()
+        state.plan = [TaskStep(id='s1', description='Task', status=TaskStepStatus.COMPLETED)]
+        state.errors = ['No executable steps available and plan is incomplete.']
+        response = MainLLMResponse(
+            type=MainLLMResponseType.VERIFICATION,
+            data={'objective_achieved': True, 'answer': 'Done', 'evidence': ['verified']},
+        )
+        with patch.object(MainLLMEngine, 'decide', return_value=response):
+            MainVerifier.verify(state)
+        self.assertEqual(state.status, AgentStatus.COMPLETED)
+        self.assertEqual(state.errors, [])
+
     def test_approval_parse_error_stays_pending(self):
         request = HumanInterventionRequest(kind=HumanInterventionKind.APPROVAL, reason='Approve?', prompt='Approve?')
         with patch.object(MainLLMEngine, 'decide', return_value=MainLLMResponse(type=MainLLMResponseType.PARSE_ERROR)):
