@@ -4,7 +4,7 @@ import zipfile
 
 from .agent_state import AgentState, AgentStatus, TaskStepStatus
 from .artifact_evidence import file_evidence, referenced_paths
-from .data_contract import semantic_contract_errors
+from .data_contract import compact_browser_contract, semantic_contract_errors
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
@@ -37,7 +37,8 @@ class MainVerifier:
                 entry["evidence"] = step.worker_report.evidence[:8]
                 if step.worker_report.deliverable_contents:
                     entry["deliverables_preview"] = {
-                        k: v[:4000] for k, v in step.worker_report.deliverable_contents.items()
+                        k: compact_browser_contract(v) if k == "browser_result.json" else v[:4000]
+                        for k, v in step.worker_report.deliverable_contents.items()
                     }
             step_summaries.append(entry)
 

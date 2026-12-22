@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
 from .tracer import ensure_session_run_dir
 from .artifact_evidence import paths_in_text
-from .data_contract import persist_browser_contract
+from .data_contract import compact_browser_contract, persist_browser_contract
 
 _PLUMBING_FILENAMES = {
     "observations.jsonl",
@@ -232,6 +232,8 @@ class WorkerAdapter:
 
             if dep.worker_report and dep.worker_report.deliverable_contents:
                 for fname, content in dep.worker_report.deliverable_contents.items():
+                    if fname == "browser_result.json":
+                        content = compact_browser_contract(content)
                     if content and content not in "\n".join(body_parts):
                         body_parts.append(f"[Deliverable {fname}]\n{content}")
 

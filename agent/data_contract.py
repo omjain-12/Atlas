@@ -115,6 +115,23 @@ def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
     }
 
 
+def compact_browser_contract(content: str, max_chars: int = 10000) -> str:
+    """Keep exact structured records while removing duplicated narrative from prompts."""
+    try:
+        payload = json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        return str(content or "")[:max_chars]
+    if not isinstance(payload, dict) or payload.get("contract_type") != "atlas.browser.result":
+        return str(content or "")[:max_chars]
+    compact = {
+        "schema_version": payload.get("schema_version"),
+        "contract_type": payload.get("contract_type"),
+        "source_step_id": payload.get("source_step_id"),
+        "tables": payload.get("tables") or [],
+    }
+    return json.dumps(compact, ensure_ascii=False, indent=2)[:max_chars]
+
+
 def persist_browser_contract(state: Any, step: Any, report: Any) -> Optional[str]:
     """Persist an immutable, run-scoped Browser result for downstream workers."""
     raw_run_dir = str(getattr(state, "run_dir", "") or "").strip()

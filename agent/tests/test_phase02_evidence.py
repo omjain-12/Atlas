@@ -4,12 +4,18 @@ from pathlib import Path
 
 from agent.agent_state import AgentState, AgentType, TaskStep, TaskStepStatus, WorkerReport
 from agent.artifact_evidence import filenames_in_text, paths_in_text, referenced_paths, register_artifacts
-from agent.data_contract import semantic_contract_errors, validate_downstream_records
+from agent.data_contract import compact_browser_contract, semantic_contract_errors, validate_downstream_records
 from agent.worker_adapter import WorkerAdapter
 from agent.verification import MainVerifier
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_browser_prompt_contract_keeps_records_without_duplicate_narrative(self):
+        content = '{"contract_type":"atlas.browser.result","source_step_id":"s1","tables":[{"headers":["ID"],"rows":[{"ID":"A1"}]}],"source_text":"repeated narrative"}'
+        compact = compact_browser_contract(content)
+        self.assertIn('"tables"', compact)
+        self.assertNotIn('repeated narrative', compact)
+
     def _browser_and_desktop_state(self, root: Path, output_rows: str):
         state = AgentState(run_dir=str(root))
         browser = TaskStep(id='s1', description='Extract supplier rows', agent_type=AgentType.BROWSER,

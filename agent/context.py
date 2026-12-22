@@ -8,6 +8,7 @@ from .agent_state import (
     TaskStepStatus,
     WorkerReport,
 )
+from .data_contract import compact_browser_contract
 
 _CAPABILITY_GUIDE = """# Available Agents & Capabilities
 - BROWSER: Web navigation, clicking/typing in web apps (Gmail, Outlook Web, Google Docs/Sheets, portals, web search, extracting web data/URLs, downloading files/images via download_url or site Download buttons). Runs visible Chrome on a single profile. Always set requires_gui=true. CANNOT see or click Chrome native OS right-click context menus ("Save image as"), Windows "Save As" file dialogs, or local folders.
@@ -181,7 +182,7 @@ Output strictly JSON using exact keys ("id", "description", "agent_type", "depen
         report: WorkerReport,
     ) -> str:
         deliverables_preview = {
-            name: content[:6000]
+            name: compact_browser_contract(content) if name == "browser_result.json" else content[:6000]
             for name, content in report.deliverable_contents.items()
         }
         payload = {
