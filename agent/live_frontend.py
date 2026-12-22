@@ -51,21 +51,22 @@ load_dotenv()
 
 
 def _load_benchmarks() -> List[Dict[str, Any]]:
+    from agent.benchmark_presets import catalog
     try:
         from agent.benchmark_suite import BENCHMARK_TASKS
 
-        return [
+        return catalog() + [
             {
-                "id": spec.id,
+                "id": f"legacy-{spec.id}",
                 "slug": spec.slug,
-                "title": spec.title,
+                "title": "Legacy: " + spec.title,
                 "domains": spec.domains,
                 "objective": spec.objective,
             }
             for spec in BENCHMARK_TASKS.values()
         ]
     except Exception:
-        return []
+        return catalog()
 
 
 def _list_run_history(runs_root: Path = DEFAULT_RUNS_ROOT, limit: int = 50) -> List[Dict[str, Any]]:
@@ -744,6 +745,10 @@ def _make_handler(manager: LiveRunManager):
             parsed = urlparse(self.path)
             path = parsed.path
 
+            if path.startswith("/benchmark/"):
+                self._serve_fixture()
+                return
+
             if path == "/" or path == "/index.html":
                 html_bytes = _FRONTEND_HTML.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -849,11 +854,32 @@ def _make_handler(manager: LiveRunManager):
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
+        def _serve_fixture(self) -> None:
+            from agent.benchmark_presets import fixture_response
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if self.command == "POST" else b""
+            status, mime, data = fixture_response(self.path, self.command, body)
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            if path.startswith("/benchmark/"):
+                self._serve_fixture()
+                return
             try:
                 body = self._read_json()
+                if path == "/api/benchmark/prepare":
+                    from agent.benchmark_presets import prepare
+                    # Use the bound local server port, never an untrusted Host header.
+                    origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+                    out = prepare(str(body.get("id") or ""), origin)
+                    self._send_json(HTTPStatus.OK, out)
+                    return
                 if path == "/api/run":
                     out = manager.start_task(str(body.get("objective") or ""))
                     self._send_json(HTTPStatus.OK, out)
@@ -1148,13 +1174,14 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
       <button id="runBtn" class="primary">Run Task</button>
     </div>
     <div class="controls-row">
-      <select id="benchSelect"><option value="">-- Load benchmark preset (1-12) --</option></select>
+      <select id="benchSelect"><option value="">-- Choose benchmark preset --</option></select>
       <button id="loadBenchBtn">Load Preset</button>
       <button id="splitBtn">Split Parallel View: OFF</button>
       <button id="autoScrollBtn">Auto-scroll: ON</button>
       <button id="historyBtn">History</button>
       <button id="resetBtn">New Session / Clear</button>
     </div>
+    <div id="benchmarkInfo" style="white-space:pre-wrap;padding:8px;font-size:13px" aria-live="polite"></div>
     <div id="hitlBanner" class="hitl-banner">
       <div style="font-weight:700;color:var(--warn)">Human Intervention Required <span id="hitlMeta" style="font-weight:400;font-size:11px;color:var(--muted)"></span></div>
       <div id="hitlPrompt" style="font-size:12px;"></div>
@@ -1665,7 +1692,7 @@ async function bootstrap() {
   const sel = el("benchSelect");
   state.benchmarks.forEach((b) => {
     const opt = document.createElement("option");
-    opt.value = b.objective;
+    opt.value = b.id;
     opt.textContent = `[#${b.id}] ${b.title} (${b.domains})`;
     sel.appendChild(opt);
   });
@@ -1679,7 +1706,20 @@ async function bootstrap() {
 el("runBtn").onclick = runTask;
 el("taskInput").addEventListener("keydown", (e) => { if (e.ctrlKey && e.key === "Enter") runTask(); });
 el("hitlReplyInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendCustomHitl(); });
-el("loadBenchBtn").onclick = () => { if (el("benchSelect").value) el("taskInput").value = el("benchSelect").value; };
+el("loadBenchBtn").onclick = async () => {
+  const selected = state.benchmarks.find(b => String(b.id) === el("benchSelect").value);
+  if (!selected) return;
+  el("loadBenchBtn").disabled = true;
+  try {
+    // Reset first: an active run must not be interrupted by loading another task.
+    await postJson("/api/reset", {});
+    const preset = String(selected.id).startsWith("legacy-") ? selected : await postJson("/api/benchmark/prepare", {id:selected.id});
+    el("taskInput").value = preset.objective;
+    el("benchmarkInfo").textContent = [preset.comment, preset.setup_note || "Legacy preset: existing external setup requirements apply.", preset.root ? "Run folder: " + preset.root : "", preset.follow_up ? "Follow-up (send at the stated checkpoint in this same session): " + preset.follow_up : ""].filter(Boolean).join("\n");
+  } catch (err) {
+    el("benchmarkInfo").textContent = "Preset setup failed: " + err.message;
+  } finally { el("loadBenchBtn").disabled = false; }
+};
 el("splitBtn").onclick = () => {
   state.manualSplit = true;
   state.splitView = !state.splitView;
