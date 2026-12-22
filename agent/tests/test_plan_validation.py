@@ -82,6 +82,16 @@ class PlanValidationTests(unittest.TestCase):
         self.assertEqual(step.status, TaskStepStatus.PENDING)
         self.assertEqual(len(state.obsolete_reports), 1)
 
+    def test_drain_futures_is_deadline_bounded(self):
+        state = AgentState()
+        step = TaskStep(id="s1", description="slow", plan_generation=1, attempt_id=1)
+        future = Future()
+        remaining = MainExecutionController._drain_futures(
+            {future: (step, 1, 1)}, state, threading.Lock(), timeout=0.01
+        )
+        self.assertEqual(remaining, 1)
+        future.cancel()
+
 
 if __name__ == "__main__":
     unittest.main()

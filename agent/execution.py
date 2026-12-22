@@ -77,6 +77,7 @@ class MainExecutionController:
         pool = ThreadPoolExecutor(max_workers=4)
         in_flight: Dict[Future, tuple[TaskStep, int, int]] = {}
         cancelled_exit = False
+        deadline_exit = False
         try:
             while True:
                 if is_cancelled():
@@ -96,9 +97,14 @@ class MainExecutionController:
                     state, in_flight
                 )
                 if elapsed > effective_max_time:
-                    MainExecutionController._drain_futures(in_flight, state, state_lock)
+                    remaining = MainExecutionController._drain_futures(
+                        in_flight, state, state_lock, timeout=0.5
+                    )
                     state.status = AgentStatus.FAILED
                     state.errors.append("MainAgent exceeded time budget.")
+                    if remaining:
+                        state.errors.append(f"{remaining} in-flight worker(s) continued after the deadline.")
+                        deadline_exit = True
                     break
 
                 if state.status == AgentStatus.IDLE:
@@ -177,9 +183,14 @@ class MainExecutionController:
                         remaining_time = effective_max_time - state.active_elapsed_seconds()
                         min_step_margin = 5 if effective_max_time > float(state.max_time_seconds) else 20
                         if remaining_time < min_step_margin:
-                            MainExecutionController._drain_futures(in_flight, state, state_lock)
+                            remaining = MainExecutionController._drain_futures(
+                                in_flight, state, state_lock, timeout=0.5
+                            )
                             state.status = AgentStatus.FAILED
                             state.errors.append("MainAgent exceeded time budget.")
+                            if remaining:
+                                state.errors.append(f"{remaining} in-flight worker(s) continued after the deadline.")
+                                deadline_exit = True
                             break
                         if not MainExecutionController._can_acquire_locks(step, state):
                             continue
@@ -336,7 +347,7 @@ class MainExecutionController:
             MainExecutionController._mark_cancelled(state)
             raise
         finally:
-            if cancelled_exit:
+            if cancelled_exit or deadline_exit:
                 for fut in list(in_flight.keys()):
                     fut.cancel()
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -364,10 +375,11 @@ class MainExecutionController:
         in_flight: Dict[Future, tuple[TaskStep, int, int]],
         state: AgentState,
         state_lock: threading.Lock,
-    ) -> None:
+        timeout: Optional[float] = None,
+    ) -> int:
         if not in_flight:
-            return
-        done_futures, _ = wait(list(in_flight.keys()))
+            return 0
+        done_futures, pending_futures = wait(list(in_flight.keys()), timeout=timeout)
         for fut in done_futures:
             step, dispatch_generation, dispatch_attempt = in_flight.pop(fut)
             with state_lock:
@@ -395,6 +407,7 @@ class MainExecutionController:
                     )
                     continue
                 MainExecutionController._evaluate_result(step, report, state)
+        return len(pending_futures)
 
     @staticmethod
     def _effective_max_time_seconds(
