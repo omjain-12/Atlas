@@ -19,6 +19,7 @@ from .agent_state import (
     TaskStepStatus,
     WorkerReport,
 )
+from .artifact_evidence import register_artifacts
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
@@ -443,6 +444,10 @@ class MainExecutionController:
     @staticmethod
     def _execute_main_step(step: TaskStep, description: str, state: AgentState) -> WorkerReport:
         upstream_data = WorkerAdapter._build_upstream_handoff(step, state)
+        if upstream_data.startswith("INSUFFICIENT_UPSTREAM_DATA:"):
+            return WorkerReport(status="FAILED", objective_achieved=False,
+                                summary="MAIN step needs a scoped upstream extraction.",
+                                errors=[upstream_data.split("\n", 1)[0]], retriable=False)
         prompt = MainContextManager.build_synthesis_prompt(state, step, upstream_data)
         response = MainLLMEngine.decide(
             prompt,
@@ -496,10 +501,7 @@ class MainExecutionController:
         if report.trace_path:
             step.trace_path = report.trace_path
 
-        for alias, path in report.artifacts.items():
-            if alias and path:
-                state.artifact_registry[alias] = path
-                step.produced_artifacts[alias] = path
+        register_artifacts(state, step, report.artifacts)
 
         record_event(
             "WORKER",

@@ -209,7 +209,7 @@ Output strictly JSON using exact keys ("id", "description", "agent_type", "depen
         }
         return (
             "Audit whether the delegated sub-task truly satisfied its expected outcome and produced usable output for downstream steps.\n"
-            "Reject hollow summaries, partial extractions, missing required fields, or arithmetic/GUI expressions with dropped digits or wrong operators (e.g., '6000 + 36=' when asked for '125 * 48 + 360'). Do not demand source fields that do not exist. If discovery reveals multiple plausible values for an essential user choice, set needs_clarification=true with one concise clarification_question while accepting the completed discovery step.\n\n"
+            "Reject hollow summaries, partial extractions, missing required fields, or arithmetic/GUI expressions with dropped digits or wrong operators (e.g., '6000 + 36=' when asked for '125 * 48 + 360'). Assess completeness against the source actually observed. A reported missing field may be absent from the source, so request a targeted observation only when source coverage is uncertain. If discovery reveals multiple plausible values for an essential user choice, set needs_clarification=true with one concise clarification_question while accepting the completed discovery step.\n\n"
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
             'Respond strictly JSON: {"step_succeeded": true/false, "summary": "concise factual result for downstream steps", '
             '"rejection_reason": "specific missing item if false", "needs_replanning": true/false, "replan_reason": "if true", "needs_clarification": true/false, "clarification_question": "if needed"}'

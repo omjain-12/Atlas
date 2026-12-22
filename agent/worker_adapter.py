@@ -3,11 +3,11 @@ from __future__ import annotations
 import inspect
 import json
 from pathlib import Path
-import re
 from typing import Any, Dict, List, Optional
 
 from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
 from .tracer import ensure_session_run_dir
+from .artifact_evidence import paths_in_text
 
 _PLUMBING_FILENAMES = {
     "observations.jsonl",
@@ -17,7 +17,6 @@ _PLUMBING_FILENAMES = {
     "result.json",
 }
 _TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".json", ".log"}
-_TEXT_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+?\.(?:csv|txt|md|json|log)")
 _INLINE_HANDOFF_LIMIT = 3500
 _MAX_DELIVERABLE_CHARS = 24000
 
@@ -158,9 +157,16 @@ class WorkerAdapter:
         if path.suffix.lower() not in _TEXT_EXTENSIONS or not path.is_file():
             return ""
         try:
-            if path.stat().st_size > max_bytes:
-                return ""
-            return path.read_text(encoding="utf-8", errors="replace").strip()[:max_chars]
+            size = path.stat().st_size
+            if size > max_bytes:
+                with path.open("rb") as stream:
+                    head = stream.read(max_bytes // 2)
+                    stream.seek(max(0, size - max_bytes // 2))
+                    tail = stream.read(max_bytes // 2)
+                return (head.decode("utf-8", errors="replace")[:max_chars // 2]
+                        + "\n...[middle omitted from source file]...\n"
+                        + tail.decode("utf-8", errors="replace")[-max_chars // 2:])
+            return path.read_text(encoding="utf-8-sig", errors="replace").strip()[:max_chars]
         except OSError:
             return ""
 
@@ -206,7 +212,7 @@ class WorkerAdapter:
                     body_parts.append(f"[Evidence]\n{ev_lines[:1500]}")
 
             if is_main_consumer:
-                candidate_paths = list(dep.produced_artifacts.values()) + _TEXT_PATH_RE.findall(
+                candidate_paths = list(dep.produced_artifacts.values()) + paths_in_text(
                     "\n".join(body_parts)
                 )
                 seen_paths: set[str] = set()
@@ -231,7 +237,7 @@ class WorkerAdapter:
             return ""
 
         combined = "\n\n".join(sections)
-        if len(combined) <= _INLINE_HANDOFF_LIMIT:
+        if len(combined) <= _INLINE_HANDOFF_LIMIT or (is_main_consumer and len(combined) <= 32000):
             return "Upstream task data:\n" + combined
 
         run_dir = Path(state.run_dir) if state.run_dir else ensure_session_run_dir(state.session_id)
@@ -241,7 +247,13 @@ class WorkerAdapter:
         handoff_path.write_text(combined, encoding="utf-8")
         state.artifact_registry[f"{step.id}:upstream_handoff"] = str(handoff_path)
 
-        preview = combined[:_INLINE_HANDOFF_LIMIT]
+        preview = combined[:_INLINE_HANDOFF_LIMIT // 2] + "\n...[middle omitted]...\n" + combined[-_INLINE_HANDOFF_LIMIT // 2:]
+        if is_main_consumer:
+            return (
+                "INSUFFICIENT_UPSTREAM_DATA: Main reasoning input exceeds the inline limit. "
+                f"A scoped extraction step must first supply the required facts from `{handoff_path}`. "
+                "Do not infer facts from this partial preview.\n" + preview
+            )
         return (
             f"Upstream task data (full UTF-8 text also saved at `{handoff_path}`):\n"
             f"{preview}\n...[truncated in prompt; read `{handoff_path}` if full text is needed]"

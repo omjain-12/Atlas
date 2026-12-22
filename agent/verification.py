@@ -1,15 +1,14 @@
 from pathlib import Path
-import re
 from typing import Any, Dict, List
 import zipfile
 
 from .agent_state import AgentState, AgentStatus, TaskStepStatus
+from .artifact_evidence import file_evidence, paths_in_text
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
 from .tracer import record_event
 
-_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+?\.[A-Za-z0-9]{1,8}")
 _TEXT_VERIFY_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".log"}
 
 
@@ -89,8 +88,12 @@ class MainVerifier:
             for text in (step.answer, step.result_summary, step.expected_outcome):
                 if not text:
                     continue
-                for match in _WIN_PATH_RE.findall(text):
-                    candidates.setdefault(f"detected:{Path(match).name}", match)
+                for match in paths_in_text(text):
+                    candidates.setdefault(f"detected:{match}", match)
+        for text in [state.task.objective, *state.task.requirements]:
+            for match in paths_in_text(text):
+                if Path(match).is_file():
+                    candidates.setdefault(f"detected:{match}", match)
 
         results: Dict[str, Any] = {}
         for alias, raw_path in candidates.items():
@@ -99,17 +102,18 @@ class MainVerifier:
                 if p.is_file():
                     size = p.stat().st_size
                     ext = p.suffix.lower()
-                    entry_info: Dict[str, Any] = {"path": str(p), "exists": True, "bytes": size}
+                    entry_info: Dict[str, Any] = file_evidence(str(p))
                     if size == 0:
                         entry_info["valid_format"] = False
                         entry_info["error"] = "File is 0 bytes (empty)."
                     elif ext in _TEXT_VERIFY_EXTENSIONS:
                         if size <= 32768:
-                            preview = p.read_text(encoding="utf-8", errors="replace")[:2500]
+                            preview = entry_info.get("content_preview", "")
                             entry_info["content_preview"] = preview
                             entry_info["valid_format"] = bool(preview.strip())
                         else:
-                            entry_info["valid_format"] = True
+                            entry_info["valid_format"] = bool(entry_info.get("content_preview", "").strip())
+                            entry_info["preview_truncated"] = True
                     elif ext == ".xlsx":
                         if not zipfile.is_zipfile(p):
                             entry_info["valid_format"] = False
@@ -139,11 +143,12 @@ class MainVerifier:
                             entry_info["error"] = f"Invalid PDF file (bytes={size}, header={header!r})."
                     results[alias] = entry_info
                     if alias.startswith("detected:") and size > 0 and entry_info.get("valid_format", True):
-                        state.artifact_registry.setdefault(alias.replace("detected:", "file:"), str(p))
+                        state.artifact_registry.setdefault(f"file:{p}", str(p))
+                    state.artifact_metadata[alias] = entry_info
                 else:
                     results[alias] = {"path": raw_path, "exists": False}
-            except OSError:
-                continue
+            except OSError as exc:
+                results[alias] = {"path": raw_path, "exists": False, "error": str(exc)}
         return results
 
     @staticmethod
