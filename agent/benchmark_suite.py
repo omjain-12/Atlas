@@ -31,8 +31,6 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from agent import HumanInterventionRequest, MainAgent
-from browser_agent import BrowserAgent
-from desktop_agent import DesktopAgent
 
 
 @dataclass(frozen=True)
@@ -208,6 +206,43 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
+def _load_jsonl_diagnostics(path: Path) -> tuple[List[Dict[str, Any]], int]:
+    """Load trace events and retain malformed-line evidence for metric quality."""
+    if not path.is_file():
+        return [], 0
+    events: List[Dict[str, Any]] = []
+    malformed = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+        else:
+            malformed += 1
+    return events, malformed
+
+
+def _trace_span_seconds(events: List[Dict[str, Any]]) -> Optional[float]:
+    timestamps = []
+    for event in events:
+        raw = event.get("timestamp")
+        if not isinstance(raw, str):
+            continue
+        try:
+            timestamps.append(datetime.fromisoformat(raw))
+        except ValueError:
+            continue
+    if len(timestamps) < 2:
+        return None
+    return round((max(timestamps) - min(timestamps)).total_seconds(), 3)
+
+
 def _as_int(value: Any) -> int:
     try:
         return int(value)
@@ -216,7 +251,7 @@ def _as_int(value: Any) -> int:
 
 
 def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
-    events = _load_jsonl(trace_path)
+    events, malformed_lines = _load_jsonl_diagnostics(trace_path)
     llm_calls = 0
     prompt_tokens = 0
     cached_tokens = 0
@@ -225,6 +260,7 @@ def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
     prompt_chars = 0
     screenshots = 0
     tool_failures = 0
+    terminal_events = 0
 
     for ev in events:
         ph = ev.get("phase")
@@ -249,6 +285,8 @@ def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
                 screenshots += 1
             if data.get("success") is False:
                 tool_failures += 1
+        if nm == "task_finished":
+            terminal_events += 1
 
     return {
         "llm_calls": llm_calls,
@@ -259,6 +297,9 @@ def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
         "prompt_chars": prompt_chars,
         "screenshots": screenshots,
         "tool_failures": tool_failures,
+        "trace_span_s": _trace_span_seconds(events),
+        "malformed_trace_lines": malformed_lines,
+        "terminal_events": terminal_events,
     }
 
 
@@ -269,7 +310,9 @@ def extract_run_metrics(
 ) -> Dict[str, Any]:
     """Aggregate MainAgent, BrowserAgent, and DesktopAgent metrics for one benchmark run."""
     trace_path_str = getattr(result, "trace_path", None)
-    main_events = _load_jsonl(Path(trace_path_str)) if trace_path_str else []
+    main_events, main_malformed_lines = (
+        _load_jsonl_diagnostics(Path(trace_path_str)) if trace_path_str else ([], 0)
+    )
 
     main_llm_calls = 0
     main_prompt_tokens = 0
@@ -280,6 +323,8 @@ def extract_run_metrics(
     replans = 0
     retries = 0
     human_interventions = 0
+    objective_rejections = 0
+    scheduler_stalls = 0
     worker_traces: Dict[str, str] = {}
 
     for ev in main_events:
@@ -306,6 +351,10 @@ def extract_run_metrics(
                 retries += 1
         elif ph == "HITL" and nm == "approval_requested":
             human_interventions += 1
+        elif nm == "objective_rejected":
+            objective_rejections += 1
+        elif nm in {"stalled", "recovery_stalled"}:
+            scheduler_stalls += 1
         elif ph == "WORKER" and nm == "worker_report_extracted":
             tp = data.get("trace_path")
             if isinstance(tp, str) and tp and tp not in worker_traces:
@@ -321,6 +370,9 @@ def extract_run_metrics(
     browser_runs = desktop_runs = 0
     w_prompt_tok = w_cached_tok = w_comp_tok = w_reason_tok = w_prompt_chars = 0
     screenshots = tool_failures = 0
+    worker_time_sum = 0.0
+    worker_trace_malformed = 0
+    worker_terminal_events = 0
 
     for tp_str, atype in worker_traces.items():
         tp = Path(tp_str)
@@ -340,6 +392,10 @@ def extract_run_metrics(
         w_prompt_chars += st["prompt_chars"]
         screenshots += st["screenshots"]
         tool_failures += st["tool_failures"]
+        if st["trace_span_s"] is not None:
+            worker_time_sum += st["trace_span_s"]
+        worker_trace_malformed += st["malformed_trace_lines"]
+        worker_terminal_events += st["terminal_events"]
 
     total_prompt_tokens = main_prompt_tokens + w_prompt_tok
     total_cached_tokens = main_cached_tokens + w_cached_tok
@@ -353,6 +409,25 @@ def extract_run_metrics(
 
     raw_status = getattr(result, "status", "UNKNOWN")
     status = raw_status.value if hasattr(raw_status, "value") else str(raw_status)
+    errors = list(getattr(result, "errors", []) or [])
+    if status == "COMPLETED":
+        failure_class = "success"
+    elif scheduler_stalls:
+        failure_class = "scheduler_stall"
+    elif any("maximum orchestration" in str(error).casefold() for error in errors):
+        failure_class = "orchestration_budget"
+    elif errors:
+        failure_class = "runtime_error"
+    else:
+        failure_class = "unknown"
+    if not trace_path_str:
+        trace_quality = "missing_main_trace"
+    elif main_malformed_lines:
+        trace_quality = "malformed_main_trace"
+    elif not any((event.get("phase") == "RESULT" and event.get("event") == "task_finished") for event in main_events):
+        trace_quality = "missing_terminal_event"
+    else:
+        trace_quality = "complete"
 
     return {
         "task_id": spec.id,
@@ -382,9 +457,18 @@ def extract_run_metrics(
         "replans": replans,
         "retries": retries,
         "human_interventions": human_interventions,
+        "objective_rejections": objective_rejections,
+        "scheduler_stalls": scheduler_stalls,
+        "failure_class": failure_class,
+        "trace_quality": trace_quality,
+        "main_trace_span_s": _trace_span_seconds(main_events),
+        "main_trace_malformed_lines": main_malformed_lines,
+        "worker_time_sum_s": round(worker_time_sum, 3),
+        "worker_trace_malformed_lines": worker_trace_malformed,
+        "worker_terminal_events": worker_terminal_events,
         "trace_path": trace_path_str,
         "trace_html_path": getattr(result, "trace_html_path", None),
-        "errors": list(getattr(result, "errors", []) or []),
+        "errors": errors,
     }
 
 
@@ -392,15 +476,15 @@ def format_markdown_report(records: List[Dict[str, Any]]) -> str:
     lines = [
         f"# Atlas {len(records)}-Task Benchmark Results",
         "",
-        "| # | Task | Status | Steps | Wall (s) | LLM Calls | Prompt Tok | Cached Tok (%) | Out Tok | Prompt Chars | Replans | Retries |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| # | Task | Status | Class | Steps | Wall (s) | LLM Calls | Prompt Tok | Cached Tok (%) | Out Tok | Replans | Retries | Trace |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in records:
         lines.append(
-            f"| {r['task_id']} | {r['slug']} | `{r['status']}` | {r['steps_completed']}/{r['steps_total']} | "
+            f"| {r['task_id']} | {r['slug']} | `{r['status']}` | {r['failure_class']} | {r['steps_completed']}/{r['steps_total']} | "
             f"{r['wall_time_s']} | {r['llm_calls']} | {r['prompt_tokens']:,} | "
             f"{r['cached_tokens']:,} ({r['cache_hit_pct']}%) | {r['completion_tokens']:,} | "
-            f"{r['prompt_chars']:,} | {r['replans']} | {r['retries']} |"
+            f"{r['replans']} | {r['retries']} | {r['trace_quality']} |"
         )
     passed = sum(1 for r in records if r["success"])
     total_wall = round(sum(r["wall_time_s"] for r in records), 2)
@@ -480,6 +564,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error(f"Unknown task IDs: {invalid}. Valid range is 1..{len(BENCHMARK_TASKS)}.")
 
     load_dotenv(ROOT_DIR / ".env")
+    from browser_agent import BrowserAgent
+    from desktop_agent import DesktopAgent
+
     handler = _non_interactive_human_handler if args.non_interactive else _cli_human_handler
     records: List[Dict[str, Any]] = []
 
