@@ -19,10 +19,11 @@ _CAPABILITY_GUIDE = """# Available Agents & Capabilities
 2. Keep each step's description and expected_outcome strictly within its own agent_type scope.
 3. Express independent branches with shared upstream dependencies so safe steps can run in parallel; put downstream dependencies where data from earlier steps is required. When a MAIN step summarizes, compares, or formats extracted data, include the extraction step ID(s) in its dependencies rather than depending only on an intermediate file-creation step.
 4. Set requires_human_approval=true and a clear approval_prompt for risky/irreversible actions (sending emails/messages, submitting external forms, purchases/payments, deleting user files/data, changing system/security settings). Composing or saving an email strictly as a local Draft without sending is safe and reversible — keep requires_human_approval=false for Draft-only steps unless the task actually sends a message.
-5. If essential user details are missing and cannot be discovered by browsing or desktop inspection, set needs_clarification=true with clarification_question instead of guessing.
+5. If essential user details are missing and cannot be discovered by browsing or desktop inspection, set needs_clarification=true with clarification_question instead of guessing. If a discovery step may reveal multiple plausible people, destinations, accounts, or other material choices, do not assume the first match in downstream steps. Preserve the choice for MainAgent clarification after discovery.
 6. Keep batch/multi-item web collection inside ONE BROWSER step (tell it in instructions to use parallel tabs or one pass) instead of splitting "find/download N items/images" into N separate sequential BROWSER steps. Likewise, keep a local PowerShell/file task plus reading back or verifying its own output inside ONE DESKTOP step (do NOT split "create/write file X" and "verify file X" into two separate DESKTOP steps), and instruct DESKTOP to report exact resolved full Windows paths (e.g. C:\\Users\\...) in its summary.
 7. Route web file/image downloads to BROWSER via download_url (save_to_downloads=false by default so local artifact paths hand off cleanly to DESKTOP) or site Download buttons — NEVER forbid BROWSER from downloading and NEVER delegate web image/file scraping to DESKTOP PowerShell Invoke-WebRequest. Use DESKTOP with requires_gui=false for folder creation, moving/renaming/organizing local files, writing text/CSV files (always pass `-Encoding UTF8` in PowerShell or `utf-8-sig` for Excel CSVs so symbols like ₹ or • render properly), generating multi-sheet Excel workbooks via `create_excel_workbook` (real formulas like `=SUM(...)`, styled headers), and rendering PDF deliverables via `create_pdf_from_html` — NEVER plan `requires_gui=true` to type cell-by-cell into Excel UI unless UI interaction is explicitly requested. When DESKTOP moves or organizes upstream files listed under Artifact paths:, always move/overwrite from those exact source paths (Move-Item -Force) rather than assuming pre-existing destination files belong to this run. For PowerShell calculation verification, require run_powershell to dynamically evaluate the expression rather than hardcoding expected results into write_file; when exporting CSV, preserve the exact requested column order (e.g. [ordered]@{...}).
-8. Treat user UI hints (e.g. "right-click and save image", "open Notepad") as non-binding context: NEVER instruct BROWSER to use OS right-click menus or Windows Save As dialogs."""
+8. Treat user UI hints (e.g. "right-click and save image", "open Notepad") as non-binding context: NEVER instruct BROWSER to use OS right-click menus or Windows Save As dialogs.
+9. If the user asks to pause before a later action, put that action in a dependent step with requires_human_approval=true and an approval_prompt that asks the requested question. Do not claim the whole objective is complete before that checkpoint is resolved."""
 
 _STEP_JSON_SCHEMA = """{
   "steps": [
@@ -188,7 +189,11 @@ Output strictly JSON using exact keys ("id", "description", "agent_type", "depen
                 "agent_type": step.agent_type.value,
                 "description": step.description,
                 "expected_outcome": step.expected_outcome or step.description,
+                "instructions": step.instructions,
+                "constraints": step.constraints,
             },
+            "requirements": state.task.requirements,
+            "constraints": state.task.constraints,
             "worker_report": {
                 "status": report.status,
                 "objective_achieved": report.objective_achieved,
@@ -204,10 +209,10 @@ Output strictly JSON using exact keys ("id", "description", "agent_type", "depen
         }
         return (
             "Audit whether the delegated sub-task truly satisfied its expected outcome and produced usable output for downstream steps.\n"
-            "Reject hollow summaries, partial extractions, missing required fields, or arithmetic/GUI expressions with dropped digits or wrong operators (e.g., '6000 + 36=' when asked for '125 * 48 + 360').\n\n"
+            "Reject hollow summaries, partial extractions, missing required fields, or arithmetic/GUI expressions with dropped digits or wrong operators (e.g., '6000 + 36=' when asked for '125 * 48 + 360'). Do not demand source fields that do not exist. If discovery reveals multiple plausible values for an essential user choice, set needs_clarification=true with one concise clarification_question while accepting the completed discovery step.\n\n"
             f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
             'Respond strictly JSON: {"step_succeeded": true/false, "summary": "concise factual result for downstream steps", '
-            '"rejection_reason": "specific missing item if false", "needs_replanning": true/false, "replan_reason": "if true"}'
+            '"rejection_reason": "specific missing item if false", "needs_replanning": true/false, "replan_reason": "if true", "needs_clarification": true/false, "clarification_question": "if needed"}'
         )
 
     @staticmethod
@@ -226,6 +231,14 @@ Output strictly JSON using exact keys ("id", "description", "agent_type", "depen
 
 # Expected Outcome
 {step.expected_outcome or step.description}
+
+# Step Instructions and Constraints
+{MainContextManager._format_list(step.instructions)}
+{MainContextManager._format_list(step.constraints)}
+
+# User Requirements and Constraints
+{MainContextManager._format_list(state.task.requirements)}
+{MainContextManager._format_list(state.task.constraints)}
 
 # Upstream Data
 {upstream_data or "No upstream data."}

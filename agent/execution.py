@@ -250,7 +250,8 @@ class MainExecutionController:
                         state.human_wait_started_at = datetime.now(timezone.utc)
                     if human_handler is None or state.pending_human_request is None:
                         break
-                    MainExecutionController._resolve_human_inline(state, human_handler)
+                    if not MainExecutionController._resolve_human_inline(state, human_handler):
+                        break
 
                 elif state.status == AgentStatus.VERIFYING:
                     MainVerifier.verify(state)
@@ -606,22 +607,23 @@ class MainExecutionController:
         )
 
         if eval_response.is_error() or not eval_response.data:
-            step.status = TaskStepStatus.COMPLETED
-            step.result_summary = report.summary
-            step.answer = report.answer or MainExecutionController._best_deliverable_text(report) or report.summary
-            state.completed_steps_log.append(f"Step {step.id}: {step.result_summary}")
+            step.status = TaskStepStatus.FAILED
+            step.retry_count = step.max_retries + 1
+            step.result_summary = f"Step evaluation unavailable: {eval_response.reason or 'invalid response'}"
+            state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
             MainExecutionController._record_step_evaluated(
                 step,
-                step_succeeded=True,
+                step_succeeded=False,
                 summary=step.result_summary,
+                rejection_reason=step.result_summary,
             )
-            MainExecutionController._maybe_compress(state)
             return
 
         step_succeeded = bool(eval_response.data.get("step_succeeded", True))
         eval_summary = str(eval_response.data.get("summary") or report.summary).strip()
         rejection_reason = str(eval_response.data.get("rejection_reason") or "").strip()
         needs_replanning = bool(eval_response.data.get("needs_replanning", False))
+        needs_clarification = eval_response.data.get("needs_clarification") is True
         replan_reason = str(eval_response.data.get("replan_reason") or "Evaluation triggered replan")
 
         if step_succeeded:
@@ -648,6 +650,24 @@ class MainExecutionController:
             needs_replanning=needs_replanning,
             replan_reason=replan_reason if needs_replanning else "",
         )
+
+        if needs_clarification:
+            question = str(eval_response.data.get("clarification_question") or "").strip()
+            if not question:
+                step.status = TaskStepStatus.FAILED
+                step.result_summary = "Evaluator requested clarification without a question."
+                return
+            state.pending_human_request = HumanInterventionRequest(
+                source_agent=AgentType.MAIN,
+                kind=HumanInterventionKind.INPUT_REQUIRED,
+                reason="A required choice remains unresolved.",
+                prompt=question,
+                options=["Provide Input", "Cancel"],
+            )
+            state.human_intervention_reason = question
+            state.status = AgentStatus.WAITING_FOR_HUMAN
+            record_event("HITL", "clarification_requested", question=question, after_step=step.id)
+            return
 
         if needs_replanning:
             new_plan = MainPlanner.replan(state, replan_reason)
@@ -743,11 +763,11 @@ class MainExecutionController:
         record_event("HITL", "recovery_escalation", request=state.pending_human_request)
 
     @staticmethod
-    def _resolve_human_inline(state: AgentState, human_handler: HumanHandler) -> None:
+    def _resolve_human_inline(state: AgentState, human_handler: HumanHandler) -> bool:
         request = state.pending_human_request
         if request is None:
             state.status = AgentStatus.DELEGATING
-            return
+            return True
 
         raw_reply = human_handler(request)
         if isinstance(raw_reply, HumanDecision):
@@ -768,13 +788,12 @@ class MainExecutionController:
                     message=reply_text,
                 )
             else:
-                decision = parsed_decision or HumanDecision(
-                    approved=True,
-                    action=HumanDecisionAction.APPROVE,
-                    message=reply_text,
-                )
+                if parsed_decision is None:
+                    return False
+                decision = parsed_decision
 
         MainExecutionController.apply_human_decision(state, decision)
+        return True
 
     @staticmethod
     def apply_human_decision(state: AgentState, decision: HumanDecision) -> None:
@@ -810,10 +829,15 @@ class MainExecutionController:
             return
 
         # Pre-planning clarification response
-        if request is not None and request.step_id is None and not state.plan:
+        if request is not None and request.step_id is None and request.kind == HumanInterventionKind.INPUT_REQUIRED:
             if decision.message:
                 state.task.requirements.append(f"User clarification: {decision.message}")
-            state.status = AgentStatus.PLANNING
+            if state.plan:
+                new_plan = MainPlanner.replan(state, f"User clarified an unresolved choice: {decision.message}")
+                state.plan = new_plan if new_plan is not None else state.plan
+                state.status = AgentStatus.DELEGATING if new_plan is not None else AgentStatus.FAILED
+            else:
+                state.status = AgentStatus.PLANNING
             return
 
         target_step = (

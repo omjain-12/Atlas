@@ -53,18 +53,8 @@ class MainVerifier:
         )
 
         if response.is_error() or not response.data:
-            all_done = all(
-                s.status in {TaskStepStatus.COMPLETED, TaskStepStatus.SKIPPED}
-                for s in state.plan
-            )
-            has_completed = any(s.status == TaskStepStatus.COMPLETED for s in state.plan)
-            if all_done and has_completed:
-                state.status = AgentStatus.COMPLETED
-                if not state.final_answer:
-                    state.final_answer = MainVerifier._fallback_answer(state)
-            else:
-                state.status = AgentStatus.FAILED
-                state.errors.append("Final verification failed and LLM verifier was unavailable.")
+            state.status = AgentStatus.FAILED
+            state.errors.append(f"Final verification unavailable: {response.reason or 'invalid response'}")
             return
 
         achieved = bool(response.data.get("objective_achieved", False))

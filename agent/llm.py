@@ -233,6 +233,15 @@ class MainLLMEngine:
                     raw=raw,
                     reason="Plan response must include 'steps' list or 'needs_clarification'",
                 )
+            if "needs_clarification" in data and type(data["needs_clarification"]) is not bool:
+                return MainLLMResponse(type=MainLLMResponseType.PARSE_ERROR, raw=raw, reason="needs_clarification must be boolean")
+        for key in ("step_succeeded", "needs_replanning", "needs_clarification", "objective_achieved"):
+            if key in data and type(data[key]) is not bool:
+                return MainLLMResponse(type=MainLLMResponseType.PARSE_ERROR, raw=raw, reason=f"{key} must be boolean")
+        if expected_type == MainLLMResponseType.HUMAN_INTERPRETATION and str(data.get("action", "")).upper() not in {
+            "APPROVE", "DENY", "PROVIDE_INPUT", "MODIFY", "CANCEL", "NEW_TASK", "PROGRESS_QUERY"
+        }:
+            return MainLLMResponse(type=MainLLMResponseType.PARSE_ERROR, raw=raw, reason="Unknown human action")
 
         return MainLLMResponse(type=expected_type, raw=raw, data=data)
 

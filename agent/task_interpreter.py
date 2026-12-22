@@ -70,11 +70,11 @@ class TaskInterpreter:
                     action=HumanDecisionAction.DENY,
                     message=message,
                 )
-            return MessageIntent.HUMAN_RESPONSE, HumanDecision(
-                approved=True,
-                action=HumanDecisionAction.APPROVE,
-                message=message,
-            )
+            if request.kind.value == "INPUT_REQUIRED" and message.strip():
+                return MessageIntent.HUMAN_RESPONSE, HumanDecision(
+                    approved=True, action=HumanDecisionAction.PROVIDE_INPUT, message=message,
+                )
+            return MessageIntent.HUMAN_RESPONSE, None
 
         action_str = str(response.data.get("action", "APPROVE")).upper()
         normalized_msg = str(response.data.get("message") or message).strip()

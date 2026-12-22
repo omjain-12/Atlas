@@ -258,6 +258,9 @@ class LiveRunManager:
             is_fresh = self._agent is None or self._status in {"IDLE"}
             if is_fresh:
                 self._agent = self._agent_factory(self._handle_human_intervention)
+            if is_fresh and hasattr(self._agent, "get_state"):
+                from agent.benchmark_presets import record_submission
+                record_submission(prompt, self._agent.get_state().session_id)
             self._running = True
             self._status = "RUNNING"
             self._objective = prompt
@@ -329,7 +332,7 @@ class LiveRunManager:
 
         self._hitl_event.wait()
         with self._lock:
-            reply = self._hitl_reply or "Approved / continue."
+            reply = self._hitl_reply or ""
             self._pending_hitl = None
             self._status = "RUNNING"
             self._broadcast_locked({"type": "hitl_cleared", "reply": reply, "snapshot": self.snapshot()})
@@ -339,7 +342,7 @@ class LiveRunManager:
         with self._lock:
             if self._pending_hitl is None:
                 raise RuntimeError("No pending human intervention request.")
-            self._hitl_reply = (reply or "").strip() or "Approved / continue."
+            self._hitl_reply = (reply or "").strip()
             self._hitl_event.set()
             return {"accepted": True, "reply": self._hitl_reply}
 
