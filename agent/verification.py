@@ -119,9 +119,15 @@ class MainVerifier:
                         if size <= 32768:
                             preview = entry_info.get("content_preview", "")
                             entry_info["content_preview"] = preview
-                            entry_info["valid_format"] = bool(preview.strip())
+                            if ext in {".csv", ".json"} and entry_info.get("valid_format") is False:
+                                entry_info["valid_format"] = False
+                            else:
+                                entry_info["valid_format"] = bool(preview.strip())
                         else:
-                            entry_info["valid_format"] = bool(entry_info.get("content_preview", "").strip())
+                            if ext in {".csv", ".json"} and entry_info.get("valid_format") is False:
+                                entry_info["valid_format"] = False
+                            else:
+                                entry_info["valid_format"] = bool(entry_info.get("content_preview", "").strip())
                             entry_info["preview_truncated"] = True
                     elif ext == ".xlsx":
                         if not zipfile.is_zipfile(p):

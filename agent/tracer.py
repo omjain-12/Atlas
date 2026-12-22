@@ -193,7 +193,14 @@ class MainTraceRecorder:
             self.directory.mkdir(parents=True, exist_ok=True)
             out_path = self.directory / "result.json"
             payload = result.model_dump_json(indent=2) if hasattr(result, "model_dump_json") else json.dumps(result, indent=2)
-            out_path.write_text(payload, encoding="utf-8")
+            turn_files = sorted(self.directory.glob("turn-*-result.json"))
+            turn_path = self.directory / f"turn-{len(turn_files) + 1:04d}-result.json"
+            temp_turn = turn_path.with_suffix(".tmp")
+            temp_latest = out_path.with_suffix(".tmp")
+            temp_turn.write_text(payload, encoding="utf-8")
+            temp_latest.write_text(payload, encoding="utf-8")
+            temp_turn.replace(turn_path)
+            temp_latest.replace(out_path)
             return out_path
         except OSError:
             return None

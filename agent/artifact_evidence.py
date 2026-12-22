@@ -1,6 +1,8 @@
 """Path and file evidence shared across MainAgent handoffs and verification."""
 from __future__ import annotations
 
+import csv
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable
@@ -80,6 +82,23 @@ def file_evidence(raw_path: str, *, preview_chars: int = 2500) -> Dict[str, Any]
             with path.open("r", encoding="utf-8-sig") as stream:
                 result["content_preview"] = stream.read(preview_chars)
             result["valid_format"] = bool(result["content_preview"].strip())
+            if path.suffix.lower() == ".csv":
+                with path.open("r", encoding="utf-8-sig", newline="") as stream:
+                    rows = list(csv.reader(stream))
+                headers = rows[0] if rows else []
+                result["headers"] = headers
+                result["row_count"] = max(0, len(rows) - 1)
+                result["valid_format"] = bool(headers) and all(len(row) == len(headers) for row in rows[1:])
+                if not result["valid_format"]:
+                    result["error"] = "CSV rows do not have a consistent field count."
+            elif path.suffix.lower() == ".json":
+                try:
+                    with path.open("r", encoding="utf-8-sig") as stream:
+                        json.load(stream)
+                    result["valid_format"] = True
+                except json.JSONDecodeError as exc:
+                    result["valid_format"] = False
+                    result["error"] = f"Invalid JSON: {exc}"
         return result
     except (OSError, UnicodeError) as exc:
         result["valid_format"] = False
