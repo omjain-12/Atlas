@@ -265,9 +265,16 @@ class InteractionTools:
 
     @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
     def input(
-        self, element_ref: int, observation_id: str, text: str, clear: bool = True
+        self,
+        element_ref: int,
+        observation_id: str,
+        text: str = "",
+        clear: bool = True,
+        source_id: Optional[str] = None,
     ):
-        """Fill a known input/editable target; read back the value to verify."""
+        """Fill a known input/editable target (from literal text or authorized source_id); read back to verify."""
+        if source_id:
+            text = self.runtime.resolve_text_grant(source_id)
         handle = self.runtime.target(element_ref, observation_id)
         meta = handle.evaluate(
             """(el) => {
@@ -318,14 +325,17 @@ class InteractionTools:
         if actual != expected:
             raise RuntimeError("Input was sent but the field value did not match.")
         self.runtime.mark_protected_tab()
+        evidence_payload = {
+            "url": self.runtime.session.get_active_page().url,
+            "characters": len(actual),
+            "value": "[REDACTED]" if is_password else actual,
+            "element_ref": element_ref,
+        }
+        if source_id:
+            evidence_payload["source_id"] = source_id
         evidence_id = self.runtime.remember_evidence(
             "input",
-            {
-                "url": self.runtime.session.get_active_page().url,
-                "characters": len(actual),
-                "value": "[REDACTED]" if is_password else actual,
-                "element_ref": element_ref,
-            },
+            evidence_payload,
             verification_level=VerificationLevel.VERIFIED,
         )
         return {
@@ -336,8 +346,10 @@ class InteractionTools:
         }
 
     @action(ends_batch=True, interaction_method=InteractionMethod.KEYBOARD)
-    def insert_text(self, text: str):
-        """Insert plain text into the focused editor or adapter surface and verify readback."""
+    def insert_text(self, text: str = "", source_id: Optional[str] = None):
+        """Insert exact text (directly or from authorized source_id) into the focused editor without using clipboard."""
+        if source_id:
+            text = self.runtime.resolve_text_grant(source_id)
         if not text or len(text) > 50000:
             raise ValueError("Text must contain 1–50000 characters.")
         page = self.runtime.session.get_active_page()
@@ -376,9 +388,12 @@ class InteractionTools:
             }
 
         self.runtime.mark_protected_tab(page)
+        ev_data = {"url": page.url, "characters": len(text), "text": text}
+        if source_id:
+            ev_data["source_id"] = source_id
         key = self.runtime.remember_evidence(
             "insert_text",
-            {"url": page.url, "characters": len(text), "text": text},
+            ev_data,
             verification_level=VerificationLevel.VERIFIED,
         )
         return {
@@ -599,31 +614,124 @@ class InteractionTools:
         risk_level=RiskLevel.MEDIUM,
         interaction_method=InteractionMethod.DOM,
     )
-    def upload_file(self, element_ref: int, observation_id: str, file_name: str):
-        """Upload a file from this run's artifact directory."""
-        path = self.runtime.resolve_read(file_name)
-        if not path.is_file():
-            raise ValueError("Artifact does not exist.")
+    def upload_file(
+        self,
+        element_ref: int,
+        observation_id: str,
+        file_name: Optional[str] = None,
+        upload_handle: Optional[str] = None,
+        trigger_chooser: bool = False,
+        in_memory: bool = False,
+    ):
+        """Upload an authorized file via upload_handle or workspace file_name to an input or file chooser."""
+        page = self.runtime.session.get_active_page()
+        page_url = str(getattr(page, "url", "") or "")
+        display_name = ""
+        media_type = "application/octet-stream"
+        resolved_handle_id = upload_handle
+
+        if upload_handle:
+            path, spec = self.runtime.resolve_upload_handle(upload_handle, page_url)
+            display_name = str(spec.get("display_name") or path.name)
+            media_type = str(spec.get("media_type") or media_type)
+        else:
+            if not file_name:
+                raise ValueError("Provide upload_handle or file_name.")
+            if getattr(self.runtime, "upload_handles", None):
+                matched_id = None
+                for hid, spec in self.runtime.upload_handles.items():
+                    if file_name in {
+                        spec.get("display_name"),
+                        spec.get("staged_rel_path"),
+                        spec.get("staged_path"),
+                        spec.get("artifact_id"),
+                    }:
+                        matched_id = hid
+                        break
+                if matched_id is None:
+                    raise ValueError("Uploading requires an authorized upload_handle bound to this destination origin.")
+                path, spec = self.runtime.resolve_upload_handle(matched_id, page_url)
+                resolved_handle_id = matched_id
+                display_name = str(spec.get("display_name") or path.name)
+                media_type = str(spec.get("media_type") or media_type)
+            elif str(file_name).strip().startswith(("inputs/", "inputs\\")):
+                raise ValueError("Uploading staged inputs requires an authorized upload_handle.")
+            else:
+                path = self.runtime.resolve_read(file_name)
+                if not path.is_file():
+                    raise ValueError("Artifact does not exist.")
+                display_name = path.name
+
         handle = self.runtime.target(element_ref, observation_id)
-        handle.set_input_files(str(path), timeout=10000)
-        names = handle.evaluate("(el) => Array.from(el.files || []).map(f => f.name)")
-        verified = path.name in names
+        payload = (
+            {"name": display_name, "mimeType": media_type, "buffer": path.read_bytes()}
+            if in_memory
+            else str(path)
+        )
+
+        el_meta = None
+        if not trigger_chooser:
+            try:
+                raw_meta = handle.evaluate(
+                    "(el) => ({tag: (el.tagName || '').toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase()})"
+                )
+                if isinstance(raw_meta, dict) and "tag" in raw_meta:
+                    el_meta = raw_meta
+            except Exception:
+                el_meta = None
+
+        use_chooser = trigger_chooser or (
+            isinstance(el_meta, dict)
+            and not (el_meta.get("tag") == "input" and el_meta.get("type") == "file")
+        )
+        names: List[str] = []
+        if use_chooser:
+            with page.expect_file_chooser(timeout=10000) as chooser_info:
+                handle.click(timeout=10000)
+            chooser_info.value.set_files(payload)
+            names = [display_name]
+            selected = True
+        else:
+            handle.set_input_files(payload, timeout=10000)
+            raw_names = handle.evaluate("(el) => Array.from(el.files || []).map(f => f.name)")
+            names = list(raw_names) if isinstance(raw_names, (list, tuple)) else []
+            selected = display_name in names or path.name in names
+
+        milestones = {
+            "file_selected": bool(selected),
+            "import_completed": False,
+            "workbook_verified": False,
+        }
+        if hasattr(self.runtime, "upload_milestones"):
+            self.runtime.upload_milestones.append(
+                {
+                    "upload_handle": resolved_handle_id,
+                    "url": page_url,
+                    "file": display_name,
+                    "milestones": dict(milestones),
+                }
+            )
         result = {
-            "verified": verified,
+            "verified": bool(selected),
             "verification_level": (
                 VerificationLevel.VERIFIED.value
-                if verified
+                if selected
                 else VerificationLevel.EXECUTED.value
             ),
             "files": names,
+            "milestones": milestones,
         }
-        if verified:
+        if resolved_handle_id:
+            result["upload_handle"] = resolved_handle_id
+        if selected:
             result["evidence_id"] = self.runtime.remember_evidence(
                 "upload_file",
                 {
-                    "url": self.runtime.session.get_active_page().url,
+                    "url": page_url,
                     "element_ref": element_ref,
                     "files": names,
+                    "upload_handle": resolved_handle_id,
+                    "milestones": milestones,
                 },
                 verification_level=VerificationLevel.VERIFIED,
             )

@@ -169,29 +169,43 @@ class BrowserExecutionController:
     def _sync_browser_downloads(
         state: BrowserAgentState, registry: Any
     ) -> None:
-        get_dl = getattr(registry.session, "get_downloads", None)
-        if not callable(get_dl):
-            return
-        downloads = get_dl()
-        if not isinstance(downloads, (list, tuple)):
-            return
+        get_records = getattr(registry.session, "get_download_records", None)
+        records = get_records() if callable(get_records) else None
+        if not isinstance(records, (list, tuple)):
+            get_dl = getattr(registry.session, "get_downloads", None)
+            if not callable(get_dl):
+                return
+            raw_list = get_dl()
+            if not isinstance(raw_list, (list, tuple)):
+                return
+            records = [{"path": str(item), "completed": True} for item in raw_list]
+
         known_paths = set(str(p) for p in registry.runtime.artifacts)
-        for item in downloads:
-            p_str = str(item)
-            if p_str in known_paths:
+        for rec in records:
+            if not isinstance(rec, dict) or rec.get("completed") is False:
+                continue
+            p_str = str(rec.get("path") or "")
+            if not p_str or p_str in known_paths:
                 continue
             path = Path(p_str)
             if not path.is_file():
                 continue
             registry.runtime._register_artifact(path)
             known_paths.add(p_str)
+            ev_payload = {
+                "file_name": path.name,
+                "path": str(path),
+                "bytes": rec.get("bytes") if rec.get("bytes") is not None else path.stat().st_size,
+            }
+            if rec.get("suggested_filename"):
+                ev_payload["suggested_filename"] = str(rec["suggested_filename"])
+            if rec.get("sha256"):
+                ev_payload["sha256"] = str(rec["sha256"])
+            if rec.get("url"):
+                ev_payload["source_url"] = str(rec["url"])
             registry.runtime.remember_evidence(
                 "browser_download",
-                {
-                    "file_name": path.name,
-                    "path": str(path),
-                    "bytes": path.stat().st_size,
-                },
+                ev_payload,
                 verification_level=VerificationLevel.OBSERVED,
             )
         state.artifact_paths = registry.runtime.artifacts[:]

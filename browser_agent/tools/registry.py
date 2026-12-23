@@ -77,9 +77,13 @@ class ToolDefinition:
 
 
 class BrowserToolRegistry:
-    def __init__(self, session_manager):
+    def __init__(self, session_manager, attempt_dir=None, context=None):
         self.session = session_manager
-        self.runtime = ToolRuntime(session_manager)
+        self.runtime = (
+            ToolRuntime(session_manager, attempt_dir=attempt_dir, context=context)
+            if (attempt_dir is not None or context is not None)
+            else ToolRuntime(session_manager)
+        )
         self.definitions = {}
         self.tools = {}
         for group in (

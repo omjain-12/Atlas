@@ -38,6 +38,7 @@ class MessageManager:
             "Use read_file on <content_id>.json to retrieve retained long content. "
             "For multi-item extraction or research tasks, save extracted findings incrementally using write_file(file_name='scratch/notes.md', ..., append=True) and keep memory brief (short status and filenames only). "
             "For long reports, tables, or detailed comparisons, save the full deliverable with write_file(file_name='report.md', ...) and call done(answer='concise summary', report_file='report.md', evidence_ids=[...]). "
+            "If input_grants lists text_sources or upload_handles, pass source_id directly to input/insert_text (preserving Unicode and line breaks) or upload_handle to upload_file; files under inputs/ are read-only. "
             "Login & human-help policy: "
             "(a) Always navigate to the target page and inspect it first (the persistent Chrome profile may already be signed in). "
             "(b) If an OPTIONAL login popup, One-Tap banner, or 'Sign in to continue' modal appears on a public page or task that does not need an account, "

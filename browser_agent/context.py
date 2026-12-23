@@ -146,6 +146,26 @@ class ContextManager:
                 if registry and hasattr(registry.runtime, "workspace_files")
                 else []
             ),
+            "input_grants": {
+                "text_sources": {
+                    sid: {
+                        "chars": len(entry.get("text", "")),
+                        "display_name": entry.get("display_name", ""),
+                    }
+                    for sid, entry in (getattr(registry.runtime, "text_grants", {}) or {}).items()
+                },
+                "upload_handles": {
+                    hid: {
+                        "display_name": spec.get("display_name", ""),
+                        "target_origin": spec.get("target_origin", ""),
+                        "staged_rel_path": spec.get("staged_rel_path", ""),
+                    }
+                    for hid, spec in (getattr(registry.runtime, "upload_handles", {}) or {}).items()
+                },
+            } if registry and (
+                getattr(registry.runtime, "text_grants", None)
+                or getattr(registry.runtime, "upload_handles", None)
+            ) else {},
             "evidence_ids": ContextManager._format_evidence_ids(registry),
         }
         return ContextManager._bounded_serialize(payload, browser_state)

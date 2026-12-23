@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from weakref import WeakKeyDictionary
 
 from loguru import logger
@@ -51,6 +53,8 @@ class BrowserSessionManager:
         self._page_errors: WeakKeyDictionary[Page, List[str]] = WeakKeyDictionary()
         self._attached_pages: WeakKeyDictionary[Page, bool] = WeakKeyDictionary()
         self._downloaded_files: List[Path] = []
+        self._download_records: List[Dict[str, Any]] = []
+        self._step_downloads_dir: Optional[Path] = None
         logger.info(
             f"Initializing BrowserSessionManager (headless={headless}, user_data_dir={user_data_dir}, downloads_dir={self.downloads_dir})"
         )
@@ -98,22 +102,29 @@ class BrowserSessionManager:
                 self._attach_page_listeners(self._active_page)
                 logger.debug("Isolated chromium instance launched.")
 
-    def _unique_download_path(self, suggested_filename: str) -> Path:
-        raw_name = Path(suggested_filename or "download").name or "download"
-        candidate = self.downloads_dir / raw_name
+    def _unique_download_path(self, suggested_filename: str, target_dir: Optional[Path] = None) -> Path:
+        base_dir = target_dir or self._step_downloads_dir or self.downloads_dir
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(suggested_filename or "download").name).strip(" .") or "download"
+        candidate = base_dir / cleaned
         if not candidate.exists():
             return candidate
         stem = candidate.stem
         suffix = candidate.suffix
         index = 1
         while True:
-            numbered = self.downloads_dir / f"{stem} ({index}){suffix}"
+            numbered = base_dir / f"{stem} ({index}){suffix}"
             if not numbered.exists():
                 return numbered
             index += 1
 
+    def set_step_downloads_dir(self, path: Optional[Path]) -> None:
+        self._step_downloads_dir = Path(path) if path is not None else None
+
     def get_downloads(self) -> List[str]:
         return [str(p) for p in self._downloaded_files]
+
+    def get_download_records(self) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._download_records]
 
     def _attach_page_listeners(self, page: Page) -> None:
         if page is None or page in self._attached_pages:
@@ -134,10 +145,26 @@ class BrowserSessionManager:
 
         def on_download(download: Download):
             try:
-                self.downloads_dir.mkdir(parents=True, exist_ok=True)
-                target = self._unique_download_path(download.suggested_filename)
+                base_dir = self._step_downloads_dir or self.downloads_dir
+                base_dir.mkdir(parents=True, exist_ok=True)
+                suggested = str(getattr(download, "suggested_filename", "") or "download")
+                target = self._unique_download_path(suggested, target_dir=base_dir)
                 download.save_as(str(target))
+                if not target.is_file():
+                    return
+                raw_bytes = target.read_bytes()
+                digest = hashlib.sha256(raw_bytes).hexdigest()
                 self._downloaded_files.append(target)
+                self._download_records.append(
+                    {
+                        "path": str(target),
+                        "suggested_filename": suggested,
+                        "url": str(getattr(download, "url", "") or ""),
+                        "bytes": len(raw_bytes),
+                        "sha256": digest,
+                        "completed": True,
+                    }
+                )
                 logger.info(f"Saved browser download to {target}")
             except Exception as exc:
                 logger.warning(f"Failed to save browser download {download.suggested_filename}: {exc}")

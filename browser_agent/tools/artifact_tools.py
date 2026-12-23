@@ -13,8 +13,8 @@ class ArtifactTools:
 
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def write_file(self, file_name: str, content: str, append: bool = False):
-        """Save UTF-8 text inside this run's workspace (`scratch/...` for working notes, or `<name>` for final artifacts). Use append to preserve existing content."""
-        path = self.runtime.artifact_file(file_name)
+        """Save UTF-8 text inside this run's writable workspace (`scratch/...` or `<name>`). Use append to preserve existing content."""
+        path = self.runtime.resolve_write(file_name)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a" if append else "w", encoding="utf-8") as stream:
             stream.write(content)
@@ -40,7 +40,7 @@ class ArtifactTools:
 
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def read_file(self, file_name: str, start: int = 0, max_chars: int = 12000):
-        """Read UTF-8 artifacts with pagination. Retained content IDs are stored as <id>.json."""
+        """Read UTF-8 artifacts or granted read-only inputs with pagination."""
         text = self.runtime.resolve_read(file_name).read_text(encoding="utf-8")
         start = max(start, 0)
         end = min(start + min(max(max_chars, 1), 16000), len(text))
@@ -52,18 +52,28 @@ class ArtifactTools:
 
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def replace_file(self, file_name: str, old_text: str, new_text: str):
-        """Replace one unambiguous occurrence in a UTF-8 artifact."""
-        path = self.runtime.resolve_read(file_name)
+        """Replace one unambiguous occurrence in a writable UTF-8 scratch or artifact file."""
+        path = self.runtime.resolve_write(file_name, must_exist=True)
         text = path.read_text(encoding="utf-8")
         if not old_text or text.count(old_text) != 1:
             raise ValueError("old_text must match exactly once.")
         path.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
-        return {"path": str(path), "replaced": True}
+        self.runtime._register_artifact(path)
+        rel_path = path.relative_to(self.runtime.directory).as_posix()
+        evidence_id = self.runtime.remember_evidence(
+            "artifact_replace",
+            {
+                "file_name": rel_path,
+                "path": str(path),
+                "total_bytes": path.stat().st_size,
+            },
+        )
+        return {"path": str(path), "file_name": rel_path, "replaced": True, "evidence_id": evidence_id}
 
     @action(mutating=False, interaction_method=InteractionMethod.ARTIFACT)
     def save_as_pdf(self, file_name: str = "page.pdf"):
         """Save the current page as PDF through its existing CDP browser connection."""
-        path = self.runtime.artifact_file(file_name)
+        path = self.runtime.resolve_write(file_name)
         if path.suffix.lower() != ".pdf":
             raise ValueError("Use a .pdf filename.")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -183,13 +193,30 @@ class ArtifactTools:
                 f"URL returned HTML ({content_type}) instead of a binary/image file; use the direct media URL or site Download button."
             )
 
-        if save_to_downloads and isinstance(getattr(self.runtime.session, "downloads_dir", None), Path):
-            dl_dir = self.runtime.session.downloads_dir
+        if save_to_downloads:
+            step_dl = getattr(self.runtime.session, "_step_downloads_dir", None)
+            if isinstance(step_dl, Path):
+                dl_dir = step_dl
+            elif getattr(self.runtime, "_has_attempt_dir", False):
+                dl_dir = self.runtime.downloads_dir
+            elif isinstance(getattr(self.runtime.session, "downloads_dir", None), Path):
+                dl_dir = self.runtime.session.downloads_dir
+            else:
+                dl_dir = self.runtime.downloads_dir
             dl_dir.mkdir(parents=True, exist_ok=True)
             unique_fn = getattr(self.runtime.session, "_unique_download_path", None)
-            target = unique_fn(safe_name) if callable(unique_fn) else (dl_dir / safe_name)
+            if callable(unique_fn) and dl_dir == getattr(self.runtime.session, "downloads_dir", None):
+                target = unique_fn(safe_name)
+            else:
+                target = dl_dir / safe_name
+                if target.exists():
+                    stem, suffix = target.stem, target.suffix
+                    idx = 1
+                    while (dl_dir / f"{stem} ({idx}){suffix}").exists():
+                        idx += 1
+                    target = dl_dir / f"{stem} ({idx}){suffix}"
         else:
-            target = self.runtime.artifact_file(safe_name)
+            target = self.runtime.resolve_write(safe_name)
             target.parent.mkdir(parents=True, exist_ok=True)
 
         target.write_bytes(data)

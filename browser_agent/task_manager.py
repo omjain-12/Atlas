@@ -89,10 +89,18 @@ class BrowserTaskManager:
             ):
                 obs_config = ObservationConfig(**task.context["observation_config"])
 
+            task_context = task.context if isinstance(task.context, dict) else {}
+            attempt_dir = task_context.get("attempt_dir")
             observation_manager = BrowserObservationManager(
                 session_manager, task_id=task.task_id, config=obs_config
             )
-            registry = BrowserToolRegistry(session_manager)
+            registry = BrowserToolRegistry(
+                session_manager,
+                attempt_dir=attempt_dir,
+                context=task_context or None,
+            )
+            if attempt_dir and hasattr(session_manager, "set_step_downloads_dir"):
+                session_manager.set_step_downloads_dir(registry.runtime.downloads_dir)
             message_manager = MessageManager(
                 task, tools_spec=registry.describe_compact(include_all=True)
             )
@@ -112,6 +120,9 @@ class BrowserTaskManager:
                 except RunCancelledError:
                     state.status = AgentStatus.CANCELLED
                     record_event("STATE", "status_changed", status=state.status, reason="cancelled")
+                finally:
+                    if attempt_dir and hasattr(session_manager, "set_step_downloads_dir"):
+                        session_manager.set_step_downloads_dir(None)
                 state.artifact_paths = registry.runtime.artifacts[:]
                 result = ResultManager.build(state)
                 record_event("RESULT", "task_finished", result=result)
