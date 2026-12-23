@@ -18,6 +18,19 @@ Each run stores `_initial_inputs`, `_fixture_state.json`, `_run.json`, `_submiss
 
 Fixture tests: `.venv\Scripts\python.exe -m unittest evaluation.test_benchmark_presets -v`. These validate prompt binding and local setup only; they do not open live sites, run Atlas, or use model tokens.
 
+## Headless Sequential CLI Runner
+
+To run `T01`–`T20` sequentially without the frontend:
+
+```powershell
+.venv\Scripts\python.exe evaluation/run_presets.py --list
+.venv\Scripts\python.exe evaluation/run_presets.py --regression --non-interactive --label baseline
+.venv\Scripts\python.exe evaluation/run_presets.py --public --non-interactive
+.venv\Scripts\python.exe evaluation/run_presets.py --all --non-interactive --label after
+```
+
+JSON and Markdown reports (including active `ATLAS_*` toggle state, wall/median/p90 time, tokens, no-progress seconds, action outcomes, and URL grounding telemetry) are written to `logs/`.
+
 ## Regression Suite and A/B Runtime Toggles
 
 Core browser/execution regression preset tasks: `T04`, `T05`, `T06`, `T08`, `T11`, and `T13`, plus comparable workflows on unfamiliar sites (tracking completion rate, median/slow-case wall time, model tokens/cost, time without progress, missing/misassociated records, duplicate/unintended writes, and incorrect success claims).
