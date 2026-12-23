@@ -1,5 +1,7 @@
 import unittest
+import time
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from concurrent.futures import Future
 import threading
@@ -8,6 +10,7 @@ from agent.agent_state import AgentState, AgentStatus, AgentType, TaskStep, Task
 from agent.execution import MainExecutionController
 from agent.llm import MainLLMEngine, MainLLMResponse, MainLLMResponseType
 from agent.planner import MainPlanner
+from agent.verification import MainVerifier
 
 
 class PlanValidationTests(unittest.TestCase):
@@ -102,6 +105,54 @@ class PlanValidationTests(unittest.TestCase):
         self.assertEqual(state.status, AgentStatus.FAILED)
         self.assertTrue(any("Scheduler stalled" in error for error in state.errors))
         self.assertFalse(any("maximum orchestration iterations" in error for error in state.errors))
+
+    def test_slow_worker_waits_do_not_consume_orchestration_budget(self):
+        class SlowDesktop:
+            __module__ = "desktop_agent.agent"
+
+            def execute_task(self, objective, **kwargs):
+                time.sleep(0.65)
+                return SimpleNamespace(
+                    status="COMPLETED",
+                    summary="Saved the requested file.",
+                    answer="Saved",
+                    outcome=SimpleNamespace(
+                        objective_achieved=True,
+                        verification_level="verified",
+                        evidence=["file read back"],
+                        unmet_conditions=[],
+                    ),
+                    errors=[],
+                    artifacts=[],
+                    execution_metadata=None,
+                )
+
+        state = AgentState(status=AgentStatus.PLANNING, max_time_seconds=60)
+        state.plan = [
+            TaskStep(
+                id="s1",
+                description="Write the file",
+                agent_type=AgentType.DESKTOP,
+                requires_gui=False,
+            )
+        ]
+
+        def finish(state):
+            state.status = AgentStatus.COMPLETED
+
+        def evaluate(step, report, state):
+            step.worker_report = report
+            step.status = TaskStepStatus.COMPLETED
+            step.result_summary = report.summary
+
+        with patch.object(MainExecutionController, "MAX_ITERATIONS", 1), patch.object(
+            MainExecutionController, "_evaluate_result", side_effect=evaluate
+        ), patch.object(MainVerifier, "verify", side_effect=finish) as verify:
+            MainExecutionController._run_loop(state, desktop_agent=SlowDesktop())
+
+        self.assertEqual(state.status, AgentStatus.COMPLETED)
+        self.assertEqual(verify.call_count, 1)
+        self.assertFalse(any("maximum orchestration" in error for error in state.errors))
 
 
 if __name__ == "__main__":

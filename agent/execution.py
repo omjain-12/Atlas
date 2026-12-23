@@ -73,7 +73,13 @@ class MainExecutionController:
         human_handler: Optional[HumanHandler] = None,
     ) -> None:
         state_lock = threading.Lock()
-        iterations = 0
+        # This budget counts meaningful orchestration actions, not scheduler
+        # wake-ups while a worker is still running.
+        orchestration_steps = 0
+
+        def note_orchestration_step() -> None:
+            nonlocal orchestration_steps
+            orchestration_steps += 1
 
         pool = ThreadPoolExecutor(max_workers=4)
         in_flight: Dict[Future, tuple[TaskStep, int, int]] = {}
@@ -86,11 +92,25 @@ class MainExecutionController:
                     MainExecutionController._mark_cancelled(state)
                     break
 
-                iterations += 1
-                if iterations > MainExecutionController.MAX_ITERATIONS:
+                # Check after a meaningful action has completed. This lets an
+                # in-flight worker report and lets a terminal plan enter final
+                # verification even when the last counted action reached the
+                # boundary.
+                budget_exhausted = orchestration_steps > MainExecutionController.MAX_ITERATIONS
+                can_finish_or_wait = (
+                    bool(in_flight)
+                    or state.status == AgentStatus.WAITING_FOR_HUMAN
+                    or state.status == AgentStatus.VERIFYING
+                    or (
+                        state.status == AgentStatus.DELEGATING
+                        and not in_flight
+                        and MainPlanner.all_steps_terminal(state)
+                    )
+                )
+                if budget_exhausted and not can_finish_or_wait:
                     MainExecutionController._drain_futures(in_flight, state, state_lock)
                     state.status = AgentStatus.FAILED
-                    state.errors.append("MainAgent exceeded maximum orchestration iterations.")
+                    state.errors.append("MainAgent exceeded maximum orchestration steps.")
                     break
 
                 elapsed = state.active_elapsed_seconds()
@@ -110,6 +130,7 @@ class MainExecutionController:
 
                 if state.status == AgentStatus.IDLE:
                     state.status = AgentStatus.PLANNING
+                    note_orchestration_step()
 
                 elif state.status == AgentStatus.PLANNING:
                     if state.plan:
@@ -118,11 +139,14 @@ class MainExecutionController:
                             state.errors.append("Invalid execution plan: " + "; ".join(plan_errors))
                             record_event("PLANNING", "plan_rejected", errors=plan_errors)
                             state.status = AgentStatus.FAILED
+                            note_orchestration_step()
                         else:
                             MainExecutionController._activate_plan(state)
                             state.status = AgentStatus.DELEGATING
+                            note_orchestration_step()
                     else:
                         state.plan = MainPlanner.create_plan(state)
+                        note_orchestration_step()
                         if state.pending_human_request is not None:
                             state.status = AgentStatus.WAITING_FOR_HUMAN
                         elif not state.plan:
@@ -135,13 +159,16 @@ class MainExecutionController:
                     if MainPlanner.all_steps_terminal(state) and not in_flight:
                         if MainPlanner.has_failed_steps(state):
                             state.status = AgentStatus.ERROR_RECOVERY
+                            note_orchestration_step()
                         elif (
                             any(s.status == TaskStepStatus.CANCELLED for s in state.plan)
                             and not any(s.status == TaskStepStatus.COMPLETED for s in state.plan)
                         ):
                             state.status = AgentStatus.CANCELLED
+                            note_orchestration_step()
                         else:
                             state.status = AgentStatus.VERIFYING
+                            note_orchestration_step()
                         continue
 
                     ready_steps = MainPlanner.get_ready_steps(state)
@@ -170,6 +197,7 @@ class MainExecutionController:
                         state.human_intervention_reason = state.pending_human_request.prompt
                         state.status = AgentStatus.WAITING_FOR_HUMAN
                         record_event("HITL", "approval_requested", request=state.pending_human_request)
+                        note_orchestration_step()
                         continue
 
                     dispatched_any = False
@@ -251,6 +279,7 @@ class MainExecutionController:
                         )
                         in_flight[future] = (step, dispatch_generation, dispatch_attempt)
                         dispatched_any = True
+                        note_orchestration_step()
 
                     if state.status != AgentStatus.DELEGATING:
                         continue
@@ -269,6 +298,7 @@ class MainExecutionController:
                             continue
                         for fut in done_futures:
                             step, dispatch_generation, dispatch_attempt = in_flight.pop(fut)
+                            note_orchestration_step()
                             with state_lock:
                                 MainExecutionController._release_locks(step, state)
                                 report = fut.result()
@@ -332,12 +362,15 @@ class MainExecutionController:
                             state.errors.append(reason + (" " + "; ".join(pending) if pending else ""))
                             record_event("SCHEDULER", "stalled", pending_steps=pending)
                             state.status = AgentStatus.FAILED
+                            note_orchestration_step()
 
                 elif state.status == AgentStatus.EVALUATING:
                     state.status = AgentStatus.DELEGATING
+                    note_orchestration_step()
 
                 elif state.status == AgentStatus.ERROR_RECOVERY:
                     MainExecutionController._handle_error_recovery(state)
+                    note_orchestration_step()
 
                 elif state.status == AgentStatus.WAITING_FOR_HUMAN:
                     if state.pending_human_request is not None and state.human_wait_started_at is None:
@@ -346,8 +379,10 @@ class MainExecutionController:
                         break
                     if not MainExecutionController._resolve_human_inline(state, human_handler):
                         break
+                    note_orchestration_step()
 
                 elif state.status == AgentStatus.VERIFYING:
+                    note_orchestration_step()
                     MainVerifier.verify(state)
                     if state.status in {
                         AgentStatus.COMPLETED,

@@ -56,21 +56,7 @@ load_dotenv()
 
 def _load_benchmarks() -> List[Dict[str, Any]]:
     from agent.benchmark_presets import catalog
-    try:
-        from agent.benchmark_suite import BENCHMARK_TASKS
-
-        return catalog() + [
-            {
-                "id": f"legacy-{spec.id}",
-                "slug": spec.slug,
-                "title": "Legacy: " + spec.title,
-                "domains": spec.domains,
-                "objective": spec.objective,
-            }
-            for spec in BENCHMARK_TASKS.values()
-        ]
-    except Exception:
-        return catalog()
+    return catalog()
 
 
 def _list_run_history(runs_root: Path = DEFAULT_RUNS_ROOT, limit: int = 50) -> List[Dict[str, Any]]:
