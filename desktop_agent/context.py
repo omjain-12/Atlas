@@ -39,6 +39,7 @@ class ContextManager:
             recent_actions=ContextManager.format_evidence(state),
             recent_errors=ContextManager.format_last_n_errors(state.errors, n=3),
             warnings=ContextManager.get_warnings(state),
+            staged_inputs=ContextManager.format_staged_inputs(state.task.context),
             budget_remaining=state.task.budget.max_actions - state.total_actions,
             llm_calls_remaining=max(0, state.task.budget.max_llm_calls - state.llm_calls),
             seconds_remaining=max(0, int(state.task.budget.max_time_seconds - (
@@ -78,6 +79,7 @@ Objective: {kwargs.get('task_objective')}
 Expected Outcome: {kwargs.get('expected_outcome')}
 Task-specific constraints: {kwargs.get('constraints')}
 Task-specific instructions: {kwargs.get('instructions')}
+{kwargs.get('staged_inputs', '')}
 
 [Trajectory Overview]
 {kwargs.get('trajectory')}
@@ -167,6 +169,24 @@ Cite the recorded IDs supporting completion. For a window report, cite the
 observation ID. For explicit actions, cite the relevant tool call IDs.
 After verification rejects completion, address its feedback before retrying.
 """
+
+    @staticmethod
+    def format_staged_inputs(context: Any) -> str:
+        if not isinstance(context, dict):
+            return ""
+        grants = context.get("input_grants") or []
+        if not grants:
+            return ""
+        lines = ["\nStaged Approved Inputs (read-only):"]
+        for grant in grants:
+            if not isinstance(grant, dict):
+                continue
+            path = grant.get("staged_path") or grant.get("staged_rel_path") or ""
+            art_id = grant.get("artifact_id") or ""
+            name = grant.get("display_name") or ""
+            sha = str(grant.get("pinned_sha256") or "")[:12]
+            lines.append(f"- {name} (artifact_id={art_id}, sha256={sha}): {path}")
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     @staticmethod
     def format_tools(registry) -> str:

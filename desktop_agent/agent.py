@@ -6,6 +6,7 @@ from capabilities.cancellation import RunCancelledError
 from .com_context import com_initialized
 from .models import (
     AgentStatus,
+    Artifact,
     DesktopAgentState,
     DesktopTask,
     DesktopTaskResult,
@@ -16,6 +17,7 @@ from .models import (
 )
 from .planner import LocalPlanner
 from .observer import ObservationManager
+from .tools.system import bind_desktop_attempt_context
 from .verifier import MilestoneEvaluator, VerificationManager
 from .executor import ExecutionController
 from .tracer import record_event, trace_task
@@ -44,7 +46,10 @@ class ResultManager:
             answer=state.answer,
             summary=state.answer or state.terminal_reason or state.verification_feedback or f"Task ended with status {status.value}",
             outcome=outcome,
-            artifacts=[],
+            artifacts=[
+                Artifact(type="file", path=p, description="Desktop output artifact")
+                for p in dict.fromkeys(state.produced_artifacts)
+            ],
             errors=state.errors,
             execution_metadata=ExecutionMetadata(
                 total_actions=state.total_actions,
@@ -112,7 +117,9 @@ class TaskManager:
 
                 state.status = AgentStatus.EXECUTING
                 recorder.emit("STATE", "status_changed", status=state.status)
-                ExecutionController.run(state)
+                with bind_desktop_attempt_context(task.context) as attempt_ctx:
+                    ExecutionController.run(state)
+                    state.produced_artifacts = list(attempt_ctx["produced_files"])
 
                 result = ResultManager.build(state)
                 recorder.emit(

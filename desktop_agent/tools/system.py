@@ -1,16 +1,83 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import psutil
 import re
 import time
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, Iterator, List, Optional
 
 from capabilities.cancellation import get_cancel_event, is_cancelled
 
 from ..models import ErrorType, ExecutionError, ToolResult, ToolStatus
+
+_DESKTOP_ATTEMPT_CTX: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "desktop_attempt_context", default=None
+)
+
+
+@contextmanager
+def bind_desktop_attempt_context(context: Optional[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
+    payload: Dict[str, Any] = {
+        "attempt_dir": None,
+        "inputs_dir": None,
+        "outputs_dir": None,
+        "expected_hashes": {},
+        "produced_files": [],
+    }
+    if isinstance(context, dict):
+        attempt_dir = context.get("attempt_dir")
+        if attempt_dir:
+            root = Path(str(attempt_dir))
+            (root / "inputs").mkdir(parents=True, exist_ok=True)
+            (root / "outputs").mkdir(parents=True, exist_ok=True)
+            payload["attempt_dir"] = root
+            payload["inputs_dir"] = root / "inputs"
+            payload["outputs_dir"] = root / "outputs"
+        for grant in context.get("input_grants") or []:
+            if not isinstance(grant, dict):
+                continue
+            staged = grant.get("staged_path")
+            sha = grant.get("pinned_sha256")
+            if staged and sha:
+                payload["expected_hashes"][os.path.realpath(str(staged))] = str(sha)
+
+    token = _DESKTOP_ATTEMPT_CTX.set(payload)
+    try:
+        yield payload
+    finally:
+        _DESKTOP_ATTEMPT_CTX.reset(token)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_under_dir(path: Path, parent: Optional[Path]) -> bool:
+    if parent is None:
+        return False
+    try:
+        return os.path.commonpath([os.path.realpath(str(parent)), os.path.realpath(str(path))]) == os.path.realpath(str(parent))
+    except ValueError:
+        return False
+
+
+def _record_produced(path: Path) -> None:
+    ctx = _DESKTOP_ATTEMPT_CTX.get()
+    if ctx is not None:
+        text = str(path)
+        if text not in ctx["produced_files"]:
+            ctx["produced_files"].append(text)
 
 
 def is_read_only_powershell(command: str) -> bool:
@@ -158,13 +225,30 @@ class SystemTools:
 
     @staticmethod
     def _resolve_user_path(path: str) -> str:
-        """Expand Windows env vars (%VAR%, $env:VAR), $HOME, and ~ for file tools."""
+        """Expand Windows env vars (%VAR%, $env:VAR), $HOME, ~, and staged inputs/ outputs/ paths."""
         if not isinstance(path, str) or not path:
             return path
+        ctx = _DESKTOP_ATTEMPT_CTX.get()
+        clean = path.strip()
+        if ctx is not None:
+            if clean.startswith(("inputs/", "inputs\\")) and ctx.get("inputs_dir") is not None:
+                rel = clean.split("/", 1)[1] if "/" in clean else clean.split("\\", 1)[1]
+                base_real = os.path.realpath(str(ctx["inputs_dir"]))
+                cand_real = os.path.realpath(str(Path(ctx["inputs_dir"]) / rel))
+                if os.path.commonpath([base_real, cand_real]) != base_real:
+                    raise ValueError("Input path escapes staged inputs directory.")
+                return cand_real
+            if clean.startswith(("outputs/", "outputs\\")) and ctx.get("outputs_dir") is not None:
+                rel = clean.split("/", 1)[1] if "/" in clean else clean.split("\\", 1)[1]
+                base_real = os.path.realpath(str(ctx["outputs_dir"]))
+                cand_real = os.path.realpath(str(Path(ctx["outputs_dir"]) / rel))
+                if os.path.commonpath([base_real, cand_real]) != base_real:
+                    raise ValueError("Output path escapes outputs directory.")
+                return cand_real
+
         resolved = path
         if "$HOME" in resolved:
             resolved = resolved.replace("$HOME", str(Path.home()))
-        # Case-insensitive lookup for PowerShell-style $env:VAR or ${env:VAR}
         env_ci = {k.upper(): v for k, v in os.environ.items()}
         resolved = re.sub(
             r"\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?",
@@ -175,12 +259,23 @@ class SystemTools:
         resolved = os.path.expandvars(os.path.expanduser(resolved))
         return resolved
 
+    @staticmethod
+    def _ensure_writable_target(resolved_path: Path) -> None:
+        ctx = _DESKTOP_ATTEMPT_CTX.get()
+        if ctx is not None and _is_under_dir(resolved_path, ctx.get("inputs_dir")):
+            raise ValueError("Cannot modify read-only staged inputs directory.")
+
     def read_file(self, path: str, offset: int = 0, limit: int = -1) -> str:
         """Read UTF-8 text from a zero-based character offset. Limit -1 reads to EOF."""
         try:
             if offset < 0 or limit < -1:
                 raise ValueError("Invalid offset or limit")
             resolved_path = self._resolve_user_path(path)
+            ctx = _DESKTOP_ATTEMPT_CTX.get()
+            if ctx is not None:
+                expected_sha = ctx["expected_hashes"].get(os.path.realpath(resolved_path))
+                if expected_sha and _sha256_file(Path(resolved_path)) != expected_sha:
+                    raise ValueError("Staged input file hash mismatch.")
             with open(resolved_path, "r", encoding="utf-8") as f:
                 if offset:
                     f.read(offset)
@@ -191,15 +286,103 @@ class SystemTools:
     def write_file(self, path: str, content: str, append: bool = False) -> bool:
         """Write UTF-8 text, creating/replacing the file or appending when append=True."""
         try:
-            resolved_path = self._resolve_user_path(path)
-            Path(resolved_path).parent.mkdir(parents=True, exist_ok=True)
+            resolved_path = Path(self._resolve_user_path(path))
+            self._ensure_writable_target(resolved_path)
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
             mode = "a" if append else "w"
             with open(resolved_path, mode, encoding="utf-8") as f:
                 f.write(content)
+            _record_produced(resolved_path)
             return True
         except Exception as e:
             print(f"Error writing file: {str(e)}")
             return False
+
+    def copy_verified_artifact(
+        self,
+        source_path: str,
+        destination_path: str,
+        overwrite: bool = True,
+    ) -> ToolResult:
+        """Copy an approved file to destination_path atomically with SHA-256 verification."""
+        try:
+            src = Path(self._resolve_user_path(source_path))
+            dst = Path(self._resolve_user_path(destination_path))
+            self._ensure_writable_target(dst)
+            if not src.is_file():
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.NOT_FOUND,
+                    error=ExecutionError(
+                        type=ErrorType.VALIDATION_ERROR,
+                        message=f"Source artifact not found: {src}",
+                    ),
+                )
+            src_sha = _sha256_file(src)
+            ctx = _DESKTOP_ATTEMPT_CTX.get()
+            if ctx is not None:
+                expected_sha = ctx["expected_hashes"].get(os.path.realpath(str(src)))
+                if expected_sha and src_sha != expected_sha:
+                    return ToolResult(
+                        success=False,
+                        status=ToolStatus.FAILED,
+                        error=ExecutionError(
+                            type=ErrorType.VALIDATION_ERROR,
+                            message="Source artifact hash does not match pinned input grant.",
+                        ),
+                    )
+            if dst.exists() and not overwrite:
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.VALIDATION_ERROR,
+                        message=f"Destination already exists: {dst}",
+                    ),
+                )
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with src.open("rb") as src_f, tmp.open("wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, 65536)
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
+                os.replace(tmp, dst)
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+
+            dst_sha = _sha256_file(dst)
+            if dst_sha != src_sha:
+                return ToolResult(
+                    success=False,
+                    status=ToolStatus.FAILED,
+                    error=ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message="Copied file failed SHA-256 verification.",
+                    ),
+                )
+            _record_produced(dst)
+            return ToolResult(
+                success=True,
+                status=ToolStatus.SUCCEEDED,
+                output={
+                    "source": str(src),
+                    "path": str(dst),
+                    "bytes": dst.stat().st_size,
+                    "sha256": dst_sha,
+                },
+                execution_method="copy_verified_artifact",
+            )
+        except Exception as exc:
+            return ToolResult(
+                success=False,
+                status=ToolStatus.FAILED,
+                error=ExecutionError(
+                    type=ErrorType.SYSTEM_ERROR,
+                    message=f"Failed to copy verified artifact: {exc}",
+                ),
+            )
 
     def create_excel_workbook(
         self,
@@ -228,6 +411,7 @@ class SystemTools:
                     ),
                 )
             resolved_path = Path(self._resolve_user_path(path))
+            self._ensure_writable_target(resolved_path)
             if resolved_path.suffix.lower() != ".xlsx":
                 return ToolResult(
                     success=False,
@@ -396,6 +580,7 @@ class SystemTools:
                     ),
                 )
 
+            _record_produced(resolved_path)
             return ToolResult(
                 success=True,
                 status=ToolStatus.SUCCEEDED,
@@ -430,6 +615,7 @@ class SystemTools:
         """Render an HTML document or snippet into a clean, print-formatted PDF file using headless Chromium."""
         try:
             resolved_path = Path(self._resolve_user_path(path))
+            self._ensure_writable_target(resolved_path)
             if resolved_path.suffix.lower() != ".pdf":
                 return ToolResult(
                     success=False,
@@ -517,6 +703,7 @@ class SystemTools:
                     execution_method="playwright_pdf",
                 )
 
+            _record_produced(resolved_path)
             return ToolResult(
                 success=True,
                 status=ToolStatus.SUCCEEDED,

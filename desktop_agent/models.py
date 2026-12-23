@@ -209,6 +209,7 @@ class DesktopAgentState(BaseModel):
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     human_intervention: Optional[HumanInterventionState] = None
     trace_path: Optional[str] = None
+    produced_artifacts: List[str] = Field(default_factory=list)
 
 
 class Artifact(BaseModel):
