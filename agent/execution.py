@@ -21,7 +21,7 @@ from .agent_state import (
     TaskStepStatus,
     WorkerReport,
 )
-from .artifact_evidence import register_artifacts
+from .artifact_evidence import authorize_objective_sources, register_artifacts
 from .data_contract import validate_downstream_records
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
@@ -57,6 +57,7 @@ class MainExecutionController:
         with cm as recorder:
             if recorder is not None and recorder.path is not None:
                 state.trace_path = str(recorder.path)
+            authorize_objective_sources(state)
             MainExecutionController._run_loop(
                 state,
                 browser_agent=browser_agent,
@@ -203,6 +204,7 @@ class MainExecutionController:
                         description = MainExecutionController._inject_artifacts(
                             step.description, state.artifact_registry
                         )
+                        WorkerAdapter.prepare_step_grants(step, state, dispatch_attempt)
                         prepared_kwargs = MainExecutionController._prepare_worker_kwargs(
                             step, description, browser_agent, desktop_agent, state
                         )
@@ -276,6 +278,16 @@ class MainExecutionController:
                                     or step.attempt_id != dispatch_attempt
                                     or step not in state.plan
                                 ):
+                                    register_artifacts(
+                                        state,
+                                        step,
+                                        report.artifacts,
+                                        execution_status=report.status,
+                                        is_active_attempt=False,
+                                        attempt=dispatch_attempt,
+                                        plan_generation=dispatch_generation,
+                                    )
+                                    WorkerAdapter.release_step_grants(step, state)
                                     state.obsolete_reports.append({
                                         "step_id": step.id,
                                         "plan_generation": dispatch_generation,
@@ -404,6 +416,16 @@ class MainExecutionController:
                     or step.attempt_id != dispatch_attempt
                     or step not in state.plan
                 ):
+                    register_artifacts(
+                        state,
+                        step,
+                        report.artifacts,
+                        execution_status=report.status,
+                        is_active_attempt=False,
+                        attempt=dispatch_attempt,
+                        plan_generation=dispatch_generation,
+                    )
+                    WorkerAdapter.release_step_grants(step, state)
                     state.obsolete_reports.append({
                         "step_id": step.id,
                         "plan_generation": dispatch_generation,
@@ -645,7 +667,18 @@ class MainExecutionController:
             report.answer,
             *report.evidence,
         ]
-        register_artifacts(state, step, report.artifacts, texts=evidence_text)
+        register_artifacts(
+            state,
+            step,
+            report.artifacts,
+            texts=evidence_text,
+            execution_status=report.status,
+            is_active_attempt=True,
+            attempt=max(1, int(step.attempt_id or 1)),
+            plan_generation=int(step.plan_generation or 0),
+        )
+        if report.status != "WAITING_FOR_HUMAN":
+            WorkerAdapter.release_step_grants(step, state)
 
         contract_errors = validate_downstream_records(state, step)
         if contract_errors:

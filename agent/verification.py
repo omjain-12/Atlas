@@ -3,7 +3,7 @@ from typing import Any, Dict, List
 import zipfile
 
 from .agent_state import AgentState, AgentStatus, TaskStepStatus
-from .artifact_evidence import file_evidence, referenced_paths
+from .artifact_evidence import file_evidence, get_run_storage, referenced_paths
 from .data_contract import compact_browser_contract, semantic_contract_errors
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
@@ -98,12 +98,17 @@ class MainVerifier:
     @staticmethod
     def _verify_files_on_disk(state: AgentState) -> Dict[str, Any]:
         candidates: Dict[str, str] = dict(state.artifact_registry)
+        storage = get_run_storage(state)
         referenced = [state.task.objective, *state.task.requirements, *state.task.constraints]
         for step in state.plan:
             referenced.extend((step.description, step.answer, step.result_summary, step.expected_outcome))
             referenced.extend(step.instructions)
             referenced.extend(step.constraints)
-        candidates.update(referenced_paths(referenced, [state.run_dir]))
+        prose_candidates = referenced_paths(referenced, [state.run_dir])
+        if storage is not None:
+            for _, cand_path in prose_candidates.items():
+                storage.record_candidate("verification", cand_path, "model_prose")
+        candidates.update(prose_candidates)
 
         results: Dict[str, Any] = {}
         for alias, raw_path in candidates.items():
@@ -113,6 +118,11 @@ class MainVerifier:
                     size = p.stat().st_size
                     ext = p.suffix.lower()
                     entry_info: Dict[str, Any] = file_evidence(str(p))
+                    if alias in state.artifact_metadata and isinstance(state.artifact_metadata[alias], dict):
+                        meta = state.artifact_metadata[alias]
+                        for k in ("artifact_id", "version", "execution_status", "evidence_completeness", "table_meta"):
+                            if k in meta:
+                                entry_info.setdefault(k, meta[k])
                     if size == 0:
                         entry_info["valid_format"] = False
                         entry_info["error"] = "File is 0 bytes (empty)."

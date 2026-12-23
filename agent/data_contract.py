@@ -161,6 +161,13 @@ def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
     for table in tables:
         normalized = _normalise_table(table)
         if normalized:
+            missing_cols = [
+                col
+                for col in normalized.get("columns", [])
+                if normalized.get("rows") and any(not str(r.get(col, "")).strip() for r in normalized["rows"])
+            ]
+            if missing_cols:
+                normalized["missing_fields"] = missing_cols
             signature = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
             if not any(json.dumps(existing, ensure_ascii=False, sort_keys=True) == signature for existing in unique_tables):
                 unique_tables.append(normalized)
@@ -178,8 +185,26 @@ def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
         "artifacts": dict(getattr(report, "artifacts", {}) or {}),
         "deliverable_contents": dict(getattr(report, "deliverable_contents", {}) or {}),
         "tables": tables,
+        "missing_fields": sorted(
+            {field for t in tables for field in (t.get("missing_fields") or [])}
+        ),
         "source_text": source_text,
     }
+
+
+def verify_external_object_contract(
+    requested_fields: Dict[str, Any],
+    observed_fields: Dict[str, Any],
+) -> List[str]:
+    """Compare requested external object fields against read-back observed state."""
+    errors: List[str] = []
+    for key, expected in (requested_fields or {}).items():
+        actual = (observed_fields or {}).get(key)
+        if _clean_cell(actual) != _clean_cell(expected):
+            errors.append(
+                f"External object mismatch on '{key}': expected {_clean_cell(expected)!r}, observed {_clean_cell(actual)!r}."
+            )
+    return errors
 
 
 def compact_browser_contract(content: str, max_chars: int = 10000) -> str:
@@ -271,13 +296,39 @@ def _requires_exact_handoff(state: Any, step: Any) -> bool:
     return not any(re.search(rf"\b{re.escape(term)}\b", text) for term in _TRANSFORM_TERMS)
 
 
+def _pinned_source_contracts(state: Any, step: Any) -> List[Path]:
+    paths: List[Path] = []
+    run_dir = str(getattr(state, "run_dir", "") or "").strip()
+    consumed = list(getattr(step, "consumed_grants", []) or [])
+    if run_dir and consumed:
+        from .run_storage import RunStorage
+
+        storage = RunStorage(run_dir, run_id=getattr(state, "session_id", None))
+        for gid in consumed:
+            grant = storage.manifest.grants.get(gid)
+            if not grant:
+                continue
+            rec = storage.get_artifact(grant.artifact_id)
+            if rec and rec.storage_path:
+                p = Path(rec.storage_path)
+                if p.is_file() and (
+                    rec.display_name.endswith("_browser_result.json")
+                    or "browser_result" in rec.alias.casefold()
+                ):
+                    if p not in paths:
+                        paths.append(p)
+    if paths:
+        return paths
+    return _browser_contract_paths(state)
+
+
 def validate_downstream_records(state: Any, step: Any) -> List[str]:
-    """Compare tabular Desktop outputs with exact tabular Browser source records."""
+    """Compare tabular Desktop outputs with pinned tabular Browser source records."""
     if getattr(step, "agent_type", None).value != "DESKTOP":
         return []
     if not _requires_exact_handoff(state, step):
         return []
-    contracts = _browser_contract_paths(state)
+    contracts = _pinned_source_contracts(state, step)
     if not contracts:
         return []
 
@@ -314,10 +365,13 @@ def validate_downstream_records(state: Any, step: Any) -> List[str]:
                     f"from {contract_path.name}, found {len(output_rows)}."
                 )
             else:
+                id_col = source_headers[0] if source_headers else "row"
                 for row_number, (actual, wanted) in enumerate(zip(output_rows, expected), start=2):
                     if actual != wanted:
+                        missing_id = wanted[0] if wanted and actual and actual[0] != wanted[0] else ""
+                        detail = f" (record {id_col}={missing_id!r} changed or replaced)" if missing_id else ""
                         errors.append(
-                            f"Accuracy contract mismatch for {output_path.name} row {row_number}: "
+                            f"Accuracy contract mismatch for {output_path.name} row {row_number}{detail}: "
                             f"expected {wanted!r} from {contract_path.name}, found {actual!r}."
                         )
                         break

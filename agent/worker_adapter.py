@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
 from .tracer import ensure_session_run_dir
-from .artifact_evidence import paths_in_text
+from .artifact_evidence import get_run_storage, paths_in_text
 from .data_contract import compact_browser_contract, persist_browser_contract
+from .run_storage import (
+    MAX_INLINE_TEXT_BYTES,
+    ArtifactKind,
+    AvailabilityStatus,
+)
 
 _PLUMBING_FILENAMES = {
     "observations.jsonl",
@@ -73,6 +79,118 @@ def _build_worker_budget(agent_type: AgentType, state: AgentState, worker_agent:
 class WorkerAdapter:
     """Translates MainAgent steps into worker contracts and extracts rich worker reports."""
 
+    _URL_PATTERN = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+    _UPLOAD_PATTERN = re.compile(r"\b(upload|attach|import|submit)\b", re.IGNORECASE)
+
+    @staticmethod
+    def prepare_step_grants(step: TaskStep, state: AgentState, attempt: int) -> List[Dict[str, Any]]:
+        storage = get_run_storage(state)
+        if storage is None:
+            return []
+        attempt_dir = storage.prepare_attempt_dir(step.agent_type.value, step.id, attempt)
+        step.attempt_dir = str(attempt_dir)
+
+        step_map = {item.id: item for item in state.plan}
+        candidate_ids: List[str] = []
+        for dep_id in step.dependencies:
+            dep = step_map.get(dep_id)
+            if not dep:
+                continue
+            for art_id in getattr(dep, "produced_artifact_ids", []) or []:
+                if art_id not in candidate_ids:
+                    candidate_ids.append(art_id)
+            for alias in (dep.produced_artifacts or {}).keys():
+                rec = storage.resolve_active_artifact(alias)
+                if rec and rec.artifact_id not in candidate_ids:
+                    candidate_ids.append(rec.artifact_id)
+
+        for rec in storage.manifest.artifacts.values():
+            if rec.authority_source == "user_named" and rec.artifact_id not in candidate_ids:
+                candidate_ids.append(rec.artifact_id)
+
+        step_text = " ".join(
+            [step.description, step.expected_outcome, *step.instructions, *step.constraints]
+        )
+        urls = WorkerAdapter._URL_PATTERN.findall(step_text) or WorkerAdapter._URL_PATTERN.findall(
+            state.task.objective or ""
+        )
+        wants_upload = bool(WorkerAdapter._UPLOAD_PATTERN.search(step_text))
+        upload_origin = urls[0] if (wants_upload and urls) else None
+
+        existing_grants = [
+            g for g in storage.manifest.grants.values()
+            if g.consumer_step == step.id and not g.released
+        ]
+        existing_art_ids = {g.artifact_id for g in existing_grants}
+
+        for art_id in candidate_ids:
+            if art_id in existing_art_ids:
+                continue
+            rec = storage.get_artifact(art_id)
+            if not rec or rec.availability != AvailabilityStatus.AVAILABLE or not rec.active_deliverable:
+                continue
+            if step.agent_type == AgentType.BROWSER:
+                if upload_origin and rec.kind != ArtifactKind.EXTERNAL_OBJECT:
+                    storage.issue_grant(
+                        consumer_step=step.id,
+                        consumer_agent=step.agent_type.value,
+                        artifact_id=art_id,
+                        delivery_mode="upload_handle",
+                        allowed_operations=["read_local", "upload_to_origin"],
+                        target_origin=upload_origin,
+                    )
+                elif rec.kind == ArtifactKind.TEXT and rec.byte_length <= MAX_INLINE_TEXT_BYTES:
+                    storage.issue_grant(
+                        consumer_step=step.id,
+                        consumer_agent=step.agent_type.value,
+                        artifact_id=art_id,
+                        delivery_mode="inline_text",
+                        allowed_operations=["read_local", "insert_text"],
+                    )
+                else:
+                    storage.issue_grant(
+                        consumer_step=step.id,
+                        consumer_agent=step.agent_type.value,
+                        artifact_id=art_id,
+                        delivery_mode="staged_readonly_file",
+                        allowed_operations=["read_local"],
+                    )
+            elif step.agent_type == AgentType.DESKTOP:
+                storage.issue_grant(
+                    consumer_step=step.id,
+                    consumer_agent=step.agent_type.value,
+                    artifact_id=art_id,
+                    delivery_mode="staged_readonly_file",
+                    allowed_operations=["read_local"],
+                )
+
+        materialized = storage.materialize_grants(step.id, attempt_dir)
+        step.consumed_grants = [g.grant_id for g in materialized]
+        serialized = [g.model_dump(mode="json") for g in materialized]
+        state.input_grants[step.id] = serialized
+        return serialized
+
+    @staticmethod
+    def export_verified_artifact(
+        state: AgentState,
+        artifact_id: str,
+        destination_path: str | Path,
+        *,
+        overwrite: bool = True,
+    ) -> Dict[str, Any]:
+        storage = get_run_storage(state)
+        if storage is None:
+            raise ValueError("Run storage is unavailable without run_dir.")
+        return storage.export_verified_artifact(
+            artifact_id, destination_path, overwrite=overwrite
+        )
+
+    @staticmethod
+    def release_step_grants(step: TaskStep, state: AgentState) -> None:
+        storage = get_run_storage(state)
+        if storage is not None:
+            storage.release_grants(step.id)
+
     @staticmethod
     def build_task_kwargs(
         step: TaskStep,
@@ -103,7 +221,18 @@ class WorkerAdapter:
                 retry_note += " If a previous attempt already created the target folder or moved some files out of artifacts\\, check destination paths with Test-Path before re-moving source artifacts."
             instructions.append(retry_note)
 
-        if state.artifact_registry:
+        grants = state.input_grants.get(step.id, [])
+        staged_paths = [
+            g["staged_path"]
+            for g in grants
+            if isinstance(g, dict) and g.get("staged_path")
+        ]
+        if staged_paths:
+            instructions.append(
+                "Approved read-only staged input files for this step (use these exact local paths): "
+                + ", ".join(staged_paths)
+            )
+        elif state.artifact_registry:
             paths = ", ".join(
                 f"{alias}={path}" for alias, path in state.artifact_registry.items()
             )
@@ -115,6 +244,26 @@ class WorkerAdapter:
         instructions.extend(item for item in step.instructions if item)
 
         if step.agent_type == AgentType.BROWSER:
+            text_grant_ids = [
+                f"{g['artifact_id']} ({g['display_name']})"
+                for g in grants
+                if isinstance(g, dict) and g.get("delivery_mode") == "inline_text"
+            ]
+            upload_grant_ids = [
+                f"{g['grant_id']} -> {g.get('target_origin')} ({g['display_name']})"
+                for g in grants
+                if isinstance(g, dict) and g.get("delivery_mode") == "upload_handle"
+            ]
+            if text_grant_ids:
+                instructions.append(
+                    "Authorized exact text source_id(s) available for input/insert_text: "
+                    + ", ".join(text_grant_ids)
+                )
+            if upload_grant_ids:
+                instructions.append(
+                    "Authorized upload_handle(s) for upload_file: "
+                    + ", ".join(upload_grant_ids)
+                )
             constraints.append(
                 "Operate strictly inside the web browser. Do NOT perform desktop OS tasks (Notepad, Explorer, etc.); downstream steps handle desktop actions."
             )
@@ -142,6 +291,28 @@ class WorkerAdapter:
         expected_outcome = step.expected_outcome.strip() or description
         task_context = dict(state.shared_workspace)
         task_context["requires_gui"] = step.requires_gui
+        if step.attempt_dir:
+            task_context["attempt_dir"] = step.attempt_dir
+        if grants:
+            task_context["input_grants"] = grants
+            text_grants = {
+                str(g["artifact_id"]): {
+                    "text": g["inline_text"],
+                    "display_name": g.get("display_name", ""),
+                    "grant_id": g["grant_id"],
+                }
+                for g in grants
+                if isinstance(g, dict) and g.get("delivery_mode") == "inline_text" and isinstance(g.get("inline_text"), str)
+            }
+            if text_grants:
+                task_context["text_grants"] = text_grants
+            upload_handles = {
+                str(g["grant_id"]): g
+                for g in grants
+                if isinstance(g, dict) and g.get("delivery_mode") == "upload_handle"
+            }
+            if upload_handles:
+                task_context["upload_handles"] = upload_handles
         candidate_kwargs: Dict[str, Any] = {
             "instructions": instructions,
             "constraints": constraints,
