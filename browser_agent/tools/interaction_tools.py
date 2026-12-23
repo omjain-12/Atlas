@@ -1,10 +1,58 @@
 import re
 from typing import List, Literal, Optional, Union
 
+from capabilities.budget import clamp_timeout_ms
+from capabilities.runtime_flags import flag_enabled
+
 from ..adapters import AdapterRegistry
 from ..models import InteractionMethod, RiskLevel, VerificationLevel
 from .base import action
 from .content import active_editor_context
+
+_MODIFIER_ALIASES = {
+    "ctrl": "Control",
+    "control": "Control",
+    "controlormeta": "ControlOrMeta",
+    "ctrlormeta": "ControlOrMeta",
+    "cmd": "Meta",
+    "command": "Meta",
+    "win": "Meta",
+    "super": "Meta",
+    "meta": "Meta",
+    "alt": "Alt",
+    "opt": "Alt",
+    "option": "Alt",
+    "shift": "Shift",
+}
+_KEY_ALIASES = {
+    "enter": "Enter",
+    "return": "Enter",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "bksp": "Backspace",
+    "backspace": "Backspace",
+    "del": "Delete",
+    "delete": "Delete",
+    "ins": "Insert",
+    "insert": "Insert",
+    "space": "Space",
+    "spacebar": "Space",
+    "home": "Home",
+    "end": "End",
+    "pgup": "PageUp",
+    "pageup": "PageUp",
+    "pgdn": "PageDown",
+    "pagedown": "PageDown",
+    "up": "ArrowUp",
+    "arrowup": "ArrowUp",
+    "down": "ArrowDown",
+    "arrowdown": "ArrowDown",
+    "left": "ArrowLeft",
+    "arrowleft": "ArrowLeft",
+    "right": "ArrowRight",
+    "arrowright": "ArrowRight",
+}
 
 
 class InteractionTools:
@@ -103,10 +151,58 @@ class InteractionTools:
 
         if has_element:
             handle = self.runtime.target(element_ref, observation_id)
-            if click_count == 2 and button == "left":
-                handle.dblclick(timeout=10000)
-            else:
-                handle.click(button=button, click_count=click_count, timeout=10000)
+            fast_hit = flag_enabled("ATLAS_FAST_HIT_TEST_ENABLED", True)
+            click_timeout_ms = clamp_timeout_ms(3000 if fast_hit else 10000, minimum_ms=500)
+            hit_info = None
+            if fast_hit:
+                if hasattr(handle, "scroll_into_view_if_needed"):
+                    try:
+                        handle.scroll_into_view_if_needed(timeout=1500)
+                    except Exception:
+                        pass
+                try:
+                    raw_hit = handle.evaluate(
+                        """(el) => {
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return {status: 'invisible'};
+                            const cx = Math.min(Math.max(r.left + r.width / 2, 1), Math.max(window.innerWidth - 1, 1));
+                            const cy = Math.min(Math.max(r.top + r.height / 2, 1), Math.max(window.innerHeight - 1, 1));
+                            const hits = document.elementsFromPoint(cx, cy);
+                            if (!hits || !hits.length) return {status: 'ok', cx, cy, insideChild: false};
+                            const top = hits[0];
+                            if (top === el || el.contains(top) || top.contains(el)) {
+                                return {status: 'ok', cx, cy, insideChild: top !== el && el.contains(top)};
+                            }
+                            const dialog = top.closest('[role="dialog"], dialog, [role="alertdialog"], [aria-modal="true"], [class*="modal" i], [class*="overlay" i], [class*="backdrop" i]');
+                            const blocker = dialog || top;
+                            const role = blocker.getAttribute('aria-label') || blocker.getAttribute('role') || blocker.tagName.toLowerCase();
+                            const text = (blocker.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+                            return {status: 'blocked', cx, cy, blockerRole: role, blockerTag: blocker.tagName.toLowerCase(), blockerText: text, isDialog: Boolean(dialog)};
+                        }"""
+                    )
+                    if isinstance(raw_hit, dict) and "status" in raw_hit:
+                        hit_info = raw_hit
+                except Exception:
+                    hit_info = None
+
+            if isinstance(hit_info, dict) and hit_info.get("status") == "blocked":
+                purpose = hit_info.get("blockerText") or hit_info.get("blockerTag") or "overlay"
+                role = hit_info.get("blockerRole") or "surface"
+                raise RuntimeError(
+                    f"Target click blocked by {role} ({purpose}) at ({round(hit_info['cx'])}, {round(hit_info['cy'])}). "
+                    "Inspect its purpose and interact inside it or dismiss it explicitly."
+                )
+
+            try:
+                if click_count == 2 and button == "left":
+                    handle.dblclick(timeout=click_timeout_ms)
+                else:
+                    handle.click(button=button, click_count=click_count, timeout=click_timeout_ms)
+            except Exception:
+                if isinstance(hit_info, dict) and hit_info.get("status") == "ok" and hit_info.get("insideChild"):
+                    page.mouse.click(hit_info["cx"], hit_info["cy"], button=button, click_count=click_count)
+                else:
+                    raise
             method = InteractionMethod.DOM
             visual_action = False
         else:
@@ -263,7 +359,7 @@ class InteractionTools:
             "verification_level": VerificationLevel.EXECUTED.value,
         }
 
-    @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
+    @action(ends_batch=False, interaction_method=InteractionMethod.DOM)
     def input(
         self,
         element_ref: int,
@@ -366,14 +462,27 @@ class InteractionTools:
             context = active_editor_context(page)
             active = context.get("active_element")
             if not active or not active.get("is_editable"):
-                raise ValueError("Focus an input or editor before inserting text.")
+                active_tag = active.get("tag_name") if active else "none"
+                raise ValueError(f"Focus an input or editor before inserting text (active={active_tag}).")
             page.keyboard.insert_text(text)
             updated = active_editor_context(page).get("active_element") or {}
             actual = updated.get("value_preview", "")
-            if active.get("frame_id", "main") == "main":
+            frame_id = active.get("frame_id", "main")
+            if frame_id == "main":
                 actual = page.evaluate(
                     "() => document.activeElement?.value ?? document.activeElement?.innerText ?? ''"
                 )
+            elif hasattr(self.runtime, "_frame_map"):
+                target_frame = self.runtime._frame_map(page).get(frame_id)
+                if target_frame is not None:
+                    try:
+                        frame_val = target_frame.evaluate(
+                            "() => document.activeElement?.value ?? document.activeElement?.innerText ?? ''"
+                        )
+                        if isinstance(frame_val, str) and frame_val:
+                            actual = frame_val
+                    except Exception:
+                        pass
             verified = " ".join(text.split()) in " ".join(str(actual).split())
             method = InteractionMethod.KEYBOARD
 
@@ -405,10 +514,36 @@ class InteractionTools:
             "evidence_id": key,
         }
 
+    @staticmethod
+    def _normalize_keys(keys: str) -> str:
+        raw_parts = [p.strip() for p in keys.split("+") if p.strip()]
+        if not raw_parts:
+            return keys
+        normalized_mods = [
+            _MODIFIER_ALIASES.get(part.lower(), part)
+            for part in raw_parts[:-1]
+        ]
+        raw_key = raw_parts[-1]
+        lower_key = raw_key.lower()
+        if lower_key in _KEY_ALIASES:
+            key = _KEY_ALIASES[lower_key]
+        elif re.fullmatch(r"f([1-9]|1[0-2])", lower_key):
+            key = lower_key.upper()
+        elif len(raw_key) == 1 and normalized_mods and "Shift" not in normalized_mods and raw_key.isalpha():
+            key = raw_key.lower()
+        else:
+            key = raw_key
+        return "+".join([*normalized_mods, key])
+
     @action(ends_batch=True, interaction_method=InteractionMethod.KEYBOARD)
     def send_keys(self, keys: str):
-        """Press a key/shortcut such as Enter, Tab, Control+A. Use insert_text for sentences."""
-        parts = keys.split("+")
+        """Press a key/shortcut such as Enter, Tab, Control+A (aliases like Ctrl+A normalized). Use insert_text for sentences."""
+        resolved_keys = (
+            self._normalize_keys(keys)
+            if flag_enabled("ATLAS_NORMALIZE_SHORTCUTS_ENABLED", True)
+            else keys
+        )
+        parts = resolved_keys.split("+")
         modifiers = {"Control", "ControlOrMeta", "Alt", "Shift", "Meta"}
         key = parts[-1]
         named = {
@@ -434,10 +569,10 @@ class InteractionTools:
             raise ValueError(
                 "Invalid key/shortcut. Use insert_text(text) to enter sentences."
             )
-        self.runtime.session.get_active_page().keyboard.press(keys)
+        self.runtime.session.get_active_page().keyboard.press(resolved_keys)
         return {
             "executed": True,
-            "keys": keys,
+            "keys": resolved_keys,
             "verified": False,
             "verification_level": VerificationLevel.EXECUTED.value,
         }
@@ -582,7 +717,7 @@ class InteractionTools:
             "(el) => Array.from(el.options || []).map(o => ({label:o.label,value:o.value}))"
         )
 
-    @action(ends_batch=True, interaction_method=InteractionMethod.DOM)
+    @action(ends_batch=False, interaction_method=InteractionMethod.DOM)
     def select_dropdown(self, element_ref: int, observation_id: str, option_text: str):
         """Select a native dropdown option by label and return its selected value."""
         handle = self.runtime.target(element_ref, observation_id)
@@ -736,3 +871,145 @@ class InteractionTools:
                 verification_level=VerificationLevel.VERIFIED,
             )
         return result
+
+    @action(ends_batch=False, interaction_method=InteractionMethod.DOM)
+    def select_combobox_option(
+        self,
+        element_ref: int,
+        observation_id: str,
+        option_text: str,
+        filter_text: Optional[str] = None,
+    ):
+        """Select an option in a custom WAI-ARIA combobox/listbox or native <select> control and verify selection."""
+        if not flag_enabled("ATLAS_WIDGET_HANDLERS_ENABLED", True):
+            return self.select_dropdown(
+                element_ref=element_ref,
+                observation_id=observation_id,
+                option_text=option_text,
+            )
+        if not option_text or not option_text.strip():
+            raise ValueError("option_text cannot be empty.")
+
+        handle = self.runtime.target(element_ref, observation_id)
+        tag = str(handle.evaluate("(el) => (el.tagName || '').toLowerCase()") or "")
+        if tag == "select":
+            return self.select_dropdown(
+                element_ref=element_ref,
+                observation_id=observation_id,
+                option_text=option_text,
+            )
+
+        page = self.runtime.session.get_active_page()
+        want = option_text.strip()
+        meta = handle.evaluate(
+            """(el) => ({
+                expanded: el.getAttribute('aria-expanded') === 'true',
+                controls: el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '',
+                before: (el.value ?? el.innerText ?? el.textContent ?? '').trim(),
+            })"""
+        )
+        if not meta.get("expanded"):
+            handle.click(timeout=clamp_timeout_ms(3000))
+        if filter_text:
+            try:
+                page.keyboard.insert_text(filter_text)
+            except Exception:
+                handle.evaluate(
+                    """(el, txt) => {
+                        const ctrlId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '';
+                        const scope = ctrlId ? document.getElementById(ctrlId) : null;
+                        const inp = (el.tagName === 'INPUT' ? el : null)
+                            || (scope ? scope.querySelector('input') : null)
+                            || document.querySelector('[role="listbox"] input, [role="dialog"] input');
+                        if (inp) { inp.focus(); inp.value = txt; inp.dispatchEvent(new Event('input', {bubbles: true})); }
+                    }""",
+                    filter_text,
+                )
+
+        matched = page.evaluate(
+            """(args) => {
+                const {want, controlsId} = args;
+                const needle = want.toLowerCase();
+                let containers = [];
+                if (controlsId) {
+                    for (const cid of controlsId.split(/\\s+/).filter(Boolean)) {
+                        const node = document.getElementById(cid);
+                        if (node) containers.push(node);
+                    }
+                }
+                if (!containers.length) {
+                    containers = Array.from(document.querySelectorAll('[role="listbox"], [role="menu"]')).filter(c => {
+                        const r = c.getBoundingClientRect();
+                        const st = window.getComputedStyle(c);
+                        return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                    });
+                }
+                const options = [];
+                for (const c of containers) {
+                    for (const opt of c.querySelectorAll('[role="option"], [role="menuitem"], li, button')) {
+                        const r = opt.getBoundingClientRect();
+                        const st = window.getComputedStyle(opt);
+                        if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;
+                        const txt = (opt.innerText || opt.textContent || opt.getAttribute('aria-label') || '').trim();
+                        if (txt) options.push({el: opt, text: txt, lower: txt.toLowerCase()});
+                    }
+                }
+                if (!options.length) return {found: false, reason: 'No visible listbox/menu options opened.'};
+                const exact = options.find(o => o.lower === needle);
+                const partial = exact || options.find(o => o.lower.includes(needle));
+                if (!partial) {
+                    return {found: false, available: options.slice(0, 10).map(o => o.text)};
+                }
+                partial.el.scrollIntoView({block: 'nearest'});
+                partial.el.click();
+                const selectedAttr = partial.el.getAttribute('aria-selected') === 'true'
+                    || partial.el.getAttribute('aria-checked') === 'true';
+                return {found: true, chosen: partial.text, selectedAttr};
+            }""",
+            {"want": want, "controlsId": str(meta.get("controls") or "")},
+        )
+        if not isinstance(matched, dict) or not matched.get("found"):
+            avail = matched.get("available", []) if isinstance(matched, dict) else []
+            reason = (matched or {}).get("reason") or (
+                f"Option {want!r} not found among open options: {avail}"
+            )
+            raise ValueError(reason)
+
+        after = str(
+            handle.evaluate(
+                "(el) => (el.value ?? el.innerText ?? el.textContent ?? '').trim()"
+            )
+            or ""
+        )
+        chosen = str(matched.get("chosen") or want)
+        verified = bool(
+            matched.get("selectedAttr")
+            or want.lower() in after.lower()
+            or chosen.lower() in after.lower()
+            or (after and after != str(meta.get("before") or ""))
+        )
+        if verified:
+            self.runtime.mark_protected_tab()
+        ev_id = self.runtime.remember_evidence(
+            "select_combobox_option",
+            {
+                "url": page.url,
+                "element_ref": element_ref,
+                "option": chosen,
+                "control_text": after[:200],
+            },
+            verification_level=(
+                VerificationLevel.VERIFIED if verified else VerificationLevel.EXECUTED
+            ),
+        )
+        return {
+            "verified": verified,
+            "verification_level": (
+                VerificationLevel.VERIFIED.value
+                if verified
+                else VerificationLevel.EXECUTED.value
+            ),
+            "selected_option": chosen,
+            "control_value": after,
+            "evidence_id": ev_id,
+        }

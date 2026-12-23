@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from capabilities.budget import clamp_timeout, remaining_seconds
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
 
 from .models import AgentOutput, ToolCall
@@ -98,6 +99,48 @@ class LLMResponse(BaseModel):
 
 
 class LLMEngine:
+    @classmethod
+    def locate_visual_target(
+        cls,
+        target_description: str,
+        image_data_url: str,
+        width: int,
+        height: int,
+        *,
+        model_name: Optional[str] = None,
+        som_enabled: bool = False,
+    ) -> Dict[str, Any]:
+        """Run an isolated single-turn vision lookup without full browser conversation history."""
+        resolved_model = (
+            model_name
+            or os.environ.get("ATLAS_VISION_MODEL", "").strip()
+            or None
+        )
+        som_note = (
+            " Numbered [ref] boxes may appear over known interactive elements."
+            if som_enabled
+            else ""
+        )
+        prompt = (
+            f"Locate the UI control described as: {target_description!r}.{som_note}\n"
+            f"Image dimensions: {width}x{height} CSS pixels (x=0..{max(width - 1, 0)}, y=0..{max(height - 1, 0)}).\n"
+            "Return ONLY valid JSON: "
+            '{"found": true/false, "x": <number>, "y": <number>, "normalized": false, '
+            '"target_description": "<short visual description>", "confidence": <0.0-1.0>}.'
+        )
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ]
+        raw, _ = cls._call_with_meta(messages, model_name=resolved_model, max_tokens=512)
+        parsed = cls._load_json(raw)
+        return parsed if isinstance(parsed, dict) else {"found": False, "raw": raw}
+
     @classmethod
     def decide(
         cls,
@@ -400,6 +443,11 @@ class LLMEngine:
 
         for model in models:
             for attempt in range(3):
+                rem_budget = remaining_seconds()
+                if rem_budget is not None and rem_budget <= 1.0:
+                    raise TimeoutError("Execution budget exhausted before browser LLM call.")
+                bounded_timeout = clamp_timeout(request_timeout, minimum_seconds=2.0)
+                bounded_hard = bounded_timeout + 5.0 if rem_budget is not None else hard_timeout
                 started = time.monotonic()
                 try:
                     kwargs: Dict[str, Any] = {
@@ -409,7 +457,7 @@ class LLMEngine:
                         "max_tokens": resolved_max_tokens,
                         "response_format": {"type": "json_object"},
                         "stream": False,
-                        "timeout": request_timeout,
+                        "timeout": bounded_timeout,
                         "num_retries": 0,
                     }
                     if os.environ.get("BASE_URL"):
@@ -441,10 +489,10 @@ class LLMEngine:
                     executor = ThreadPoolExecutor(max_workers=1)
                     future = executor.submit(litellm.completion, **kwargs)
                     try:
-                        response = wait_future_cancellable(future, timeout=hard_timeout)
+                        response = wait_future_cancellable(future, timeout=bounded_hard)
                     except FuturesTimeoutError as exc:
                         raise TimeoutError(
-                            f"LLM call to {model} exceeded {hard_timeout:g}s wall-clock deadline."
+                            f"LLM call to {model} exceeded {bounded_hard:g}s wall-clock deadline."
                         ) from exc
                     finally:
                         executor.shutdown(wait=False, cancel_futures=True)
@@ -491,7 +539,12 @@ class LLMEngine:
                     ):
                         break
                     if attempt < 2:
+                        rem = remaining_seconds()
+                        if rem is not None and rem <= 2.0:
+                            break
                         delay = 1.0 * (2**attempt) + random.uniform(0, 0.5)
+                        if rem is not None:
+                            delay = min(delay, max(0.1, rem - 1.0))
                         logger.warning(
                             "Model {} failed; retrying in {:.2f}s: {}",
                             model,

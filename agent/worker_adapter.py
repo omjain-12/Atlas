@@ -6,6 +6,10 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from capabilities.action_ledger import ActionOutcomeLedger
+from capabilities.budget import compute_reserved_tail, remaining_seconds
+from capabilities.runtime_flags import flag_enabled
+
 from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
 from .tracer import ensure_session_run_dir
 from .artifact_evidence import get_run_storage, paths_in_text
@@ -57,16 +61,38 @@ def _compact_error(msg: str, max_chars: int = 260) -> str:
     return text if len(text) <= max_chars else text[: max_chars - 3] + "..."
 
 
-def _build_worker_budget(agent_type: AgentType, state: AgentState, worker_agent: Any = None) -> Any:
-    elapsed = state.active_elapsed_seconds()
-    remaining_total = max(0, int(state.max_time_seconds - elapsed))
-    remaining = max(30, min(600, remaining_total))
+def _build_worker_budget(
+    agent_type: AgentType,
+    state: AgentState,
+    worker_agent: Any = None,
+    step: Optional[TaskStep] = None,
+) -> Any:
+    ctx_rem = remaining_seconds(reserve_tail=True)
+    if ctx_rem is not None:
+        remaining_total = max(1, int(ctx_rem))
+    else:
+        elapsed = state.active_elapsed_seconds()
+        raw_rem = float(state.max_time_seconds) - elapsed
+        if step is not None and flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True):
+            raw_rem -= compute_reserved_tail(float(state.max_time_seconds))
+        remaining_total = max(1, int(raw_rem))
+    remaining = max(1, min(600, remaining_total))
+    if (
+        step is not None
+        and step.contract is not None
+        and len(state.plan) > 1
+        and flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True)
+    ):
+        remaining = max(1, min(remaining, int(step.contract.budget.max_wall_seconds)))
     module = getattr(worker_agent, "__module__", "") if worker_agent is not None else ""
     try:
         if agent_type == AgentType.BROWSER and module.startswith("browser_agent"):
             from browser_agent.models import TaskBudget
 
-            return TaskBudget(max_actions=60, max_time_seconds=remaining)
+            max_actions = 60
+            if step is not None and step.contract is not None:
+                max_actions = max(10, min(80, step.contract.budget.max_model_calls * 2))
+            return TaskBudget(max_actions=max_actions, max_time_seconds=remaining)
         if agent_type == AgentType.DESKTOP and module.startswith("desktop_agent"):
             from desktop_agent.models import TaskBudget
 
@@ -291,8 +317,38 @@ class WorkerAdapter:
         expected_outcome = step.expected_outcome.strip() or description
         task_context = dict(state.shared_workspace)
         task_context["requires_gui"] = step.requires_gui
+        task_context["operation_key"] = step.operation_key
+        if step.agent_type == AgentType.BROWSER and step.id in (state.active_browser_readers or []):
+            task_context["isolated_session"] = True
         if step.attempt_dir:
             task_context["attempt_dir"] = step.attempt_dir
+        if step.contract is not None and flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True):
+            task_context["execution_contract"] = step.contract.model_dump(mode="json")
+        if flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True) and step.operation_key:
+            prior_rec = (state.recovery_state or {}).get(step.operation_key)
+            if isinstance(prior_rec, dict) and prior_rec:
+                task_context["prior_recovery_state"] = dict(prior_rec)
+                if isinstance(prior_rec.get("collection_state"), dict):
+                    task_context["prior_collection_state"] = dict(prior_rec["collection_state"])
+        if flag_enabled("ATLAS_RECONCILE_WRITES_ENABLED", True):
+            ledger = ActionOutcomeLedger(
+                Path(state.run_dir) / "action_ledger.json" if state.run_dir else None
+            )
+            if state.action_outcomes:
+                ledger.upsert_many(state.action_outcomes)
+            pending_rec = ledger.pending_reconciliations(operation_key=step.operation_key)
+            if pending_rec:
+                task_context["pending_reconciliations"] = [
+                    rec.model_dump(mode="json") for rec in pending_rec
+                ]
+                instructions.insert(
+                    0,
+                    "RECONCILIATION REQUIRED BEFORE RETRY: A previous write/save attempt on this operation timed out or had an uncertain outcome. "
+                    "Inspect or reopen the target object first to confirm whether the change already persisted before performing any mutation.",
+                )
+            halted = ledger.halted_objects()
+            if halted:
+                task_context["halted_objects"] = sorted(halted)
         if grants:
             task_context["input_grants"] = grants
             text_grants = {
@@ -319,7 +375,7 @@ class WorkerAdapter:
             "expected_outcome": expected_outcome,
             "context": task_context,
         }
-        budget = _build_worker_budget(step.agent_type, state, worker_agent)
+        budget = _build_worker_budget(step.agent_type, state, worker_agent, step=step)
         if budget is not None:
             candidate_kwargs["budget"] = budget
 
@@ -394,12 +450,15 @@ class WorkerAdapter:
                 body_parts.append(dep.result_summary.strip())
 
             if (
-                is_main_consumer
-                and dep.answer
+                dep.answer
                 and dep.result_summary
                 and dep.result_summary.strip() not in dep.answer
             ):
-                body_parts.append(dep.result_summary.strip())
+                body_parts.append(
+                    dep.result_summary.strip()
+                    if is_main_consumer
+                    else f"Evaluated summary: {dep.result_summary.strip()}"
+                )
 
             if dep.worker_report and dep.worker_report.deliverable_contents:
                 for fname, content in dep.worker_report.deliverable_contents.items():
@@ -539,6 +598,13 @@ class WorkerAdapter:
                 val = getattr(meta, field, None)
                 if isinstance(val, (int, float)):
                     metadata_dict[field] = val
+            for struct_field in ("recovery_state", "collection_state", "coverage_summary"):
+                sval = getattr(meta, struct_field, None)
+                if isinstance(sval, dict) and sval:
+                    metadata_dict[struct_field] = sval
+            outcomes_val = getattr(meta, "action_outcomes", None)
+            if isinstance(outcomes_val, list) and outcomes_val:
+                metadata_dict["action_outcomes"] = outcomes_val
 
         artifacts_map: Dict[str, str] = {}
         deliverable_contents: Dict[str, str] = {}

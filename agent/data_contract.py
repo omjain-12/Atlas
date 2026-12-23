@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 
 _TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
-_TEXT_EXTENSIONS = {".csv", ".json"}
+_TEXT_EXTENSIONS = {".csv", ".json", ".xlsx"}
 _TRANSFORM_TERMS = (
     "aggregate",
     "calculate",
@@ -173,6 +173,38 @@ def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
                 unique_tables.append(normalized)
     tables = unique_tables
 
+    metadata = getattr(report, "metadata", None) or {}
+    collection_state = metadata.get("collection_state") if isinstance(metadata, dict) else None
+    coverage_summary = metadata.get("coverage_summary") if isinstance(metadata, dict) else None
+    if isinstance(collection_state, dict) and isinstance(collection_state.get("records"), list):
+        rec_rows = []
+        col_names: List[str] = []
+        for rec in collection_state["records"]:
+            if not isinstance(rec, dict):
+                continue
+            fields = dict(rec.get("fields") or {})
+            states = dict(rec.get("field_states") or {})
+            if rec.get("url") is not None and "url" not in fields:
+                fields["url"] = rec.get("url")
+            row: Dict[str, Any] = {}
+            for k, v in fields.items():
+                if k not in col_names:
+                    col_names.append(k)
+                row[k] = "" if v is None else v
+            if states:
+                row["_field_states"] = states
+            rec_rows.append(row)
+        if rec_rows and col_names:
+            collection_table = {
+                "name": "collection_records",
+                "columns": col_names,
+                "headers": col_names,
+                "rows": [{c: _clean_cell(r.get(c, "")) for c in col_names} for r in rec_rows],
+                "field_states": [r.get("_field_states", {}) for r in rec_rows],
+            }
+            if not tables:
+                tables.append(collection_table)
+
     return {
         "schema_version": 1,
         "contract_type": "atlas.browser.result",
@@ -185,6 +217,8 @@ def build_browser_contract(step: Any, report: Any) -> Dict[str, Any]:
         "artifacts": dict(getattr(report, "artifacts", {}) or {}),
         "deliverable_contents": dict(getattr(report, "deliverable_contents", {}) or {}),
         "tables": tables,
+        "collection_state": collection_state or {},
+        "coverage_summary": coverage_summary or {},
         "missing_fields": sorted(
             {field for t in tables for field in (t.get("missing_fields") or [])}
         ),
@@ -221,6 +255,8 @@ def compact_browser_contract(content: str, max_chars: int = 10000) -> str:
         "source_step_id": payload.get("source_step_id"),
         "tables": payload.get("tables") or [],
     }
+    if payload.get("coverage_summary"):
+        compact["coverage_summary"] = payload["coverage_summary"]
     return json.dumps(compact, ensure_ascii=False, indent=2)[:max_chars]
 
 
@@ -258,6 +294,21 @@ def _read_records(path: Path) -> Optional[tuple[List[str], List[List[str]]]]:
             return [_clean_cell(item) for item in rows[0]], [
                 [_clean_cell(item) for item in row] for row in rows[1:]
             ]
+
+        if path.suffix.lower() == ".xlsx":
+            try:
+                import openpyxl
+
+                wb = openpyxl.load_workbook(path, data_only=False)
+                ws = wb.active
+                rows = list(ws.iter_rows(values_only=True))
+                wb.close()
+                if not rows:
+                    return None
+                headers = [_clean_cell(item) for item in rows[0]]
+                return headers, [[_clean_cell(item) for item in row] for row in rows[1:] if any(v is not None for v in row)]
+            except Exception:
+                return None
 
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
@@ -379,9 +430,58 @@ def validate_downstream_records(state: Any, step: Any) -> List[str]:
     return errors
 
 
+def verify_tabular_parity(source_path: Path, output_path: Path) -> List[str]:
+    """Deterministically compare protected records/columns between source and exported tabular files."""
+    if Path(source_path).suffix.lower() == ".json":
+        try:
+            payload = json.loads(Path(source_path).read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("contract_type") == "atlas.browser.result":
+            source_tables = _normalise_tables(payload)
+            if not source_tables:
+                return []
+            out_parsed = _read_records(Path(output_path))
+            if out_parsed is None:
+                return [f"Could not parse exported tabular file {Path(output_path).name}."]
+            out_headers, out_rows = out_parsed
+            src = source_tables[0]
+            src_headers = [_clean_cell(h) for h in src.get("headers", [])]
+            if _normalise_headers(out_headers) != _normalise_headers(src_headers):
+                return [f"Column mismatch: expected {src_headers}, found {out_headers}."]
+            expected = _normalise_rows(src.get("rows", []), src_headers)
+            if out_rows != expected:
+                return [f"Row content mismatch between {Path(source_path).name} and {Path(output_path).name}."]
+            return []
+
+    src_parsed = _read_records(Path(source_path))
+    out_parsed = _read_records(Path(output_path))
+    if src_parsed is None or out_parsed is None:
+        return [f"Could not parse source/output pair ({Path(source_path).name} vs {Path(output_path).name})."]
+    src_headers, src_rows = src_parsed
+    out_headers, out_rows = out_parsed
+    errors: List[str] = []
+    if _normalise_headers(src_headers) != _normalise_headers(out_headers):
+        errors.append(f"Header mismatch in {Path(output_path).name}: expected {src_headers}, found {out_headers}.")
+        return errors
+    if len(src_rows) != len(out_rows):
+        errors.append(f"Row count mismatch in {Path(output_path).name}: expected {len(src_rows)}, found {len(out_rows)}.")
+        return errors
+    for idx, (s_row, o_row) in enumerate(zip(src_rows, out_rows), start=2):
+        if s_row != o_row:
+            errors.append(f"Row {idx} mismatch in {Path(output_path).name}: expected {s_row!r}, found {o_row!r}.")
+            break
+    return errors
+
+
 def semantic_contract_errors(state: Any) -> List[str]:
     errors: List[str] = []
     for step in getattr(state, "plan", []) or []:
         if getattr(step, "status", None).value in {"COMPLETED", "FAILED"}:
             errors.extend(validate_downstream_records(state, step))
+            meta = getattr(getattr(step, "worker_report", None), "metadata", None) or {}
+            cov = meta.get("coverage_summary") if isinstance(meta, dict) else None
+            if isinstance(cov, dict):
+                for warn in cov.get("duplicate_url_warnings") or []:
+                    errors.append(str(warn))
     return list(dict.fromkeys(errors))

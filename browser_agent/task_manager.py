@@ -1,7 +1,9 @@
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+import time
 
 from loguru import logger
 
+from capabilities.budget import bind_budget, get_budget
 from capabilities.cancellation import RunCancelledError
 
 from .execution import BrowserExecutionController
@@ -58,13 +60,22 @@ class BrowserTaskManager:
         state.trajectory = LocalPlanner.initialize(task)
 
         owns_session = session_manager is None
+        isolated_session = bool(
+            isinstance(task.context, dict) and task.context.get("isolated_session")
+        )
         if owns_session:
-            session_manager = BrowserSessionManager(
-                headless=False,
-                user_data_dir=str(ATLAS_PROFILE_DIR),
-                profile_name="Default",
-                executable_path=CHROME_EXECUTABLE_PATH,
-            )
+            if isolated_session:
+                session_manager = BrowserSessionManager(
+                    headless=flag_enabled("ATLAS_ISOLATED_HEADLESS", True),
+                    user_data_dir=None,
+                )
+            else:
+                session_manager = BrowserSessionManager(
+                    headless=False,
+                    user_data_dir=str(ATLAS_PROFILE_DIR),
+                    profile_name="Default",
+                    executable_path=CHROME_EXECUTABLE_PATH,
+                )
 
         try:
             has_retry_note = any(
@@ -111,12 +122,17 @@ class BrowserTaskManager:
                 task=task,
             ) as recorder:
                 try:
-                    BrowserExecutionController.run(
-                        state,
-                        observation_manager,
-                        registry,
-                        message_manager,
-                    )
+                    with ExitStack() as budget_stack:
+                        if get_budget() is None:
+                            budget_stack.enter_context(
+                                bind_budget(time.monotonic() + float(task.budget.max_time_seconds))
+                            )
+                        BrowserExecutionController.run(
+                            state,
+                            observation_manager,
+                            registry,
+                            message_manager,
+                        )
                 except RunCancelledError:
                     state.status = AgentStatus.CANCELLED
                     record_event("STATE", "status_changed", status=state.status, reason="cancelled")
@@ -141,7 +157,7 @@ class BrowserTaskManager:
                     "Disconnecting Playwright while leaving Atlas Chrome open after task={}.",
                     task.task_id,
                 )
-                if not session_manager._owns_browser:
+                if isolated_session or not session_manager._owns_browser:
                     session_manager.stop()
 
     @staticmethod

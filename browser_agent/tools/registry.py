@@ -8,6 +8,9 @@ from typing import Any, Literal, Optional, Union, get_args, get_origin, get_type
 from loguru import logger
 from pydantic import ConfigDict, ValidationError, create_model
 
+from capabilities.budget import clamp_timeout_ms
+from capabilities.runtime_flags import flag_enabled
+
 from ..models import (
     ErrorType,
     ExecutionError,
@@ -169,7 +172,27 @@ class BrowserToolRegistry:
                     risk_level=definition.risk_level,
                 )
             parameters = definition.parameter_model.model_validate(tool_call.arguments)
-            self.session.get_active_page().set_default_timeout(definition.timeout_ms)
+            if (
+                definition.mutating
+                and tool_call.tool_name not in {"navigate", "go_back", "go_forward", "reload", "switch_tab", "scroll", "scroll_to_text", "scroll_to_element"}
+                and flag_enabled("ATLAS_RECONCILE_WRITES_ENABLED", True)
+            ):
+                page_url = str(getattr(self.session.get_active_page(), "url", "") or "")
+                halted = getattr(self.runtime, "halted_objects", set()) or set()
+                ledger = getattr(self.runtime, "action_ledger", None)
+                blocked = ledger.is_object_blocked(object_key=page_url) if ledger else None
+                if page_url in halted or (blocked is not None and blocked.status.value == "halted"):
+                    return self._error(
+                        ErrorType.POLICY_DENIAL,
+                        f"Further mutations halted on {page_url} pending unresolved write reconciliation.",
+                        duration_ms=(time.monotonic() - started) * 1000.0,
+                        mutating=definition.mutating,
+                        ends_batch=definition.ends_batch,
+                        interaction_method=definition.interaction_method,
+                        risk_level=definition.risk_level,
+                    )
+            bounded_timeout_ms = clamp_timeout_ms(definition.timeout_ms, minimum_ms=500)
+            self.session.get_active_page().set_default_timeout(bounded_timeout_ms)
             output = definition.function(**parameters.model_dump())
             duration_ms = (time.monotonic() - started) * 1000.0
 

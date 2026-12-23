@@ -2,6 +2,8 @@ from datetime import datetime
 import json
 from typing import Any, Dict, List
 
+from capabilities.runtime_flags import flag_enabled
+
 from .message_manager import MessageManager
 from .models import BrowserAgentState, BrowserObservation
 
@@ -21,19 +23,33 @@ class ContextManager:
         result = messages.build(current_state)
         if registry.runtime.pending_image:
             obs = state.current_observation
-            vp = obs.viewport_size if obs else {}
-            w = vp.get("width")
-            h = vp.get("height")
-            coord_hint = (
-                f"Attached screenshot matches viewport {w}x{h} CSS pixels. "
-                if w and h
-                else "Attached screenshot matches viewport CSS pixels. "
-            ) + (
-                "For coordinate actions (click/double_click/right_click/move_pointer/drag), "
-                "pass x and y as separate numbers plus screenshot_id (NEVER also pass element_ref/observation_id). "
-                'Example: {"name": "click", "parameters": {"x": 500, "y": 300, "screenshot_id": "shot-..."}}. '
-                "Use CSS pixels (0..width-1, 0..height-1), or set normalized=true if using 0..1000 coordinates."
-            )
+            meta = getattr(registry.runtime, "pending_image_meta", None) or {}
+            crop = meta.get("crop_region") if isinstance(meta, dict) else None
+            som_enabled = bool(meta.get("som_enabled")) if isinstance(meta, dict) else False
+            if crop:
+                w = crop.get("width")
+                h = crop.get("height")
+                coord_hint = (
+                    f"Attached CROPPED screenshot covers viewport region ({crop.get('x')},{crop.get('y')}) "
+                    f"with size {w}x{h} CSS pixels (pass x=0..{int(w) - 1}, y=0..{int(h) - 1} + screenshot_id='{meta.get('screenshot_id')}'; "
+                    "coordinates automatically map back to full viewport CSS pixels)."
+                )
+            else:
+                vp = obs.viewport_size if obs else {}
+                w = meta.get("width") or vp.get("width")
+                h = meta.get("height") or vp.get("height")
+                coord_hint = (
+                    f"Attached screenshot matches viewport {w}x{h} CSS pixels. "
+                    if w and h
+                    else "Attached screenshot matches viewport CSS pixels. "
+                ) + (
+                    "For coordinate actions (click/double_click/right_click/move_pointer/drag), "
+                    "pass x and y as separate numbers plus screenshot_id (NEVER also pass element_ref/observation_id). "
+                    'Example: {"name": "click", "parameters": {"x": 500, "y": 300, "screenshot_id": "shot-..."}}. '
+                    "Use CSS pixels (0..width-1, 0..height-1), or set normalized=true if using 0..1000 coordinates."
+                )
+            if som_enabled:
+                coord_hint += " Numbered [ref] Set-of-Mark boxes match interactive DOM element_ref IDs."
             result[-1]["content"] = [
                 {"type": "text", "text": f"{current_state}\n\n[Vision Coordinate Guide]\n{coord_hint}"},
                 {
@@ -42,6 +58,7 @@ class ContextManager:
                 },
             ]
             registry.runtime.pending_image = None
+            registry.runtime.pending_image_meta = None
         return result
 
     @staticmethod
@@ -243,6 +260,12 @@ class ContextManager:
     def _observation(observation: BrowserObservation | None) -> Dict[str, Any]:
         if observation is None:
             return {}
+        compact_obs = flag_enabled("ATLAS_COMPACT_OBS_ENABLED", True)
+        dom_elements = observation.dom_elements or []
+        text_limit = 4200 if (compact_obs and len(dom_elements) > 20) else 6000
+        text_tail = 1000 if (compact_obs and len(dom_elements) > 20) else 1500
+        ax_limit = 40 if compact_obs else 60
+        heading_limit = 25 if compact_obs else 50
         data: Dict[str, Any] = {
             "observation_id": observation.observation_id,
             "url": observation.url,
@@ -256,14 +279,14 @@ class ContextManager:
             "page_capability": observation.page_capability.value,
             "capability_confidence": observation.capability_confidence,
             "observation_confidence": observation.observation_confidence,
-            "page_text": ContextManager._head_tail_preview(observation.page_text, limit=6000, tail_chars=1500),
+            "page_text": ContextManager._head_tail_preview(observation.page_text, limit=text_limit, tail_chars=text_tail),
             "collection_scope": observation.collection_scope,
             "total_interactive_elements": observation.total_interactive_elements,
             "included_interactive_elements": observation.included_interactive_elements,
             "observation_truncated": observation.observation_truncated,
             "interactive_elements": [
                 ContextManager._format_element_compact(element)
-                for element in observation.dom_elements
+                for element in dom_elements
             ],
         }
         if observation.capability_signals:
@@ -283,14 +306,14 @@ class ContextManager:
             data["accessibility_summary"] = observation.accessibility_summary
         if observation.accessibility_nodes:
             data["accessibility_nodes"] = [
-                node.model_dump(exclude_none=True) for node in observation.accessibility_nodes[:60]
+                node.model_dump(exclude_none=True) for node in observation.accessibility_nodes[:ax_limit]
             ]
         if observation.accessibility_truncated:
             data["accessibility_truncated"] = True
         if observation.browser_errors:
             data["browser_errors"] = observation.browser_errors[-5:]
         if observation.headings:
-            data["headings"] = observation.headings[:50]
+            data["headings"] = observation.headings[:heading_limit]
         if observation.screenshot_ref:
             data["screenshot_ref"] = observation.screenshot_ref.model_dump(mode="json")
             vp = observation.viewport_size or {}
@@ -305,8 +328,19 @@ class ContextManager:
         if observation.screenshot_path:
             data["screenshot_path"] = observation.screenshot_path
         if getattr(observation, "has_blocking_overlay", False):
-            data["overlay_warning"] = (
-                "A modal/dialog overlay is open and may block background clicks. "
-                "Press Escape (send_keys 'Escape') or close it first."
-            )
+            dialog_info = getattr(observation, "active_dialog", None) or {}
+            purpose = dialog_info.get("purpose") or dialog_info.get("label") or ""
+            if purpose:
+                data["active_dialog"] = dialog_info
+                data["overlay_warning"] = (
+                    f"An active dialog/overlay ('{purpose}') is open. Interact inside it if it is part of the workflow "
+                    "(e.g., import, save, date picker), or close it explicitly only if unrelated."
+                )
+            else:
+                data["overlay_warning"] = (
+                    "A modal/dialog overlay is open and may block background clicks. "
+                    "Inspect its purpose first; press Escape or close it only if unrelated."
+                )
+        if getattr(observation, "surface_regions", None):
+            data["surface_regions"] = observation.surface_regions
         return data

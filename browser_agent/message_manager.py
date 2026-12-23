@@ -1,5 +1,7 @@
 from typing import Dict, List
 
+from capabilities.runtime_flags import flag_enabled
+
 from .models import BrowserTask
 
 
@@ -66,7 +68,8 @@ class MessageManager:
     def add(self, role: str, content: str) -> None:
         content = content[:18000]
         self._history.append({"role": role, "content": content})
-        self._mask_old_tool_results(keep_recent_messages=4, min_chars=500)
+        min_chars = 400 if flag_enabled("ATLAS_COMPACT_OBS_ENABLED", True) else 500
+        self._mask_old_tool_results(keep_recent_messages=4, min_chars=min_chars)
         if len(self._history) > self.max_history_messages:
             self._history = self._history[-self.max_history_messages :]
         while sum(len(m["content"]) for m in self._history) > 50000:

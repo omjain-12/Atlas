@@ -154,6 +154,9 @@ class ElementNode(BaseModel):
     href: str = ""
     is_editable: bool = False
     frame_id: str = "main"
+    dialog_scope: str = ""
+    record_identity: str = ""
+    in_active_dialog: bool = False
     attributes: Dict[str, str] = Field(default_factory=dict)
     is_interactive: bool = True
     is_visible: bool = True
@@ -167,6 +170,9 @@ class ScreenshotRef(BaseModel):
     url: str = ""
     viewport: Dict[str, int] = Field(default_factory=dict)
     scroll: Dict[str, int] = Field(default_factory=dict)
+    crop_region: Optional[Dict[str, int]] = None
+    som_enabled: bool = False
+    som_marks_count: int = 0
     captured_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     expires_at: datetime
     artifact_path: str
@@ -270,6 +276,8 @@ class BrowserObservation(BaseModel):
     accessibility_nodes: List[AccessibilityNode] = Field(default_factory=list)
     accessibility_truncated: bool = False
     has_blocking_overlay: bool = False
+    active_dialog: Optional[Dict[str, str]] = None
+    surface_regions: Dict[str, str] = Field(default_factory=dict)
 
 
 class ToolCall(BaseModel):
@@ -324,6 +332,13 @@ class HumanInterventionState(BaseModel):
     context: Dict[str, Any]
 
 
+class RecoveryState(BaseModel):
+    target_attempts: Dict[str, int] = Field(default_factory=dict)
+    target_diagnostics: Dict[str, str] = Field(default_factory=dict)
+    no_progress_streak: int = 0
+    no_progress_seconds: float = 0.0
+
+
 class BrowserAgentState(BaseModel):
     task: BrowserTask
     agent_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -338,6 +353,10 @@ class BrowserAgentState(BaseModel):
     total_actions: int = 0
     total_replans: int = 0
     human_intervention_count: int = 0
+    recovery_state: RecoveryState = Field(default_factory=RecoveryState)
+    action_outcomes: List[Dict[str, Any]] = Field(default_factory=list)
+    collection_state: Dict[str, Any] = Field(default_factory=dict)
+    coverage_summary: Dict[str, Any] = Field(default_factory=dict)
     start_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     human_intervention: Optional[HumanInterventionState] = None
     step_number: int = 0
@@ -363,6 +382,10 @@ class ExecutionMetadata(BaseModel):
     total_time_seconds: float = 0.0
     replans: int = 0
     human_interventions: int = 0
+    recovery_state: Dict[str, Any] = Field(default_factory=dict)
+    action_outcomes: List[Dict[str, Any]] = Field(default_factory=list)
+    collection_state: Dict[str, Any] = Field(default_factory=dict)
+    coverage_summary: Dict[str, Any] = Field(default_factory=dict)
 
 
 class OutcomeEvaluation(BaseModel):

@@ -1,12 +1,15 @@
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
+from capabilities.runtime_flags import flag_enabled
+
 from ..models import EditorSignal, PageCapability
 
 
 class EditorAdapter(ABC):
     name: str = ""
     app_type: str = ""
+    site_specific: bool = False
     capabilities: tuple[PageCapability, ...] = ()
 
     @abstractmethod
@@ -66,7 +69,10 @@ class AdapterRegistry:
     def match(
         cls, page: Any, signals: Optional[EditorSignal] = None
     ) -> Optional[EditorAdapter]:
+        enable_site_adapters = flag_enabled("ATLAS_ENABLE_SITE_ADAPTERS", False)
         for adapter in cls._adapters:
+            if getattr(adapter, "site_specific", False) and not enable_site_adapters:
+                continue
             try:
                 if adapter.matches(page, signals):
                     return adapter

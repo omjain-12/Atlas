@@ -1,6 +1,10 @@
 import json
 import re
-from typing import Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urljoin
+
+from capabilities.collection_contract import SearchContext
+from capabilities.runtime_flags import flag_enabled
 
 from ..accessibility import fetch_accessibility_tree
 from ..llm import LLMEngine
@@ -145,6 +149,15 @@ class InspectionTools:
                 const rawSrc = isImg ? (e.currentSrc || e.getAttribute('src') || '') : (e.getAttribute('src') || '');
                 const safeSrc = rawSrc.startsWith('data:') ? '[data-uri]' : rawSrc.slice(0, 500);
                 const parentLink = isImg ? e.closest('a[href]') : null;
+                const ancestorLink = e.closest('a[href]');
+                const descLinks = Array.from(e.querySelectorAll('a[href]'))
+                    .map(a => (a.getAttribute('href') || '').trim())
+                    .filter(Boolean)
+                    .filter((v, i, arr) => arr.indexOf(v) === i)
+                    .slice(0, 3);
+                const recId = e.getAttribute('data-id') || e.getAttribute('data-record-id')
+                    || e.getAttribute('data-item-id') || e.getAttribute('data-key')
+                    || e.getAttribute('id') || '';
                 const item = {
                     tag: e.tagName.toLowerCase(),
                     text: (e.getAttribute('type') === 'password' ? '' : (e.innerText || e.value || '')).slice(0, 300),
@@ -154,6 +167,15 @@ class InspectionTools:
                     editable: Boolean(e.isContentEditable || ['INPUT', 'TEXTAREA'].includes(e.tagName)),
                     href: (e.getAttribute('href') || '').slice(0, 500)
                 };
+                if (ancestorLink) {
+                    item.ancestor_href = (ancestorLink.getAttribute('href') || '').slice(0, 500);
+                }
+                if (descLinks.length) {
+                    item.descendant_hrefs = descLinks.map(u => u.slice(0, 500));
+                }
+                if (recId) {
+                    item.record_identity = recId.slice(0, 120);
+                }
                 if (isImg || safeSrc) {
                     item.src = safeSrc;
                     if (isImg) item.natural_size = [e.naturalWidth || 0, e.naturalHeight || 0];
@@ -171,6 +193,20 @@ class InspectionTools:
             {"limit": bounded_limit, "assignRefs": can_bind_refs, "nextRef": next_ref},
         )
         assigned_refs = result.pop("assigned_refs", []) if isinstance(result, dict) else []
+        recorder = getattr(self.runtime, "record_observed_url", None)
+        if isinstance(result, dict) and callable(recorder):
+            recorder(page.url, source="navigation")
+            for el in result.get("elements") or []:
+                if not isinstance(el, dict):
+                    continue
+                for url_key in ("href", "ancestor_href", "parent_href"):
+                    raw_u = str(el.get(url_key) or "").strip()
+                    if raw_u:
+                        recorder(urljoin(page.url, raw_u), source="observed_link")
+                for du in el.get("descendant_hrefs") or []:
+                    raw_du = str(du or "").strip()
+                    if raw_du:
+                        recorder(urljoin(page.url, raw_du), source="observed_link")
         if can_bind_refs and assigned_refs:
             for ref in assigned_refs:
                 try:
@@ -180,6 +216,79 @@ class InspectionTools:
                 if handle:
                     self.runtime.handles[ref] = handle
         return result
+
+    @action(mutating=False, interaction_method=InteractionMethod.DOM)
+    def collect_records(
+        self,
+        records: List[Dict[str, Any]],
+        required_fields: Optional[List[str]] = None,
+        optional_fields: Optional[List[str]] = None,
+        target_count: Optional[int] = None,
+        search_query: str = "",
+        filters: Optional[Dict[str, Any]] = None,
+        view: str = "",
+        mode: str = "",
+        page_number: Optional[int] = None,
+    ):
+        """Merge extracted visible/detail records with canonical identities, 5-state coverage, and observed-URL grounding."""
+        if not isinstance(records, list):
+            raise ValueError("records must be a list of record objects.")
+        page = self.runtime.session.get_active_page()
+        self.runtime.record_observed_url(page.url, source="navigation")
+        try:
+            dom_links = page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]'))
+                    .slice(0, 250)
+                    .map(a => a.href || a.getAttribute('href') || '')
+                    .filter(Boolean)"""
+            )
+            if isinstance(dom_links, list):
+                for link in dom_links:
+                    self.runtime.record_observed_url(urljoin(page.url, str(link)), source="observed_link")
+        except Exception:
+            pass
+
+        ctx = SearchContext(
+            url=page.url,
+            query=search_query,
+            filters=filters or {},
+            mode=mode,
+            view=view,
+            page=page_number,
+        )
+        req = list(required_fields or (self.runtime.execution_contract.get("required_fields") or []))
+        opt = list(optional_fields or [])
+        summary = self.runtime.collection_set.upsert_records(
+            records,
+            required_fields=req,
+            optional_fields=opt,
+            search_context=ctx,
+            ground_urls=flag_enabled("ATLAS_URL_GROUNDING_ENABLED", True),
+        )
+        cov = self.runtime.collection_set.check_coverage(req, target_count=target_count)
+        payload = self.runtime.collection_set.to_artifact_payload(req, target_count=target_count)
+        self.runtime.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.runtime.artifacts_dir / "collection_records.json"
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.runtime._register_artifact(out_path)
+        ev_id = self.runtime.remember_evidence(
+            "collection_batch",
+            {
+                "url": page.url,
+                "inserted": summary["inserted"],
+                "updated": summary["updated"],
+                "total_records": cov["total_records"],
+                "qualifying_records": cov["qualifying_records"],
+                "target_satisfied": cov["target_satisfied"],
+            },
+            verification_level=VerificationLevel.OBSERVED,
+        )
+        return {
+            **summary,
+            "coverage": cov,
+            "artifact_path": str(out_path),
+            "evidence_id": ev_id,
+        }
 
     @action(mutating=False, interaction_method=InteractionMethod.ACCESSIBILITY)
     def inspect_accessibility(
@@ -259,6 +368,107 @@ class InspectionTools:
     def screenshot(self):
         """Capture this viewport; the image is sent to the vision model on the next decision."""
         return self.runtime.capture()
+
+    @action(mutating=False, interaction_method=InteractionMethod.SCREENSHOT)
+    def crop_screenshot(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        screenshot_id: Optional[str] = None,
+    ):
+        """Capture a zoomed crop of a viewport region; returned coordinates map back to full viewport CSS pixels."""
+        return self.runtime.crop(x=x, y=y, width=width, height=height, screenshot_id=screenshot_id)
+
+    @action(mutating=False, interaction_method=InteractionMethod.SCREENSHOT)
+    def locate_visual_target(
+        self,
+        target_description: str,
+        screenshot_id: Optional[str] = None,
+        crop_x: Optional[int] = None,
+        crop_y: Optional[int] = None,
+        crop_width: Optional[int] = None,
+        crop_height: Optional[int] = None,
+    ):
+        """Use a focused single-turn vision call to locate one control cleanly without full conversation context."""
+        if not flag_enabled("ATLAS_COMPACT_VISION_LOCATOR", True):
+            raise ValueError("Compact vision locator is disabled by configuration.")
+        if not target_description or not target_description.strip():
+            raise ValueError("target_description cannot be empty.")
+
+        captured_locally = False
+        if crop_x is not None or crop_y is not None or crop_width is not None or crop_height is not None:
+            if None in (crop_x, crop_y, crop_width, crop_height):
+                raise ValueError("All of crop_x, crop_y, crop_width, crop_height are required when cropping.")
+            shot_ref = self.runtime.crop(
+                x=int(crop_x),
+                y=int(crop_y),
+                width=int(crop_width),
+                height=int(crop_height),
+                screenshot_id=screenshot_id,
+            )
+            captured_locally = True
+        elif screenshot_id:
+            shot_entry, _ = self.runtime.validate_screenshot(screenshot_id)
+            shot_ref = shot_entry["ref"].model_dump(mode="json")
+        else:
+            shot_ref = self.runtime.capture()
+            captured_locally = True
+
+        shot_id = shot_ref["screenshot_id"]
+        shot_entry = self.runtime.screenshots[shot_id]
+        data_url = shot_entry.get("data_url")
+        if not data_url:
+            import base64
+            from pathlib import Path
+
+            raw = Path(shot_ref["artifact_path"]).read_bytes()
+            mime = "image/jpeg" if raw.startswith(b"\xff\xd8\xff") else "image/png"
+            data_url = f"data:{mime};base64," + base64.b64encode(raw).decode()
+
+        if captured_locally:
+            self.runtime.pending_image = None
+            self.runtime.pending_image_meta = None
+
+        crop_region = shot_entry.get("crop_region")
+        img_w = int((crop_region or shot_ref["viewport"]).get("width") or 1280)
+        img_h = int((crop_region or shot_ref["viewport"]).get("height") or 800)
+        loc = LLMEngine.locate_visual_target(
+            target_description.strip(),
+            data_url,
+            img_w,
+            img_h,
+            som_enabled=bool(shot_entry.get("som_enabled")),
+        )
+        found = bool(loc.get("found"))
+        result: Dict[str, Any] = {
+            "found": found,
+            "screenshot_id": shot_id,
+            "target_description": str(loc.get("target_description") or target_description.strip()),
+            "confidence": float(loc.get("confidence") or 0.0),
+            "crop_region": crop_region,
+        }
+        if found and loc.get("x") is not None and loc.get("y") is not None:
+            vx, vy = self.runtime.resolve_coordinates(
+                shot_id,
+                float(loc["x"]),
+                float(loc["y"]),
+                normalized=bool(loc.get("normalized", False)),
+            )
+            result["x"] = vx
+            result["y"] = vy
+            result["evidence_id"] = self.runtime.remember_evidence(
+                "visual_locate",
+                {
+                    "screenshot_id": shot_id,
+                    "x": vx,
+                    "y": vy,
+                    "target_description": result["target_description"],
+                },
+                verification_level=VerificationLevel.OBSERVED,
+            )
+        return result
 
     @action(
         ends_batch=True,

@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from openai import APIConnectionError, APITimeoutError, AuthenticationError, BadRequestError, OpenAI
 from pydantic import BaseModel, Field
 
+from capabilities.budget import clamp_timeout, remaining_seconds
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
 
 from .tracer import record_event
@@ -76,7 +77,7 @@ class MainLLMEngine:
             raise ValueError("API_KEY is not configured in environment or .env.")
         config = (api_key, base_url)
         if cls._client is None or cls._client_config != config:
-            cls._client = OpenAI(api_key=api_key, base_url=base_url)
+            cls._client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
             cls._client_config = config
         return cls._client
 
@@ -180,15 +181,18 @@ class MainLLMEngine:
         cls._thread_state.last_model = None
 
         call_fn = cls.call
+        accepts_role_and_system = False
         try:
             sig = inspect.signature(call_fn)
             params = sig.parameters
             accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if accepts_kwargs or ("role" in params and "system_prompt" in params):
-                raw = call_fn(prompt, system_prompt=system_prompt, role=role)
-            else:
-                raw = call_fn(prompt)
+            accepts_role_and_system = accepts_kwargs or ("role" in params and "system_prompt" in params)
         except (TypeError, ValueError):
+            accepts_role_and_system = False
+
+        if accepts_role_and_system:
+            raw = call_fn(prompt, system_prompt=system_prompt, role=role)
+        else:
             raw = call_fn(prompt)
 
         usage = dict(getattr(cls._thread_state, "last_usage", {}) or {})
@@ -284,6 +288,11 @@ class MainLLMEngine:
         for model_name in models:
             for attempt in range(2):
                 raise_if_cancelled()
+                rem_budget = remaining_seconds()
+                if rem_budget is not None and rem_budget <= 1.0:
+                    raise TimeoutError("Parent execution budget exhausted before MainAgent LLM call.")
+                bounded_timeout = clamp_timeout(request_timeout, minimum_seconds=2.0)
+                bounded_hard = bounded_timeout + 5.0 if rem_budget is not None else hard_timeout
                 started = time.monotonic()
                 record_event(
                     "LLM",
@@ -299,7 +308,7 @@ class MainLLMEngine:
                     temperature=0.0,
                     max_tokens=max_tokens,
                     response_format={"type": "json_object"},
-                    timeout_seconds=request_timeout,
+                    timeout_seconds=bounded_timeout,
                 )
                 try:
                     request = {
@@ -311,15 +320,15 @@ class MainLLMEngine:
                         "temperature": 0.0,
                         "max_tokens": max_tokens,
                         "response_format": {"type": "json_object"},
-                        "timeout": request_timeout,
+                        "timeout": bounded_timeout,
                     }
                     executor = ThreadPoolExecutor(max_workers=1)
                     future = executor.submit(client.chat.completions.create, **request)
                     try:
-                        response = wait_future_cancellable(future, timeout=hard_timeout)
+                        response = wait_future_cancellable(future, timeout=bounded_hard)
                     except FuturesTimeoutError as exc:
                         raise TimeoutError(
-                            f"MainAgent LLM call to {model_name} exceeded {hard_timeout:g}s."
+                            f"MainAgent LLM call to {model_name} exceeded {bounded_hard:g}s."
                         ) from exc
                     finally:
                         executor.shutdown(wait=False, cancel_futures=True)
@@ -385,6 +394,10 @@ class MainLLMEngine:
                     if isinstance(exc, (BadRequestError, AuthenticationError)):
                         break
                     if attempt == 0 and isinstance(exc, (APIConnectionError, APITimeoutError, TimeoutError, Exception)):
-                        time.sleep(1.0 + random.uniform(0, 0.5))
+                        rem = remaining_seconds()
+                        if rem is not None and rem <= 2.0:
+                            break
+                        delay = 1.0 + random.uniform(0, 0.5)
+                        time.sleep(min(delay, rem) if rem is not None else delay)
 
         raise last_error or RuntimeError("All configured MainAgent LLM models failed.")

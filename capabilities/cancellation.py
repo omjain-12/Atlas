@@ -62,9 +62,15 @@ def wait_future_cancellable(
             if remaining <= 0:
                 raise FuturesTimeoutError()
             wait_for = min(poll_interval, remaining)
+        attempt_started = time.monotonic()
         try:
             result = future.result(timeout=wait_for)
         except FuturesTimeoutError:
+            elapsed = time.monotonic() - attempt_started
+            if wait_for >= 0.05 and elapsed < wait_for * 0.5:
+                raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
             continue
         raise_if_cancelled()
         return result

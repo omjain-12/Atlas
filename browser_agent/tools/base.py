@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from capabilities.action_ledger import ActionOutcomeLedger
+from capabilities.collection_contract import CollectedRecordSet
+from capabilities.runtime_flags import flag_enabled
+
 from ..models import (
     InteractionMethod,
     RiskLevel,
@@ -64,9 +68,27 @@ RE_RESOLVE_ELEMENT_JS = """
         return hits / Math.max(ta.length, tb.size);
     };
     const isVisible = (el) => {
+        if (el.closest && el.closest('[aria-hidden="true"]')) return false;
         const r = el.getBoundingClientRect();
         const st = window.getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
+    };
+    const getDialogScope = (el) => {
+        const d = el.closest('[role="dialog"], dialog, [role="alertdialog"], [aria-modal="true"]');
+        if (!d) return '';
+        const h = d.querySelector('h1, h2, h3, [role="heading"]');
+        return (d.getAttribute('aria-label') || (h ? h.innerText : '') || d.getAttribute('role') || 'dialog').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    };
+    const getRecordIdentity = (el) => {
+        const rec = el.closest('[data-id], [data-key], [data-row-id], [data-record-id], [data-asin], [data-job-id], [data-item-id], tr, [role="row"], [role="listitem"], article, [role="article"]');
+        if (!rec) return '';
+        for (const attr of ['data-id', 'data-key', 'data-row-id', 'data-record-id', 'data-asin', 'data-job-id', 'data-item-id', 'id']) {
+            const val = rec.getAttribute(attr);
+            if (val) return `${attr}:${val.slice(0, 60)}`;
+        }
+        const h = rec.querySelector('h1, h2, h3, h4, a[href], td, [role="gridcell"]');
+        const txt = ((h ? h.innerText : rec.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+        return txt ? `text:${txt}` : '';
     };
 
     const wantRole = norm(desc.role);
@@ -78,6 +100,8 @@ RE_RESOLVE_ELEMENT_JS = """
     const wantAria = String(desc.ariaLabel || '');
     const wantText = String(desc.text || '');
     const wantLabel = String(desc.label || '');
+    const wantDialogScope = norm(desc.dialogScope);
+    const wantRecordId = norm(desc.recordIdentity);
     const bbox = desc.bbox;
     const ox = bbox ? bbox.x + bbox.width / 2 : null;
     const oy = bbox ? bbox.y + bbox.height / 2 : null;
@@ -87,6 +111,15 @@ RE_RESOLVE_ELEMENT_JS = """
 
     for (const el of candidates) {
         if (!isVisible(el)) continue;
+
+        if (wantDialogScope) {
+            const elDialog = norm(getDialogScope(el));
+            if (!elDialog) continue;
+        }
+        if (wantRecordId) {
+            const elRecord = norm(getRecordIdentity(el));
+            if (elRecord && elRecord !== wantRecordId) continue;
+        }
 
         const elRole = norm(el.getAttribute('role'));
         if (wantRole && elRole !== wantRole) continue;
@@ -169,6 +202,9 @@ RE_RESOLVE_ELEMENT_JS = """
         return false;
     }
 
+    if (desc.returnNode) {
+        return best.el;
+    }
     best.el.setAttribute('data-browser-agent-ref', String(desc.refId));
     return true;
 }
@@ -192,6 +228,7 @@ class ToolRuntime:
         self.tabs = {}
         self.protected_tabs = set()
         self.pending_image = None
+        self.pending_image_meta = None
         self.screenshots = {}
         self.evidence = {}
         self.observations = {}
@@ -214,8 +251,25 @@ class ToolRuntime:
             )
         )
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.action_ledger = ActionOutcomeLedger(self.directory / "action_ledger.json")
+        self.collection_set = CollectedRecordSet()
+        self.observed_urls: set[str] = set()
+        self.execution_contract: Dict[str, Any] = {}
+        self.halted_objects: set[str] = set()
         if context:
             self.configure_inputs(context)
+            if isinstance(context, dict):
+                if isinstance(context.get("execution_contract"), dict):
+                    self.execution_contract = dict(context["execution_contract"])
+                raw_recons = context.get("pending_reconciliations")
+                if isinstance(raw_recons, list) and raw_recons:
+                    self.action_ledger.upsert_many(raw_recons)
+                for obj in context.get("halted_objects") or []:
+                    if obj:
+                        self.halted_objects.add(str(obj))
+                prior_col = context.get("prior_collection_state")
+                if isinstance(prior_col, dict):
+                    self._load_prior_collection_state(prior_col)
 
     @property
     def inputs_dir(self) -> Path:
@@ -390,6 +444,21 @@ class ToolRuntime:
         if node is None or self.page is None:
             return None
         scope = self._frame_map(self.page).get(node.frame_id, self.page)
+        scoped_enabled = flag_enabled("ATLAS_SCOPED_LOCATORS_ENABLED", True)
+
+        if scoped_enabled and hasattr(scope, "evaluate_handle"):
+            obs_id = getattr(self.observation, "observation_id", "") if self.observation else ""
+            try:
+                js_handle = scope.evaluate_handle(
+                    "({obsId, elId}) => { const m = window.__atlasObsNodesByObs && window.__atlasObsNodesByObs.get(obsId); return (m && m.get(elId)) || null; }",
+                    {"obsId": str(obs_id or "default"), "elId": element_ref},
+                )
+                el_handle = js_handle.as_element() if js_handle is not None else None
+                if el_handle is not None and self._is_connected(el_handle):
+                    self.handles[element_ref] = el_handle
+                    return el_handle
+            except Exception:
+                pass
 
         try:
             direct = scope.query_selector(f'[data-browser-agent-ref="{element_ref}"]')
@@ -412,8 +481,19 @@ class ToolRuntime:
             "placeholder": attrs.get("placeholder") or getattr(node, "placeholder", "") or "",
             "text": (getattr(node, "text", "") or "").strip(),
             "label": (getattr(node, "label", "") or "").strip(),
+            "dialogScope": getattr(node, "dialog_scope", "") or "",
+            "recordIdentity": getattr(node, "record_identity", "") or "",
             "bbox": getattr(node, "bounding_box", None),
         }
+        if scoped_enabled and hasattr(scope, "evaluate_handle"):
+            try:
+                js_handle = scope.evaluate_handle(RE_RESOLVE_ELEMENT_JS, {**descriptor, "returnNode": True})
+                el_handle = js_handle.as_element() if js_handle is not None else None
+                if el_handle is not None and self._is_connected(el_handle):
+                    self.handles[element_ref] = el_handle
+                    return el_handle
+            except Exception:
+                pass
         try:
             matched = scope.evaluate(RE_RESOLVE_ELEMENT_JS, descriptor)
         except Exception:
@@ -456,8 +536,11 @@ class ToolRuntime:
         self.page = self.session.get_active_page()
 
         frame_map = self._frame_map(self.page)
+        eager_bind = not flag_enabled("ATLAS_SCOPED_LOCATORS_ENABLED", True)
         for element in observation.dom_elements:
             self.element_nodes[element.element_ref] = element
+            if not eager_bind:
+                continue
             scope = frame_map.get(element.frame_id, self.page)
             try:
                 handle = scope.query_selector(
@@ -468,6 +551,9 @@ class ToolRuntime:
             if handle:
                 self.handles[element.element_ref] = handle
 
+        obs_url = getattr(observation, "url", "") or ""
+        if obs_url:
+            self.record_observed_url(obs_url, source="navigation")
         tab_id = self.page_identity(self.page)
         observation.page_identity = tab_id
         observation.active_tab_id = tab_id
@@ -494,6 +580,24 @@ class ToolRuntime:
         if recovered is not None:
             return recovered
         raise ValueError("Element is no longer available. Observe again.")
+
+    def record_observed_url(self, url: Optional[str], *, source: str = "observed_link") -> str:
+        norm = self.collection_set.record_url(url, source=source)
+        if norm:
+            self.observed_urls.add(norm)
+        return norm
+
+    def _load_prior_collection_state(self, payload: Dict[str, Any]) -> None:
+        raw_records = payload.get("records")
+        if not isinstance(raw_records, list):
+            return
+        for rec in raw_records:
+            if isinstance(rec, dict) and rec.get("url") and rec.get("url_grounded"):
+                self.record_observed_url(
+                    str(rec["url"]),
+                    source=str(rec.get("url_source") or "prior_state"),
+                )
+        self.collection_set.upsert_records(raw_records, ground_urls=False)
 
     def remember_evidence(
         self,
@@ -815,6 +919,55 @@ class ToolRuntime:
                     )
         return entries[-30:]
 
+    def _apply_som_overlay(
+        self, raw_bytes: bytes, dimensions: Dict[str, Any]
+    ) -> tuple[bytes, int]:
+        if not flag_enabled("ATLAS_ENABLE_SOM", False) or not self.observation:
+            return raw_bytes, 0
+        elements = [
+            el
+            for el in (self.observation.dom_elements or [])
+            if getattr(el, "is_visible", True)
+            and getattr(el, "in_viewport", False)
+            and isinstance(getattr(el, "bounding_box", None), dict)
+            and el.bounding_box.get("width", 0) > 2
+            and el.bounding_box.get("height", 0) > 2
+        ][:40]
+        if not elements:
+            return raw_bytes, 0
+        try:
+            import io
+            from PIL import Image, ImageDraw
+
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            vw = max(float(dimensions.get("width") or im.width), 1.0)
+            vh = max(float(dimensions.get("height") or im.height), 1.0)
+            sx = im.width / vw
+            sy = im.height / vh
+            draw = ImageDraw.Draw(im)
+            count = 0
+            for el in elements:
+                bb = el.bounding_box
+                x1 = max(0, int(round(bb["x"] * sx)))
+                y1 = max(0, int(round(bb["y"] * sy)))
+                x2 = min(im.width - 1, int(round((bb["x"] + bb["width"]) * sx)))
+                y2 = min(im.height - 1, int(round((bb["y"] + bb["height"]) * sy)))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                draw.rectangle([x1, y1, x2, y2], outline=(220, 38, 38), width=2)
+                tag = f"[{el.element_ref}]"
+                tx = x1
+                ty = max(0, y1 - 14)
+                draw.rectangle([tx, ty, min(im.width - 1, tx + len(tag) * 7 + 4), ty + 14], fill=(220, 38, 38))
+                draw.text((tx + 2, ty + 1), tag, fill=(255, 255, 255))
+                count += 1
+            buf = io.BytesIO()
+            fmt = "JPEG" if raw_bytes.startswith(b"\xff\xd8\xff") else "PNG"
+            im.save(buf, format=fmt)
+            return buf.getvalue(), count
+        except Exception:
+            return raw_bytes, 0
+
     def capture(self) -> Dict[str, Any]:
         page = self.session.get_active_page()
         shot_id = "shot-" + uuid.uuid4().hex[:10]
@@ -850,6 +1003,10 @@ class ToolRuntime:
         if not isinstance(data, (bytes, bytearray)):
             raise RuntimeError("Browser screenshot did not return image bytes.")
         raw_bytes = bytes(data)
+        som_enabled = flag_enabled("ATLAS_ENABLE_SOM", False)
+        som_count = 0
+        if som_enabled:
+            raw_bytes, som_count = self._apply_som_overlay(raw_bytes, dimensions)
         is_jpeg = raw_bytes.startswith(b"\xff\xd8\xff")
         ext = "jpg" if is_jpeg else "png"
         mime = "image/jpeg" if is_jpeg else "image/png"
@@ -868,19 +1025,146 @@ class ToolRuntime:
                 "height": int(dimensions["height"]),
             },
             scroll={"x": int(dimensions["x"]), "y": int(dimensions["y"])},
+            som_enabled=som_enabled,
+            som_marks_count=som_count,
             captured_at=now,
             expires_at=now + timedelta(seconds=self.SCREENSHOT_TTL_SECONDS),
             artifact_path=str(path),
         )
+        data_url = f"data:{mime};base64," + base64.b64encode(raw_bytes).decode()
         self.screenshots[shot_id] = {
             "ref": shot_ref,
             "page": page,
             "page_id": page_id,
             "url": page.url,
             "dimensions": dimensions,
+            "crop_region": None,
+            "som_enabled": som_enabled,
+            "data_url": data_url,
             "expires_monotonic": time.monotonic() + self.SCREENSHOT_TTL_SECONDS,
         }
-        self.pending_image = f"data:{mime};base64," + base64.b64encode(raw_bytes).decode()
+        self.pending_image = data_url
+        self.pending_image_meta = {
+            "screenshot_id": shot_id,
+            "crop_region": None,
+            "som_enabled": som_enabled,
+            "som_marks_count": som_count,
+            "width": int(dimensions["width"]),
+            "height": int(dimensions["height"]),
+        }
+        self._register_artifact(path)
+        return shot_ref.model_dump(mode="json")
+
+    def crop(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        screenshot_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not flag_enabled("ATLAS_CROPPED_VISION_ENABLED", True):
+            raise ValueError("Cropped vision screenshots are disabled by configuration.")
+        if width <= 0 or height <= 0:
+            raise ValueError("Crop width and height must be positive integers.")
+        page = self.session.get_active_page()
+        parent_shot = None
+        if screenshot_id:
+            parent_shot, current = self.validate_screenshot(screenshot_id)
+            if parent_shot.get("crop_region"):
+                raise ValueError("Pass full-viewport screenshot_id or omit screenshot_id when cropping.")
+        else:
+            current = page.evaluate(
+                "({width:innerWidth,height:innerHeight,x:scrollX,y:scrollY})"
+            )
+        vp_w = int(current["width"])
+        vp_h = int(current["height"])
+        if x < 0 or y < 0 or x + width > vp_w or y + height > vp_h:
+            raise ValueError(
+                f"Crop region ({x}, {y}, {width}x{height}) exceeds viewport bounds ({vp_w}x{vp_h})."
+            )
+
+        crop_bytes: Optional[bytes] = None
+        if parent_shot is not None:
+            parent_path = Path(parent_shot["ref"].artifact_path)
+            if parent_path.is_file():
+                try:
+                    import io
+                    from PIL import Image
+
+                    im = Image.open(parent_path)
+                    sx = im.width / max(float(vp_w), 1.0)
+                    sy = im.height / max(float(vp_h), 1.0)
+                    box = (
+                        int(round(x * sx)),
+                        int(round(y * sy)),
+                        max(int(round(x * sx)) + 1, int(round((x + width) * sx))),
+                        max(int(round(y * sy)) + 1, int(round((y + height) * sy))),
+                    )
+                    cropped = im.crop(box)
+                    buf = io.BytesIO()
+                    cropped.save(buf, format="PNG")
+                    crop_bytes = buf.getvalue()
+                except Exception:
+                    crop_bytes = None
+
+        if crop_bytes is None:
+            try:
+                crop_bytes = bytes(
+                    page.screenshot(
+                        clip={"x": x, "y": y, "width": width, "height": height},
+                        type="png",
+                        scale="css",
+                        timeout=5000,
+                    )
+                )
+            except Exception:
+                full = self.capture()
+                return self.crop(x, y, width, height, screenshot_id=full["screenshot_id"])
+
+        shot_id = "shot-" + uuid.uuid4().hex[:10]
+        is_jpeg = crop_bytes.startswith(b"\xff\xd8\xff")
+        ext = "jpg" if is_jpeg else "png"
+        mime = "image/jpeg" if is_jpeg else "image/png"
+        self.screenshots_dir.mkdir(parents=True, exist_ok=True)
+        path = self._safe_path(self.screenshots_dir, f"{shot_id}.{ext}")
+        path.write_bytes(crop_bytes)
+
+        now = datetime.now(timezone.utc)
+        page_id = self.page_identity(page)
+        crop_region = {"x": int(x), "y": int(y), "width": int(width), "height": int(height)}
+        shot_ref = ScreenshotRef(
+            screenshot_id=shot_id,
+            page_id=page_id,
+            url=page.url,
+            viewport={"width": vp_w, "height": vp_h},
+            scroll={"x": int(current["x"]), "y": int(current["y"])},
+            crop_region=crop_region,
+            captured_at=now,
+            expires_at=now + timedelta(seconds=self.SCREENSHOT_TTL_SECONDS),
+            artifact_path=str(path),
+        )
+        data_url = f"data:{mime};base64," + base64.b64encode(crop_bytes).decode()
+        self.screenshots[shot_id] = {
+            "ref": shot_ref,
+            "page": page,
+            "page_id": page_id,
+            "url": page.url,
+            "dimensions": current,
+            "crop_region": crop_region,
+            "som_enabled": False,
+            "data_url": data_url,
+            "expires_monotonic": time.monotonic() + self.SCREENSHOT_TTL_SECONDS,
+        }
+        self.pending_image = data_url
+        self.pending_image_meta = {
+            "screenshot_id": shot_id,
+            "crop_region": crop_region,
+            "som_enabled": False,
+            "som_marks_count": 0,
+            "width": int(width),
+            "height": int(height),
+        }
         self._register_artifact(path)
         return shot_ref.model_dump(mode="json")
 
@@ -908,17 +1192,15 @@ class ToolRuntime:
             raise ValueError(
                 "Screenshot expired or viewport/scroll changed. Take another screenshot."
             )
+        crop = shot.get("crop_region")
+        bound_w = int(crop["width"]) if crop else int(current["width"])
+        bound_h = int(crop["height"]) if crop else int(current["height"])
         if x is not None or y is not None:
-            if (
-                x is None
-                or y is None
-                or not (0 <= x < current["width"] and 0 <= y < current["height"])
-            ):
-                width = current["width"]
-                height = current["height"]
+            if x is None or y is None or not (0 <= x < bound_w and 0 <= y < bound_h):
+                label = "cropped screenshot" if crop else "viewport"
                 raise ValueError(
-                    f"Coordinates ({x}, {y}) are outside the viewport ({width}x{height}). "
-                    f"Pass CSS pixels in x=0..{width - 1}, y=0..{height - 1}, "
+                    f"Coordinates ({x}, {y}) are outside the {label} ({bound_w}x{bound_h}). "
+                    f"Pass CSS pixels in x=0..{bound_w - 1}, y=0..{bound_h - 1}, "
                     "set normalized=true for 0..1000 coordinates, "
                     "or use element_ref+observation_id instead."
                 )
@@ -931,21 +1213,36 @@ class ToolRuntime:
         y: Optional[float],
         normalized: bool = False,
     ) -> tuple[int, int]:
-        """Validate a screenshot and resolve viewport or 0-1000 normalized coordinates to CSS pixels."""
+        """Validate a screenshot (or crop) and resolve coordinates to viewport CSS pixels."""
         if x is None or y is None:
             raise ValueError("Both x and y coordinates are required.")
         if not normalized:
-            _, _ = self.validate_screenshot(screenshot_id, x=x, y=y)
+            shot, current = self.validate_screenshot(screenshot_id, x=x, y=y)
+            crop = shot.get("crop_region")
+            if crop:
+                vp_w = max(int(current["width"]), 1)
+                vp_h = max(int(current["height"]), 1)
+                return (
+                    min(int(crop["x"]) + int(round(x)), vp_w - 1),
+                    min(int(crop["y"]) + int(round(y)), vp_h - 1),
+                )
             return int(round(x)), int(round(y))
-        _, current = self.validate_screenshot(screenshot_id)
+        shot, current = self.validate_screenshot(screenshot_id)
         if not (0 <= x <= 1000 and 0 <= y <= 1000):
             raise ValueError(
                 f"Normalized coordinates ({x}, {y}) must be between 0 and 1000."
             )
-        width = max(int(current["width"]), 1)
-        height = max(int(current["height"]), 1)
-        px = min(max(int(round(x * width / 1000.0)), 0), width - 1)
-        py = min(max(int(round(y * height / 1000.0)), 0), height - 1)
+        crop = shot.get("crop_region")
+        vp_w = max(int(current["width"]), 1)
+        vp_h = max(int(current["height"]), 1)
+        if crop:
+            cw = max(int(crop["width"]), 1)
+            ch = max(int(crop["height"]), 1)
+            lx = min(max(int(round(x * cw / 1000.0)), 0), cw - 1)
+            ly = min(max(int(round(y * ch / 1000.0)), 0), ch - 1)
+            return min(int(crop["x"]) + lx, vp_w - 1), min(int(crop["y"]) + ly, vp_h - 1)
+        px = min(max(int(round(x * vp_w / 1000.0)), 0), vp_w - 1)
+        py = min(max(int(round(y * vp_h / 1000.0)), 0), vp_h - 1)
         return px, py
 
     def host(self) -> str:

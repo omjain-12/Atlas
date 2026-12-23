@@ -2,12 +2,15 @@ import hashlib
 import os
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+import uuid
 
 from loguru import logger
 
+from capabilities.runtime_flags import flag_enabled
+
 from .accessibility import fetch_accessibility_tree
 from .adapters import AdapterRegistry
-from .classifier import classify_page
+from .classifier import classify_page, classify_surface_regions
 from .models import (
     BrowserObservation,
     EditorSignal,
@@ -22,9 +25,26 @@ from .session import BrowserSessionManager
 
 
 BUILD_DOM_TREE_JS = """
-({margin, maxElements, maxTextChars, maxHeadings, includeOffscreenImportant, frameId, refOffset}) => {
-    const previousRefs = document.querySelectorAll('[data-browser-agent-ref]');
-    previousRefs.forEach(element => element.removeAttribute('data-browser-agent-ref'));
+({margin, maxElements, maxTextChars, maxHeadings, includeOffscreenImportant, frameId, refOffset, mutateDomRefs, scopeToActiveDialog, observationId}) => {
+    const shouldMutateRefs = mutateDomRefs !== false;
+    const obsKey = String(observationId || 'default');
+    if (!window.__atlasObsNodesByObs) {
+        window.__atlasObsNodesByObs = new Map();
+    }
+    if (refOffset === 0) {
+        window.__atlasObsNodesByObs.set(obsKey, new Map());
+        if (window.__atlasObsNodesByObs.size > 6) {
+            const oldest = window.__atlasObsNodesByObs.keys().next().value;
+            window.__atlasObsNodesByObs.delete(oldest);
+        }
+    } else if (!window.__atlasObsNodesByObs.has(obsKey)) {
+        window.__atlasObsNodesByObs.set(obsKey, new Map());
+    }
+    const obsNodeMap = window.__atlasObsNodesByObs.get(obsKey);
+    if (shouldMutateRefs) {
+        const previousRefs = document.querySelectorAll('[data-browser-agent-ref]');
+        previousRefs.forEach(element => element.removeAttribute('data-browser-agent-ref'));
+    }
 
     const candidates = [];
     const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
@@ -38,10 +58,46 @@ BUILD_DOM_TREE_JS = """
     const viewportHeight = window.innerHeight || 0;
 
     function visible(element) {
+        if (element.closest && element.closest('[aria-hidden="true"]')) return false;
         const rect = element.getBoundingClientRect();
         const style = window.getComputedStyle(element);
         return rect.width > 0 && rect.height > 0 &&
-            style.visibility !== 'hidden' && style.display !== 'none';
+            style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+    }
+
+    const dialogCandidates = Array.from(document.querySelectorAll(
+        '[role="dialog"][aria-modal="true"], dialog[open], [role="alertdialog"], .ReactModal__Overlay, .ReactModalPortal [class*="modal" i]'
+    )).filter(d => visible(d));
+    const activeDialogEl = dialogCandidates.length ? dialogCandidates[dialogCandidates.length - 1] : null;
+    let activeDialog = null;
+    if (activeDialogEl) {
+        const dHeading = activeDialogEl.querySelector('h1, h2, h3, [role="heading"]');
+        const dLabel = (activeDialogEl.getAttribute('aria-label') || (dHeading ? dHeading.innerText : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+        const dText = (activeDialogEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 180);
+        activeDialog = {
+            role: activeDialogEl.getAttribute('role') || activeDialogEl.tagName.toLowerCase(),
+            label: dLabel,
+            purpose: dLabel || dText
+        };
+    }
+
+    function getDialogScope(element) {
+        const d = element.closest('[role="dialog"], dialog, [role="alertdialog"], [aria-modal="true"]');
+        if (!d) return '';
+        const h = d.querySelector('h1, h2, h3, [role="heading"]');
+        return (d.getAttribute('aria-label') || (h ? h.innerText : '') || d.getAttribute('role') || 'dialog').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    }
+
+    function getRecordIdentity(element) {
+        const rec = element.closest('[data-id], [data-key], [data-row-id], [data-record-id], [data-asin], [data-job-id], [data-item-id], tr, [role="row"], [role="listitem"], article, [role="article"]');
+        if (!rec) return '';
+        for (const attr of ['data-id', 'data-key', 'data-row-id', 'data-record-id', 'data-asin', 'data-job-id', 'data-item-id', 'id']) {
+            const val = rec.getAttribute(attr);
+            if (val) return `${attr}:${val.slice(0, 60)}`;
+        }
+        const h = rec.querySelector('h1, h2, h3, h4, a[href], td, [role="gridcell"]');
+        const txt = ((h ? h.innerText : rec.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+        return txt ? `text:${txt}` : '';
     }
 
     function isEditable(element) {
@@ -162,14 +218,24 @@ BUILD_DOM_TREE_JS = """
     }
 
     if (document.body) walk(document.body, null);
-    candidates.sort((a, b) => b.priority - a.priority);
-    const selected = candidates.slice(0, maxElements);
+    let pool = candidates;
+    if (scopeToActiveDialog && activeDialogEl) {
+        const dialogScoped = candidates.filter(c => activeDialogEl.contains(c.node));
+        if (dialogScoped.length > 0) {
+            pool = dialogScoped;
+        }
+    }
+    pool.sort((a, b) => b.priority - a.priority);
+    const selected = pool.slice(0, maxElements);
 
     const elements = selected.map((candidate, index) => {
         const element = candidate.node;
         const rect = candidate.rect;
         const refId = refOffset + index;
-        element.setAttribute('data-browser-agent-ref', refId);
+        obsNodeMap.set(refId, element);
+        if (shouldMutateRefs) {
+            element.setAttribute('data-browser-agent-ref', refId);
+        }
         const typeAttr = (element.getAttribute('type') || '').toLowerCase();
         const isPassword = typeAttr === 'password';
         const ariaLabel = element.getAttribute('aria-label') || '';
@@ -179,6 +245,9 @@ BUILD_DOM_TREE_JS = """
         const rawText = isPassword ? '' : (element.innerText || element.value || '');
         const text = rawText.trim().slice(0, 500);
         const label = (ariaLabel || placeholder || text || element.getAttribute('name') || '').slice(0, 200);
+        const dialogScope = getDialogScope(element);
+        const recordIdentity = getRecordIdentity(element);
+        const inActiveDialog = Boolean(activeDialogEl && activeDialogEl.contains(element));
         return {
             element_ref: refId,
             tag_name: element.tagName.toLowerCase(),
@@ -190,6 +259,9 @@ BUILD_DOM_TREE_JS = """
             href: href.slice(0, 500),
             is_editable: isEditable(element),
             frame_id: frameId,
+            dialog_scope: dialogScope,
+            record_identity: recordIdentity,
+            in_active_dialog: inActiveDialog,
             attributes: {
                 href,
                 type: typeAttr,
@@ -289,10 +361,7 @@ BUILD_DOM_TREE_JS = """
         Boolean(document.querySelector('svg, img, video')) ||
         (bodyRect.width > 0 && bodyRect.height > 0 && Boolean((document.body?.innerText || '').trim()));
 
-    const modalEl = document.querySelector(
-        '[role="dialog"][aria-modal="true"], .ReactModal__Overlay, .ReactModalPortal [class*="modal" i]'
-    );
-    const hasBlockingOverlay = Boolean(modalEl && visible(modalEl));
+    const hasBlockingOverlay = Boolean(activeDialogEl);
 
     return {
         elements,
@@ -300,11 +369,12 @@ BUILD_DOM_TREE_JS = """
         headings,
         viewport: {width: viewportWidth, height: viewportHeight},
         scroll: {x: Math.round(window.scrollX), y: Math.round(window.scrollY)},
-        total_interactive_elements: candidates.length,
+        total_interactive_elements: pool.length,
         included_interactive_elements: elements.length,
-        observation_truncated: candidates.length > elements.length,
+        observation_truncated: pool.length > elements.length,
         ready_state: document.readyState,
         has_blocking_overlay: hasBlockingOverlay,
+        active_dialog: activeDialog,
         editor_signals: {
             canvas_count: canvases.length,
             large_canvas_count: largeCanvases.length,
@@ -482,9 +552,11 @@ class BrowserObservationManager:
         self._screenshots_enabled = os.environ.get("ATLAS_AGENT_SCREENSHOTS", "0") == "1"
         self._last_url: Optional[str] = None
 
-    def _wait_for_dom_settle(self, page: Any) -> None:
+    def _wait_for_dom_settle(self, page: Any, after_mutation: bool = False) -> None:
         current_url = getattr(page, "url", None)
-        if not current_url or current_url == self._last_url:
+        if not current_url:
+            return
+        if not after_mutation and current_url == self._last_url:
             return
         if str(current_url).startswith(("about:", "chrome:")):
             return
@@ -493,9 +565,9 @@ class BrowserObservationManager:
         except Exception:
             pass
 
-    def observe(self, include_accessibility: bool = False) -> BrowserObservation:
+    def observe(self, include_accessibility: bool = False, after_mutation: bool = False) -> BrowserObservation:
         page = self.session.get_active_page()
-        self._wait_for_dom_settle(page)
+        self._wait_for_dom_settle(page, after_mutation=after_mutation)
         self._last_url = getattr(page, "url", None)
         pages = self.session.get_pages()
         tabs = []
@@ -516,6 +588,8 @@ class BrowserObservationManager:
         if hasattr(self.session, "get_page_errors"):
             browser_errors.extend(self.session.get_page_errors(page)[-10:])
 
+        scoped_locators = flag_enabled("ATLAS_SCOPED_LOCATORS_ENABLED", True)
+        obs_uuid = str(uuid.uuid4())
         try:
             viewport_size = page.viewport_size or {"width": 1280, "height": 900}
             payload = (
@@ -529,6 +603,9 @@ class BrowserObservationManager:
                         "includeOffscreenImportant": self.config.include_offscreen_important,
                         "frameId": "main",
                         "refOffset": 0,
+                        "mutateDomRefs": not scoped_locators,
+                        "scopeToActiveDialog": scoped_locators,
+                        "observationId": obs_uuid,
                     },
                 )
                 or {}
@@ -571,6 +648,9 @@ class BrowserObservationManager:
                                 "includeOffscreenImportant": True,
                                 "frameId": frame_id,
                                 "refOffset": len(elements),
+                                "mutateDomRefs": not scoped_locators,
+                                "scopeToActiveDialog": scoped_locators,
+                                "observationId": obs_uuid,
                             },
                         ) or {}
                         frame_els = [ElementNode(**item) for item in frame_payload.get("elements", [])]
@@ -631,6 +711,12 @@ class BrowserObservationManager:
             viewport_size=viewport,
             accessibility_nodes=accessibility_nodes,
         )
+        has_blocking_overlay = bool(payload.get("has_blocking_overlay", False))
+        surface_regions = classify_surface_regions(
+            editor_signals=editor_signals,
+            dom_elements=elements,
+            has_blocking_overlay=has_blocking_overlay,
+        )
 
         ready_state = payload.get("ready_state", "complete")
         obs_confidence = 0.95
@@ -664,6 +750,7 @@ class BrowserObservationManager:
         )
 
         return BrowserObservation(
+            observation_id=obs_uuid,
             url=page.url,
             title=title,
             tabs=tabs,
@@ -688,5 +775,7 @@ class BrowserObservationManager:
             accessibility_summary=ax_summary,
             accessibility_nodes=accessibility_nodes,
             accessibility_truncated=ax_truncated,
-            has_blocking_overlay=bool(payload.get("has_blocking_overlay", False)),
+            has_blocking_overlay=has_blocking_overlay,
+            active_dialog=payload.get("active_dialog") if isinstance(payload.get("active_dialog"), dict) else None,
+            surface_regions=surface_regions,
         )

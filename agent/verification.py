@@ -2,6 +2,8 @@ from pathlib import Path
 from typing import Any, Dict, List
 import zipfile
 
+from capabilities.runtime_flags import flag_enabled
+
 from .agent_state import AgentState, AgentStatus, TaskStepStatus
 from .artifact_evidence import file_evidence, get_run_storage, referenced_paths
 from .data_contract import compact_browser_contract, semantic_contract_errors
@@ -22,6 +24,7 @@ class MainVerifier:
             state.errors.append("Cannot verify completion: execution plan is empty.")
             return
 
+        proportional = flag_enabled("ATLAS_PROPORTIONAL_VERIFY_ENABLED", True)
         step_summaries: List[Dict[str, Any]] = []
         for step in state.plan:
             entry: Dict[str, Any] = {
@@ -29,21 +32,36 @@ class MainVerifier:
                 "agent_type": step.agent_type.value,
                 "description": step.description,
                 "status": step.status.value,
-                "answer": step.answer[:4000],
-                "result_summary": step.result_summary[:2000],
+                "answer": step.answer[:1600] if proportional else step.answer[:4000],
+                "result_summary": step.result_summary[:800] if proportional else step.result_summary[:2000],
                 "artifacts": step.produced_artifacts,
             }
             if step.worker_report:
-                entry["evidence"] = step.worker_report.evidence[:8]
+                entry["evidence"] = step.worker_report.evidence[: (4 if proportional else 8)]
+                meta = getattr(step.worker_report, "metadata", None) or {}
+                if proportional and isinstance(meta, dict):
+                    if meta.get("coverage_summary"):
+                        entry["coverage_summary"] = meta["coverage_summary"]
+                    if isinstance(meta.get("action_outcomes"), list) and meta["action_outcomes"]:
+                        entry["action_outcomes_count"] = len(meta["action_outcomes"])
                 if step.worker_report.deliverable_contents:
+                    limit = 2500 if proportional else 4000
                     entry["deliverables_preview"] = {
-                        k: compact_browser_contract(v) if k == "browser_result.json" else v[:4000]
+                        k: compact_browser_contract(v, max_chars=limit) if k == "browser_result.json" else v[:limit]
                         for k, v in step.worker_report.deliverable_contents.items()
                     }
             step_summaries.append(entry)
 
         verified_files = MainVerifier._verify_files_on_disk(state)
         contract_errors = semantic_contract_errors(state)
+        if proportional:
+            for alias, info in verified_files.items():
+                if not isinstance(info, dict):
+                    continue
+                if info.get("mojibake_detected"):
+                    contract_errors.append(f"Encoding mojibake detected in artifact '{alias}'.")
+                for ferr in info.get("formula_errors") or []:
+                    contract_errors.append(f"Spreadsheet formula error in '{alias}': {ferr}")
         verified_files["__semantic_contract__"] = {
             "valid_format": not contract_errors,
             "errors": contract_errors,

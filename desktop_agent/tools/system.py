@@ -105,18 +105,26 @@ class SystemTools:
         """Run a PowerShell command and return stdout, stderr, exit code, and status."""
         try:
             cancel_event = get_cancel_event()
+            utf8_prefix = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$PSDefaultParameterValues['*:Encoding'] = 'utf8'; "
+                "$ErrorActionPreference = 'Stop'; "
+            )
             cmd = [
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "$ErrorActionPreference = 'Stop'; " + command,
+                utf8_prefix + command,
             ]
             if cancel_event is None:
                 result = subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=30,
                 )
                 stdout_text = result.stdout
@@ -140,6 +148,8 @@ class SystemTools:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 deadline = time.monotonic() + 30.0
                 while True:

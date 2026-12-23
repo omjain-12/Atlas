@@ -1,4 +1,4 @@
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 from .models import (
     AccessibilityNode,
@@ -122,3 +122,21 @@ def classify_page(
         return PageCapability.VISUAL_ONLY, 0.7, ["visible_surface_without_semantic_dom"]
 
     return PageCapability.UNKNOWN, 0.3, ["insufficient_signals"]
+
+
+def classify_surface_regions(
+    editor_signals: EditorSignal,
+    dom_elements: List[ElementNode],
+    has_blocking_overlay: bool = False,
+) -> Dict[str, str]:
+    """Identify distinct DOM/visual interaction regions on mixed-surface pages."""
+    regions: Dict[str, str] = {}
+    if dom_elements:
+        regions["controls"] = "dom"
+    if editor_signals.large_canvas_count > 0:
+        regions["workspace"] = "canvas"
+        if dom_elements:
+            regions["toolbar"] = "dom"
+    if has_blocking_overlay or any(el.in_active_dialog for el in dom_elements):
+        regions["active_dialog"] = "dom"
+    return regions

@@ -99,6 +99,26 @@ class WorkerReport(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+class StepBudget(BaseModel):
+    max_wall_seconds: float = 120.0
+    max_model_calls: int = 30
+    max_recovery_attempts: int = 2
+
+
+class ExecutionContract(BaseModel):
+    objective: str
+    required_fields: List[str] = Field(default_factory=list)
+    optional_fields: List[str] = Field(default_factory=list)
+    target_scope: Dict[str, Any] = Field(default_factory=dict)
+    permitted_changes: List[str] = Field(default_factory=list)
+    mutating_operations: List[str] = Field(default_factory=list)
+    completion_condition: str = ""
+    verification_rule: str = ""
+    budget: StepBudget = Field(default_factory=StepBudget)
+    partial_result_policy: str = "preserve_valid"
+    missing_essential_details: List[str] = Field(default_factory=list)
+
+
 class TaskStep(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4())[:8])
     description: str
@@ -121,6 +141,7 @@ class TaskStep(BaseModel):
     worker_report: Optional[WorkerReport] = None
     trace_path: Optional[str] = None
     operation_key: str = ""
+    contract: Optional[ExecutionContract] = None
     plan_generation: int = 0
     attempt_id: int = 0
     attempt_dir: Optional[str] = None
@@ -198,11 +219,14 @@ class AgentState(BaseModel):
 
     gui_locked_by: Optional[str] = None
     browser_locked_by: Optional[str] = None
+    active_browser_readers: List[str] = Field(default_factory=list)
     desktop_locked_by: Optional[str] = None
 
     replan_count: int = 0
     plan_generation: int = 0
     retry_ledger: Dict[str, int] = Field(default_factory=dict)
+    action_outcomes: List[Dict[str, Any]] = Field(default_factory=list)
+    recovery_state: Dict[str, Any] = Field(default_factory=dict)
     obsolete_reports: List[Dict[str, Any]] = Field(default_factory=list)
     max_replans: int = 3
     max_time_seconds: int = 900

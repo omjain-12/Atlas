@@ -1,5 +1,8 @@
+import time
 from typing import Literal
 from urllib.parse import quote_plus, urlparse
+
+from capabilities.runtime_flags import flag_enabled
 
 from ..models import InteractionMethod, VerificationLevel
 from .base import action
@@ -19,6 +22,7 @@ class CoreTools:
         if urlparse(url).scheme not in {"http", "https"}:
             raise ValueError("Navigation requires an HTTP(S) URL.")
         page = self.runtime.session.navigate(url, new_tab)
+        self.runtime.record_observed_url(page.url, source="navigation")
         evidence = self.runtime.remember_evidence(
             "navigation",
             {"url": page.url, "title": page.title()},
@@ -76,20 +80,63 @@ class CoreTools:
     def wait_for(
         self,
         condition: Literal[
-            "text", "selector", "url", "ready", "network_idle", "editor_ready"
+            "text",
+            "selector",
+            "url",
+            "ready",
+            "network_idle",
+            "editor_ready",
+            "record_present",
+            "download_completed",
+            "saved_state",
         ],
         value: str = "",
         timeout_ms: int = 10000,
     ):
-        """Wait for text, selector, URL, document readiness, network idle, or editor stability."""
+        """Wait for visible text, selector, URL, readiness, record, download, or saved state."""
         timeout_ms = min(max(timeout_ms, 100), 15000)
         page = self.runtime.session.get_active_page()
+        visible_first = flag_enabled("ATLAS_SCOPED_LOCATORS_ENABLED", True)
         if condition == "selector":
-            page.locator(value).first.wait_for(state="visible", timeout=timeout_ms)
+            loc = page.locator(value)
+            target = loc.locator("visible=true").first if (visible_first and hasattr(loc, "locator")) else loc.first
+            target.wait_for(state="visible", timeout=timeout_ms)
         elif condition == "text":
-            page.get_by_text(value, exact=False).first.wait_for(
-                state="visible", timeout=timeout_ms
-            )
+            loc = page.get_by_text(value, exact=False)
+            target = loc.locator("visible=true").first if (visible_first and hasattr(loc, "locator")) else loc.first
+            target.wait_for(state="visible", timeout=timeout_ms)
+        elif condition == "record_present":
+            if not value.strip():
+                raise ValueError("wait_for(condition='record_present') requires a text or selector value.")
+            loc = page.get_by_text(value, exact=False)
+            target = loc.locator("visible=true").first if hasattr(loc, "locator") else loc.first
+            target.wait_for(state="visible", timeout=timeout_ms)
+        elif condition == "download_completed":
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            while True:
+                get_records = getattr(self.runtime.session, "get_download_records", None)
+                records = get_records() if callable(get_records) else []
+                done = [
+                    r for r in (records or [])
+                    if isinstance(r, dict)
+                    and r.get("completed") is not False
+                    and (not value or value in str(r.get("suggested_filename") or r.get("path") or ""))
+                ]
+                if done:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out after {timeout_ms}ms waiting for download completion.")
+                time.sleep(0.15)
+        elif condition == "saved_state":
+            if value.strip():
+                loc = page.get_by_text(value, exact=False)
+                target = loc.locator("visible=true").first if hasattr(loc, "locator") else loc.first
+                target.wait_for(state="visible", timeout=timeout_ms)
+            else:
+                page.wait_for_function(
+                    """() => /\\b(saved|all changes saved|draft saved|updated)\\b/i.test(document.body?.innerText || '')""",
+                    timeout=timeout_ms,
+                )
         elif condition == "url":
             page.wait_for_url(lambda url: value in url, timeout=timeout_ms)
         elif condition == "network_idle":

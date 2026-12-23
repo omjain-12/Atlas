@@ -23,6 +23,7 @@ def _google_doc_id(url: str, segment: str) -> Optional[str]:
 class GoogleDocsAdapter(EditorAdapter):
     name = "google_docs"
     app_type = "Google Docs"
+    site_specific = True
     capabilities = (PageCapability.RICH_DOCUMENT_EDITOR,)
 
     def matches(self, page: Any, signals: Optional[EditorSignal] = None) -> bool:
@@ -72,20 +73,32 @@ class GoogleDocsAdapter(EditorAdapter):
 
     def read_content(self, page: Any, scope: str = "main") -> Dict[str, Any]:
         doc_id = _google_doc_id(getattr(page, "url", ""), "document")
-        if not doc_id:
-            raise ValueError("No Google Docs document ID in URL.")
-        response = page.context.request.get(
-            f"https://docs.google.com/document/d/{doc_id}/export?format=txt",
-            timeout=15000,
+        if doc_id:
+            try:
+                response = page.context.request.get(
+                    f"https://docs.google.com/document/d/{doc_id}/export?format=txt",
+                    timeout=15000,
+                )
+                if response.ok and "text/html" not in response.headers.get("content-type", ""):
+                    return {
+                        "text": response.text(),
+                        "headings": [],
+                        "source": "document_text_export",
+                    }
+            except Exception:
+                pass
+        fallback = _safe_eval(
+            page,
+            """() => {
+                const nodes = document.querySelectorAll('[role="textbox"], [contenteditable="true"], .kix-paragraphrenderer');
+                return Array.from(nodes).map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean).join('\\n');
+            }""",
+            "",
         )
-        if not response.ok or "text/html" in response.headers.get("content-type", ""):
-            raise RuntimeError(
-                "Document text export unavailable; cannot verify its contents."
-            )
         return {
-            "text": response.text(),
+            "text": str(fallback or ""),
             "headings": [],
-            "source": "document_text_export",
+            "source": "document_dom_fallback",
         }
 
     def verify_change(
@@ -117,6 +130,7 @@ class GoogleDocsAdapter(EditorAdapter):
 class GoogleSheetsAdapter(EditorAdapter):
     name = "google_sheets"
     app_type = "Google Sheets"
+    site_specific = True
     capabilities = (PageCapability.VIRTUALIZED_APPLICATION, PageCapability.RICH_DOCUMENT_EDITOR)
 
     def matches(self, page: Any, signals: Optional[EditorSignal] = None) -> bool:
@@ -192,6 +206,7 @@ class GoogleSheetsAdapter(EditorAdapter):
 class GoogleSlidesAdapter(EditorAdapter):
     name = "google_slides"
     app_type = "Google Slides"
+    site_specific = True
     capabilities = (PageCapability.RICH_DOCUMENT_EDITOR, PageCapability.CANVAS_APPLICATION)
 
     def matches(self, page: Any, signals: Optional[EditorSignal] = None) -> bool:

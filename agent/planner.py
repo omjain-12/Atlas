@@ -1,10 +1,15 @@
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+from capabilities.runtime_flags import flag_enabled
 
 from .agent_state import (
     AgentState,
     AgentType,
+    ExecutionContract,
     HumanInterventionKind,
     HumanInterventionRequest,
+    StepBudget,
     TaskStep,
     TaskStepStatus,
 )
@@ -19,9 +24,126 @@ _TERMINAL_STEP_STATUSES = {
     TaskStepStatus.CANCELLED,
     TaskStepStatus.BLOCKED,
 }
+_MUTATION_RE = re.compile(
+    r"\b(create|save|edit|update|upload|insert|submit|send|draft|delete|move|write|export|schedule|book)\b",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+_TIMEZONE_RE = re.compile(r"\b([A-Z][a-z]+/[A-Za-z_]+|UTC(?:[+-]\d+)?)\b")
 
 
 class MainPlanner:
+
+    @staticmethod
+    def _build_step_contract(
+        step: TaskStep,
+        state: AgentState,
+        raw_step: Optional[Dict[str, Any]] = None,
+    ) -> ExecutionContract:
+        raw = raw_step or {}
+        combined = " ".join(
+            [
+                step.description,
+                step.expected_outcome,
+                *step.instructions,
+                *step.constraints,
+            ]
+        )
+        all_text = " ".join([state.task.objective, *state.task.requirements, *state.task.constraints, combined])
+        urls = list(dict.fromkeys(_URL_RE.findall(combined) or _URL_RE.findall(all_text)))
+        tz_matches = _TIMEZONE_RE.findall(all_text)
+        target_scope: Dict[str, Any] = dict(raw.get("target_scope") or {})
+        if urls and "url" not in target_scope:
+            target_scope["url"] = urls[0]
+        if tz_matches and "timezone" not in target_scope:
+            target_scope["timezone"] = tz_matches[0]
+        if re.search(r"\b(calendar|event|recurrence|occurrence)\b", all_text, re.IGNORECASE):
+            target_scope.setdefault("domain", "calendar")
+            if re.search(r"\b(weekly|daily|monthly|recurrence)\b", all_text, re.IGNORECASE):
+                target_scope.setdefault("recurrence_required", True)
+
+        mutating_ops = [str(m) for m in (raw.get("mutating_operations") or []) if m]
+        if not mutating_ops:
+            mutating_ops = sorted({m.lower() for m in _MUTATION_RE.findall(step.description)})
+        if step.agent_type == AgentType.MAIN:
+            mutating_ops = []
+
+        permitted = [str(p) for p in (raw.get("permitted_changes") or []) if p]
+        if not permitted:
+            permitted = [
+                c.strip()
+                for c in (*state.task.constraints, *step.constraints)
+                if isinstance(c, str) and c.strip()
+            ][:8]
+
+        required_fields = [str(f) for f in (raw.get("required_fields") or []) if f]
+        optional_fields = [str(f) for f in (raw.get("optional_fields") or []) if f]
+        if not required_fields:
+            col_match = re.search(
+                r"\bwith\s+([A-Z][A-Za-z0-9_]*(?:\s*,\s*[A-Z][A-Za-z0-9_]*){1,10})\b",
+                all_text,
+            )
+            if col_match:
+                required_fields = [part.strip() for part in col_match.group(1).split(",") if part.strip()]
+
+        is_heavy = bool(
+            re.search(r"\b(compare|collect|extract|import|calendar|workbook|spreadsheet|report|pack)\b", combined, re.IGNORECASE)
+        )
+        rem_budget = max(30.0, float(state.max_time_seconds) - state.active_elapsed_seconds())
+        default_wall = min(rem_budget, 300.0 if is_heavy else 120.0)
+        budget = StepBudget(
+            max_wall_seconds=float((raw.get("budget") or {}).get("max_wall_seconds") or default_wall),
+            max_model_calls=int((raw.get("budget") or {}).get("max_model_calls") or (40 if is_heavy else 25)),
+            max_recovery_attempts=int((raw.get("budget") or {}).get("max_recovery_attempts") or step.max_retries),
+        )
+        missing_details = [str(x) for x in (raw.get("missing_essential_details") or []) if x]
+        return ExecutionContract(
+            objective=step.description,
+            required_fields=required_fields,
+            optional_fields=optional_fields,
+            target_scope=target_scope,
+            permitted_changes=permitted,
+            mutating_operations=mutating_ops,
+            completion_condition=step.expected_outcome or step.description,
+            verification_rule=str(raw.get("verification_rule") or step.expected_outcome or "Verify observed evidence and constraints"),
+            budget=budget,
+            partial_result_policy=str(raw.get("partial_result_policy") or "preserve_valid"),
+            missing_essential_details=missing_details,
+        )
+
+    @staticmethod
+    def _attach_contracts(
+        steps: List[TaskStep],
+        state: AgentState,
+        raw_steps: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        if not flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True):
+            return
+        raw_by_idx = raw_steps or []
+        for idx, step in enumerate(steps):
+            raw = raw_by_idx[idx] if idx < len(raw_by_idx) and isinstance(raw_by_idx[idx], dict) else None
+            if step.contract is None:
+                step.contract = MainPlanner._build_step_contract(step, state, raw)
+
+    @staticmethod
+    def _inherit_operation_keys(new_steps: List[TaskStep], prior_steps: List[TaskStep]) -> None:
+        """Preserve retry accounting when a replan replaces an uncompleted step on the same target."""
+        prior_candidates = [
+            s for s in prior_steps
+            if s.status in {TaskStepStatus.FAILED, TaskStepStatus.BLOCKED, TaskStepStatus.PENDING}
+        ]
+        for step in new_steps:
+            norm_desc = " ".join(step.description.casefold().split())
+            step_urls = set(_URL_RE.findall(step.description))
+            for prev in prior_candidates:
+                if prev.agent_type != step.agent_type:
+                    continue
+                prev_desc = " ".join(prev.description.casefold().split())
+                prev_urls = set(_URL_RE.findall(prev.description))
+                if norm_desc == prev_desc or (step_urls and step_urls == prev_urls):
+                    if prev.operation_key:
+                        step.operation_key = prev.operation_key
+                    break
 
     @staticmethod
     def create_plan(state: AgentState) -> List[TaskStep]:
@@ -60,6 +182,24 @@ class MainPlanner:
             state.errors.append(error)
             record_event("PLANNING", "plan_rejected", errors=list(dict.fromkeys(validation_errors)))
             return []
+        MainPlanner._attach_contracts(steps, state, response.data.get("steps"))
+        missing_step = next(
+            (s for s in steps if s.contract and s.contract.mutating_operations and s.contract.missing_essential_details),
+            None,
+        )
+        if missing_step is not None and missing_step.contract is not None:
+            details = ", ".join(missing_step.contract.missing_essential_details)
+            question = f"Before performing '{missing_step.description}', please provide the missing details: {details}."
+            state.pending_human_request = HumanInterventionRequest(
+                source_agent=AgentType.MAIN,
+                kind=HumanInterventionKind.INPUT_REQUIRED,
+                reason="Missing essential parameters before consequential write.",
+                prompt=question,
+                options=["Provide Input", "Cancel"],
+            )
+            state.human_intervention_reason = question
+            record_event("PLANNING", "clarification_requested", question=question)
+            return []
         record_event("PLANNING", "plan_created", steps=steps)
         return steps
 
@@ -92,6 +232,7 @@ class MainPlanner:
         if validation_errors:
             record_event("PLANNING", "continuation_rejected", errors=list(dict.fromkeys(validation_errors)))
             return []
+        MainPlanner._attach_contracts(new_steps, state, response.data.get("steps"))
         record_event("PLANNING", "continuation_planned", new_steps=new_steps)
         return preserved + new_steps
 
@@ -130,6 +271,8 @@ class MainPlanner:
             return None
         if not new_steps:
             return None
+        MainPlanner._inherit_operation_keys(new_steps, state.plan)
+        MainPlanner._attach_contracts(new_steps, state, response.data.get("steps"))
         record_event("PLANNING", "replanned", reason=reason, new_steps=new_steps)
         return preserved + new_steps
 

@@ -4,9 +4,13 @@ import contextvars
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Dict, Optional
 
+from capabilities.action_ledger import ActionOutcomeLedger, ActionOutcomeStatus
+from capabilities.budget import bind_budget, compute_reserved_tail, extend_active_deadline
 from capabilities.cancellation import RunCancelledError, is_cancelled
+from capabilities.runtime_flags import flag_enabled, int_flag
 
 from .agent_state import (
     AgentState,
@@ -26,6 +30,7 @@ from .data_contract import validate_downstream_records
 from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
+from .run_storage import ExecutionStatus, RunStorage
 from .task_interpreter import TaskInterpreter
 from .tracer import ensure_session_run_dir, record_event, trace_session, worker_step_context
 from .verification import MainVerifier
@@ -54,7 +59,16 @@ class MainExecutionController:
 
         use_own_trace = state.trace_path is None
         cm = trace_session(state.session_id, run_dir=run_dir) if use_own_trace else nullcontext(None)
-        with cm as recorder:
+        remaining_active = max(1.0, float(state.max_time_seconds) - state.active_elapsed_seconds())
+        reserved_tail = (
+            compute_reserved_tail(float(state.max_time_seconds))
+            if flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True)
+            else 0.0
+        )
+        with cm as recorder, bind_budget(
+            time.monotonic() + remaining_active,
+            reserved_tail_seconds=reserved_tail,
+        ):
             if recorder is not None and recorder.path is not None:
                 state.trace_path = str(recorder.path)
             authorize_objective_sources(state)
@@ -210,7 +224,17 @@ class MainExecutionController:
                             state, in_flight
                         )
                         remaining_time = effective_max_time - state.active_elapsed_seconds()
-                        min_step_margin = 5 if effective_max_time > float(state.max_time_seconds) else 20
+                        tail_reserve = (
+                            compute_reserved_tail(float(state.max_time_seconds))
+                            if flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True)
+                            else 0.0
+                        )
+                        if effective_max_time > float(state.max_time_seconds):
+                            min_step_margin = 5.0
+                        elif float(state.max_time_seconds) <= 30.0:
+                            min_step_margin = min(5.0, float(state.max_time_seconds) * 0.25)
+                        else:
+                            min_step_margin = max(20.0, tail_reserve)
                         if remaining_time < min_step_margin:
                             remaining = MainExecutionController._drain_futures(
                                 in_flight, state, state_lock, timeout=0.5
@@ -497,17 +521,68 @@ class MainExecutionController:
         return float(state.max_time_seconds)
 
     @staticmethod
+    def _is_concurrent_read_browser_step(step: TaskStep) -> bool:
+        if not flag_enabled("ATLAS_CONCURRENT_READS_ENABLED", True):
+            return False
+        if int_flag("ATLAS_MAX_CONCURRENT_READS", 2, minimum=1) < 2:
+            return False
+        if step.agent_type != AgentType.BROWSER or step.requires_gui or step.requires_human_approval or step.dependencies:
+            return False
+        if step.contract is None or step.contract.mutating_operations:
+            return False
+        raw_scope = step.contract.target_scope
+        scope = (
+            raw_scope
+            if isinstance(raw_scope, str)
+            else " ".join(f"{k}:{v}" for k, v in (raw_scope or {}).items())
+        ).casefold()
+        desc = (step.description or "").casefold()
+        auth_markers = ("account", "signed-in", "signed in", "login", "gmail", "calendar", "google docs", "google sheets")
+        return not any(tok in scope or tok in desc for tok in auth_markers)
+
+    @staticmethod
+    def _has_concurrent_read_peers(step: TaskStep, state: AgentState) -> bool:
+        if state.active_browser_readers:
+            return True
+        peers = [
+            s
+            for s in state.plan
+            if s.id != step.id
+            and s.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}
+            and MainExecutionController._is_concurrent_read_browser_step(s)
+        ]
+        return bool(peers)
+
+    @staticmethod
     def _can_acquire_locks(step: TaskStep, state: AgentState) -> bool:
+        is_concurrent_read = (
+            MainExecutionController._is_concurrent_read_browser_step(step)
+            and MainExecutionController._has_concurrent_read_peers(step, state)
+        )
+        if is_concurrent_read:
+            if state.browser_locked_by is not None:
+                return False
+            max_reads = int_flag("ATLAS_MAX_CONCURRENT_READS", 2, minimum=1)
+            return len(state.active_browser_readers) < max_reads
         if step.requires_gui and state.gui_locked_by is not None:
             return False
-        if step.agent_type == AgentType.BROWSER and state.browser_locked_by is not None:
-            return False
+        if step.agent_type == AgentType.BROWSER:
+            if state.browser_locked_by is not None or state.active_browser_readers:
+                return False
         if step.agent_type == AgentType.DESKTOP and state.desktop_locked_by is not None:
             return False
         return True
 
     @staticmethod
     def _acquire_locks(step: TaskStep, state: AgentState) -> None:
+        is_concurrent_read = (
+            MainExecutionController._is_concurrent_read_browser_step(step)
+            and MainExecutionController._has_concurrent_read_peers(step, state)
+        )
+        if is_concurrent_read:
+            if step.id not in state.active_browser_readers:
+                state.active_browser_readers.append(step.id)
+            return
         if step.requires_gui:
             state.gui_locked_by = step.id
         if step.agent_type == AgentType.BROWSER:
@@ -519,6 +594,8 @@ class MainExecutionController:
     def _release_locks(step: TaskStep, state: AgentState) -> None:
         if state.gui_locked_by == step.id:
             state.gui_locked_by = None
+        if step.id in state.active_browser_readers:
+            state.active_browser_readers.remove(step.id)
         if state.browser_locked_by == step.id:
             state.browser_locked_by = None
         if state.desktop_locked_by == step.id:
@@ -685,10 +762,127 @@ class MainExecutionController:
         )
 
     @staticmethod
+    def _ingest_worker_metadata(step: TaskStep, report: WorkerReport, state: AgentState) -> tuple[bool, bool]:
+        """Persist action outcomes and recovery budgets from worker reports across retries."""
+        operation_key = step.operation_key or f"{step.agent_type.value}:{step.description.casefold()}"
+        step.operation_key = operation_key
+        meta = report.metadata or {}
+
+        if flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+            rec_state = meta.get("recovery_state")
+            if isinstance(rec_state, dict) and rec_state:
+                existing_rec = dict(state.recovery_state.get(operation_key) or {})
+                existing_rec.update(rec_state)
+                state.recovery_state[operation_key] = existing_rec
+
+        col_state = meta.get("collection_state")
+        if isinstance(col_state, dict) and isinstance(col_state.get("records"), list) and col_state["records"]:
+            if flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+                existing_rec = dict(state.recovery_state.get(operation_key) or {})
+                existing_rec["collection_state"] = col_state
+                state.recovery_state[operation_key] = existing_rec
+            if state.run_dir:
+                try:
+                    storage = RunStorage(state.run_dir, run_id=state.session_id)
+                    raw_recs = col_state["records"]
+                    cols: list[str] = ["identity"]
+                    rows: list[dict[str, Any]] = []
+                    for r in raw_recs:
+                        if not isinstance(r, dict):
+                            continue
+                        row: dict[str, Any] = {"identity": str(r.get("identity") or "")}
+                        fields = r.get("fields") or {}
+                        if isinstance(fields, dict):
+                            for k, v in fields.items():
+                                if k not in cols:
+                                    cols.append(str(k))
+                                row[str(k)] = "" if v is None else str(v)
+                        if r.get("url") and "url" not in cols:
+                            cols.append("url")
+                        if "url" in cols and not row.get("url"):
+                            row["url"] = str(r.get("url") or "")
+                        rows.append(row)
+                    if rows:
+                        exec_st = (
+                            ExecutionStatus.FAILED
+                            if report.status in {"FAILED", "BLOCKED", "WAITING_FOR_HUMAN"}
+                            else ExecutionStatus.COMPLETED
+                        )
+                        cur_art = storage.publish_records(
+                            cols,
+                            rows,
+                            producer_step=step.id,
+                            attempt=max(1, int(step.attempt_id or 1)),
+                            plan_generation=int(step.plan_generation or 0),
+                            alias=f"{step.id}:records",
+                            execution_status=exec_st,
+                            is_active_attempt=True,
+                            required_fields=(step.contract.required_fields if step.contract else None),
+                        )
+                        state.artifact_registry[f"{step.id}:records"] = cur_art.storage_path
+                        if step.dependencies:
+                            merge_ids: list[str] = []
+                            for dep_id in step.dependencies:
+                                up_art = storage.resolve_active_artifact(f"{dep_id}:records")
+                                if up_art is None:
+                                    candidates = [
+                                        art
+                                        for art in storage.manifest.artifacts.values()
+                                        if art.alias == f"{dep_id}:records"
+                                        and art.execution_status != ExecutionStatus.CANCELLED
+                                    ]
+                                    if candidates:
+                                        candidates.sort(key=lambda a: (a.attempt, a.version))
+                                        up_art = candidates[-1]
+                                if up_art is not None:
+                                    merge_ids.append(up_art.artifact_id)
+                            if merge_ids:
+                                merge_ids.append(cur_art.artifact_id)
+                                merged = storage.merge_partial_records(
+                                    merge_ids,
+                                    key_column="identity",
+                                    producer_step=step.id,
+                                    attempt=max(1, int(step.attempt_id or 1)),
+                                    plan_generation=int(step.plan_generation or 0),
+                                    alias=f"{step.id}:merged_records",
+                                )
+                                state.artifact_registry[f"{step.id}:merged_records"] = merged.storage_path
+                except Exception:
+                    pass
+
+        has_uncertain = False
+        has_halted = False
+        if flag_enabled("ATLAS_RECONCILE_WRITES_ENABLED", True):
+            ledger = ActionOutcomeLedger(
+                Path(state.run_dir) / "action_ledger.json" if state.run_dir else None
+            )
+            if state.action_outcomes:
+                ledger.upsert_many(state.action_outcomes)
+            raw_outcomes = meta.get("action_outcomes")
+            if isinstance(raw_outcomes, list) and raw_outcomes:
+                ledger.upsert_many(raw_outcomes)
+            state.action_outcomes = ledger.serialize()
+            if ledger.pending_reconciliations(operation_key=operation_key):
+                has_uncertain = True
+            blocked = ledger.is_object_blocked(operation_key=operation_key)
+            if blocked is not None and blocked.status == ActionOutcomeStatus.HALTED:
+                has_halted = True
+                msg = (
+                    f"Halted further mutations on {blocked.object_key or blocked.target_url or operation_key}: "
+                    f"{blocked.unresolved_condition}"
+                )
+                if msg not in state.errors:
+                    state.errors.append(msg)
+        return has_uncertain, has_halted
+
+    @staticmethod
     def _evaluate_result(step: TaskStep, report: WorkerReport, state: AgentState) -> None:
         step.worker_report = report
         if report.trace_path:
             step.trace_path = report.trace_path
+        has_uncertain_write, has_halted_write = MainExecutionController._ingest_worker_metadata(
+            step, report, state
+        )
 
         evidence_text = [
             state.task.objective,
@@ -801,8 +995,23 @@ class MainExecutionController:
             )
             return
 
-        if report.status in {"FAILED", "BLOCKED", "CANCELLED"} or report.objective_achieved is False:
+        if has_halted_write:
+            step.status = TaskStepStatus.FAILED
+            step.retry_count = step.max_retries + 1
+            step.result_summary = "Halted further mutations due to unresolved object reconciliation state."
+            state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
+            MainExecutionController._record_step_evaluated(
+                step,
+                step_succeeded=False,
+                summary=step.result_summary,
+                rejection_reason=step.result_summary,
+            )
+            return
+
+        if report.status in {"FAILED", "BLOCKED", "CANCELLED"} or report.objective_achieved is False or has_uncertain_write:
             detail_parts = [report.summary] + report.unmet_conditions + report.errors
+            if has_uncertain_write:
+                detail_parts.append("Uncertain write outcome requires target object reconciliation before retry.")
             detail = "; ".join(p for p in detail_parts if p).strip() or "Worker failed."
             step.retry_feedback.append(detail)
             operation_key = step.operation_key or f"{step.agent_type.value}:{step.description.casefold()}"
@@ -810,7 +1019,7 @@ class MainExecutionController:
             attempts = state.retry_ledger.get(operation_key, 0) + 1
             state.retry_ledger[operation_key] = attempts
             step.retry_count = max(step.retry_count + 1, attempts)
-            if not report.retriable or attempts > step.max_retries:
+            if (not report.retriable and not has_uncertain_write) or attempts > step.max_retries:
                 step.status = TaskStepStatus.FAILED
                 step.result_summary = f"Failed after {attempts} operation attempt(s): {detail}"
                 state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
@@ -871,10 +1080,18 @@ class MainExecutionController:
             step.answer = report.answer or MainExecutionController._best_deliverable_text(report) or eval_summary
             state.completed_steps_log.append(f"Step {step.id}: {step.result_summary}")
         else:
-            step.retry_count += 1
+            operation_key = step.operation_key or f"{step.agent_type.value}:{step.description.casefold()}"
+            step.operation_key = operation_key
+            if flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+                attempts = state.retry_ledger.get(operation_key, 0) + 1
+                state.retry_ledger[operation_key] = attempts
+                step.retry_count = max(step.retry_count + 1, attempts)
+            else:
+                step.retry_count += 1
+                attempts = step.retry_count
             if rejection_reason:
                 step.retry_feedback.append(rejection_reason)
-            if step.retry_count > step.max_retries:
+            if attempts > step.max_retries:
                 step.status = TaskStepStatus.FAILED
                 step.result_summary = f"Audit rejected step: {rejection_reason or eval_summary}"
                 state.completed_steps_log.append(f"FAILED {step.id}: {step.result_summary}")
@@ -1049,6 +1266,7 @@ class MainExecutionController:
             )
             state.human_wait_seconds += waited
             state.human_wait_started_at = None
+            extend_active_deadline(waited)
 
         request = state.pending_human_request
         state.human_history.append(
@@ -1106,8 +1324,10 @@ class MainExecutionController:
                 for s in state.plan:
                     if s.status in {TaskStepStatus.WAITING_FOR_HUMAN, TaskStepStatus.FAILED}:
                         s.status = TaskStepStatus.PENDING
-                        s.retry_count = 0
-                state.replan_count = max(0, state.replan_count - 1)
+                        if not flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+                            s.retry_count = 0
+                if not flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+                    state.replan_count = max(0, state.replan_count - 1)
             state.status = AgentStatus.DELEGATING
             return
 

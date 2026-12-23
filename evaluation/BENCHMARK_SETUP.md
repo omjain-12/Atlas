@@ -17,3 +17,24 @@ Do not click **Load Preset** again for a follow-up; it starts a new run. The set
 Each run stores `_initial_inputs`, `_fixture_state.json`, `_run.json`, `_submission.json`, traces, and output artifacts. For live sites, also record observed timestamps, final URLs, screenshots, login/consent pauses, bot challenges, and any site-specific blocker. Live pages are not deterministic fixtures; a changed result or outage must be recorded honestly rather than replaced with synthetic data.
 
 Fixture tests: `.venv\Scripts\python.exe -m unittest evaluation.test_benchmark_presets -v`. These validate prompt binding and local setup only; they do not open live sites, run Atlas, or use model tokens.
+
+## Regression Suite and A/B Runtime Toggles
+
+Core browser/execution regression preset tasks: `T04`, `T05`, `T06`, `T08`, `T11`, and `T13`, plus comparable workflows on unfamiliar sites (tracking completion rate, median/slow-case wall time, model tokens/cost, time without progress, missing/misassociated records, duplicate/unintended writes, and incorrect success claims).
+
+Every incremental release can be toggled cleanly (`1`/`0`) via environment variables to compare against the prior behavior:
+
+- `ATLAS_EXEC_CONTRACT_ENABLED=1` — deterministic per-step execution contracts and reserved verification tail
+- `ATLAS_PERSISTENT_RECOVERY_ENABLED=1` / `ATLAS_NO_PROGRESS_SECONDS=25` — persistent cross-retry recovery counters and bounded no-progress exit
+- `ATLAS_RECONCILE_WRITES_ENABLED=1` — `PREPARED -> ATTEMPTED -> CONFIRMED / UNCERTAIN` durable ledger and object-level write halt
+- `ATLAS_ENABLE_SITE_ADAPTERS=0` — keep website-specific adapters disabled by default (`1` to temporarily re-enable)
+- `ATLAS_SCOPED_LOCATORS_ENABLED=1` — live dialog/record/frame-scoped re-resolution without global DOM tag mutation
+- `ATLAS_ACTION_BATCHING_ENABLED=1` — short checked `input` / `select_dropdown` batches with mid-batch assumption guards
+- `ATLAS_URL_GROUNDING_ENABLED=1` — observed-URL grounding and 5-state field coverage in `collect_records`
+- `ATLAS_CONCURRENT_READS_ENABLED=1` / `ATLAS_MAX_CONCURRENT_READS=2` — bounded concurrent isolated read-only browser sessions
+- `ATLAS_PROPORTIONAL_VERIFY_ENABLED=1` — compact verification reports with deterministic parity/mojibake/formula checks
+- `ATLAS_CROPPED_VISION_ENABLED=1` — zoomed screenshot cropping with automatic viewport coordinate translation
+- `ATLAS_COMPACT_VISION_LOCATOR=1` — isolated single-turn `locate_visual_target` call
+- `ATLAS_ENABLE_SOM=0` — opt-in client-side Set-of-Mark overlays for A/B comparison against raw screenshots
+- `ATLAS_WIDGET_HANDLERS_ENABLED=1` — generalized ARIA combobox/listbox handler (`select_combobox_option`)
+- `ATLAS_COMPACT_OBS_ENABLED=1` — tighter DOM observation and history compaction

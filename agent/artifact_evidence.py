@@ -4,6 +4,9 @@ from __future__ import annotations
 import csv
 import json
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable
 
@@ -14,6 +17,10 @@ from .run_storage import (
     RunStorage,
     sha256_file,
 )
+
+_MOJIBAKE_MARKERS = ("â‚¹", "â€“", "â€”", "â€˜", "â€™", "â€œ", "â€", "Ã©", "Ã¨", "Ã¼", "\ufffd")
+_EXCEL_ERROR_TOKENS = {"#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!"}
+_FILE_INSPECTION_CACHE: Dict[str, Dict[str, Any]] = {}
 
 EXTENSIONS = "txt|md|csv|json|log|xlsx|pdf|png|jpe?g|webp|zip"
 PATH_PATTERN = re.compile(
@@ -91,11 +98,19 @@ def file_evidence(raw_path: str, *, preview_chars: int = 2500) -> Dict[str, Any]
             result["valid_format"] = False
             result["evidence_completeness"] = EvidenceCompleteness.INVALID.value
             return result
+        digest = str(result.get("sha256") or "")
+        cached = _FILE_INSPECTION_CACHE.get(digest)
+        if cached and cached.get("suffix") == path.suffix.lower():
+            result.update({k: v for k, v in cached.items() if k != "suffix"})
+            return result
         if path.suffix.lower() in {".txt", ".md", ".csv", ".json", ".log"}:
             result["encoding"] = "utf-8"
             with path.open("r", encoding="utf-8-sig") as stream:
                 result["content_preview"] = stream.read(preview_chars)
             result["valid_format"] = bool(result["content_preview"].strip())
+            if any(marker in result["content_preview"] for marker in _MOJIBAKE_MARKERS):
+                result["mojibake_detected"] = True
+                result["encoding_warning"] = "mojibake encoding artifacts detected"
             if path.suffix.lower() == ".csv":
                 with path.open("r", encoding="utf-8-sig", newline="") as stream:
                     rows = list(csv.reader(stream))
@@ -121,12 +136,132 @@ def file_evidence(raw_path: str, *, preview_chars: int = 2500) -> Dict[str, Any]
                 except json.JSONDecodeError as exc:
                     result["valid_format"] = False
                     result["error"] = f"Invalid JSON: {exc}"
+        elif path.suffix.lower() == ".pdf":
+            _inspect_pdf(path, result, preview_chars=preview_chars)
+        elif path.suffix.lower() == ".xlsx":
+            _inspect_xlsx(path, result)
+        if digest:
+            snapshot = {k: v for k, v in result.items() if k not in {"path", "exists", "bytes", "byte_length", "identity", "sha256", "availability"}}
+            snapshot["suffix"] = path.suffix.lower()
+            _FILE_INSPECTION_CACHE[digest] = snapshot
+            if len(_FILE_INSPECTION_CACHE) > 128:
+                _FILE_INSPECTION_CACHE.pop(next(iter(_FILE_INSPECTION_CACHE)), None)
         return result
     except (OSError, UnicodeError) as exc:
         result["valid_format"] = False
         result["availability"] = AvailabilityStatus.UNREADABLE.value
         result["error"] = str(exc)
         return result
+
+
+def _inspect_pdf(path: Path, result: Dict[str, Any], *, preview_chars: int = 2500) -> None:
+    try:
+        import pypdf  # type: ignore
+
+        reader = pypdf.PdfReader(str(path))
+        pages = len(reader.pages)
+        preview = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(pages, 3))).strip()
+        result["page_count"] = pages
+        result["content_preview"] = preview[:preview_chars]
+        result["valid_format"] = pages > 0
+        if any(m in result["content_preview"] for m in _MOJIBAKE_MARKERS):
+            result["mojibake_detected"] = True
+        return
+    except ImportError:
+        pass
+    except Exception as exc:
+        result["valid_format"] = False
+        result["error"] = f"Invalid PDF: {exc}"
+        return
+
+    try:
+        import fitz  # type: ignore
+
+        with fitz.open(str(path)) as doc:
+            pages = doc.page_count
+            preview = "\n".join(doc[i].get_text() for i in range(min(pages, 3))).strip()
+        result["page_count"] = pages
+        result["content_preview"] = preview[:preview_chars]
+        result["valid_format"] = pages > 0
+        if any(m in result["content_preview"] for m in _MOJIBAKE_MARKERS):
+            result["mojibake_detected"] = True
+        return
+    except ImportError:
+        result["valid_format"] = True
+    except Exception as exc:
+        result["valid_format"] = False
+        result["error"] = f"Invalid PDF: {exc}"
+
+
+def _inspect_xlsx(path: Path, result: Dict[str, Any]) -> None:
+    try:
+        import openpyxl  # type: ignore
+    except ImportError:
+        result["valid_format"] = True
+        return
+    try:
+        wb_f = openpyxl.load_workbook(path, data_only=False)
+        wb_v = openpyxl.load_workbook(path, data_only=True)
+        sheets = list(wb_f.sheetnames)
+        total_rows = 0
+        formula_count = 0
+        formula_errors: list[str] = []
+        mojibake = False
+        for sname in sheets:
+            ws_f = wb_f[sname]
+            ws_v = wb_v[sname]
+            total_rows += max(0, int(ws_f.max_row or 0))
+            for r_idx, row in enumerate(ws_f.iter_rows(values_only=True), start=1):
+                for c_idx, val in enumerate(row, start=1):
+                    if isinstance(val, str):
+                        if val.startswith("="):
+                            formula_count += 1
+                            cached = ws_v.cell(row=r_idx, column=c_idx).value
+                            if isinstance(cached, str) and cached.strip() in _EXCEL_ERROR_TOKENS:
+                                formula_errors.append(f"{sname}!R{r_idx}C{c_idx}:{cached.strip()}")
+                        if any(m in val for m in _MOJIBAKE_MARKERS):
+                            mojibake = True
+        wb_f.close()
+        wb_v.close()
+        result["sheet_names"] = sheets
+        result["row_count"] = max(0, total_rows - len(sheets))
+        result["formula_count"] = formula_count
+        if mojibake:
+            result["mojibake_detected"] = True
+        if formula_errors:
+            result["formula_errors"] = formula_errors[:10]
+            result["valid_format"] = False
+            result["error"] = f"Spreadsheet formula errors: {', '.join(formula_errors[:5])}"
+        else:
+            result["valid_format"] = len(sheets) > 0 and total_rows > 0
+
+        soffice = shutil.which("soffice")
+        if formula_count > 0 and soffice and not formula_errors:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_copy = Path(tmp_dir) / path.name
+                shutil.copy2(path, tmp_copy)
+                conv = subprocess.run(
+                    [soffice, "--headless", "--convert-to", "xlsx", "--outdir", tmp_dir, str(tmp_copy)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                recalc_path = Path(tmp_dir) / path.name
+                if conv.returncode == 0 and recalc_path.is_file():
+                    wb_recalc = openpyxl.load_workbook(recalc_path, data_only=True)
+                    for sname in wb_recalc.sheetnames:
+                        for row in wb_recalc[sname].iter_rows(values_only=True):
+                            for val in row:
+                                if isinstance(val, str) and val.strip() in _EXCEL_ERROR_TOKENS:
+                                    formula_errors.append(val.strip())
+                    wb_recalc.close()
+                    if formula_errors:
+                        result["formula_errors"] = formula_errors[:10]
+                        result["valid_format"] = False
+                        result["error"] = f"Recalculated spreadsheet errors: {', '.join(formula_errors[:5])}"
+    except Exception as exc:
+        result["valid_format"] = False
+        result["error"] = f"Invalid XLSX: {exc}"
 
 
 def get_run_storage(state: Any) -> RunStorage | None:

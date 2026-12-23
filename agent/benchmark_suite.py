@@ -487,9 +487,15 @@ def format_markdown_report(records: List[Dict[str, Any]]) -> str:
             f"{r['replans']} | {r['retries']} | {r['trace_quality']} |"
         )
     passed = sum(1 for r in records if r["success"])
-    total_wall = round(sum(r["wall_time_s"] for r in records), 2)
+    walls = sorted(float(r["wall_time_s"]) for r in records)
+    total_wall = round(sum(walls), 2)
+    median_wall = round(walls[len(walls) // 2], 2) if walls else 0.0
+    p90_wall = round(walls[min(len(walls) - 1, int(len(walls) * 0.9))], 2) if walls else 0.0
     lines.append("")
-    lines.append(f"**Passed:** {passed}/{len(records)} | **Total wall time:** {total_wall} s")
+    lines.append(
+        f"**Passed:** {passed}/{len(records)} | **Total wall time:** {total_wall} s | "
+        f"**Median:** {median_wall} s | **Slow (p90):** {p90_wall} s"
+    )
     return "\n".join(lines) + "\n"
 
 

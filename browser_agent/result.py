@@ -45,11 +45,18 @@ class ResultManager:
         interventions = state.human_intervention_count or (
             1 if state.human_intervention else 0
         )
+        rec_state = state.recovery_state.model_dump(mode="json")
+        rec_state["done_rejections"] = state.done_rejections
+        rec_state["total_replans"] = state.total_replans
         metadata = ExecutionMetadata(
             total_actions=state.total_actions,
             total_time_seconds=duration,
             replans=state.total_replans,
             human_interventions=interventions,
+            recovery_state=rec_state,
+            action_outcomes=list(state.action_outcomes),
+            collection_state=dict(state.collection_state or {}),
+            coverage_summary=dict(state.coverage_summary or {}),
         )
         level = assess_verification_level(
             state, verified=(status == TaskStatus.COMPLETED)

@@ -1,12 +1,17 @@
 import os
+import re
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Any, Optional
 
 from loguru import logger
 
+from capabilities.action_ledger import ActionOutcomeStatus
+from capabilities.budget import remaining_seconds
 from capabilities.cancellation import is_cancelled
+from capabilities.runtime_flags import flag_enabled, float_flag
 
 from .context import ContextManager
 from .llm import LLMEngine, LLMResponseType
@@ -66,6 +71,10 @@ VISUAL_CAPABILITIES = {
     PageCapability.CANVAS_APPLICATION,
     PageCapability.VISUAL_ONLY,
 }
+_CONSEQUENTIAL_CLICK_RE = re.compile(
+    r"\b(save|submit|create|confirm|draft|send|publish|delete|remove|apply|upload|import|post|finish)\b",
+    re.IGNORECASE,
+)
 
 
 class ToolExecutor:
@@ -211,6 +220,83 @@ class BrowserExecutionController:
         state.artifact_paths = registry.runtime.artifacts[:]
 
     @staticmethod
+    def _sync_collection_state(
+        state: BrowserAgentState, registry: Any
+    ) -> None:
+        collection_set = getattr(registry.runtime, "collection_set", None)
+        if not collection_set or not collection_set.insertion_order:
+            return
+        contract = getattr(registry.runtime, "execution_contract", None) or {}
+        req = list(contract.get("required_fields") or [])
+        state.collection_state = collection_set.to_artifact_payload(req)
+        state.coverage_summary = collection_set.to_compact_report(req)
+
+    @staticmethod
+    def _page_has_blocking_dialog(page: Any) -> bool:
+        try:
+            res = page.evaluate(
+                """() => {
+                    const nodes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]');
+                    for (const el of nodes) {
+                        const r = el.getBoundingClientRect();
+                        const st = window.getComputedStyle(el);
+                        if (r.width > 40 && r.height > 40 && st.display !== 'none' && st.visibility !== 'hidden') {
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            return res is True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _check_batch_assumptions(
+        *,
+        registry: Any,
+        tool_call: ToolCall,
+        result: ToolResult,
+        pre_batch_page: Any,
+        pre_batch_url: str,
+        pre_batch_has_dialog: bool,
+        completed_in_batch: list[str],
+    ) -> Optional[str]:
+        if not flag_enabled("ATLAS_ACTION_BATCHING_ENABLED", True):
+            return None
+        done_summary = ", ".join(completed_in_batch)
+        if (
+            tool_call.tool_name in {"input", "select_dropdown"}
+            and isinstance(result.output, dict)
+            and result.output.get("verified") is False
+        ):
+            return (
+                f"Batch stopped after {len(completed_in_batch)} action(s) ({done_summary}): "
+                f"{tool_call.tool_name} read-back could not verify the change; remaining queued actions skipped."
+            )
+        try:
+            active_page = registry.runtime.session.get_active_page()
+        except Exception:
+            return None
+        if pre_batch_page is not None and active_page != pre_batch_page:
+            return (
+                f"Batch stopped after {len(completed_in_batch)} action(s) ({done_summary}): "
+                "active tab changed; remaining queued actions skipped pending observation."
+            )
+        current_url = str(getattr(active_page, "url", "") or "")
+        if pre_batch_url and current_url and current_url != pre_batch_url:
+            return (
+                f"Batch stopped after {len(completed_in_batch)} action(s) ({done_summary}): "
+                f"page navigated to {current_url}; remaining queued actions skipped pending observation."
+            )
+        if not pre_batch_has_dialog and BrowserExecutionController._page_has_blocking_dialog(active_page):
+            return (
+                f"Batch stopped after {len(completed_in_batch)} action(s) ({done_summary}): "
+                "unexpected dialog appeared; remaining queued actions skipped pending observation."
+            )
+        return None
+
+    @staticmethod
     def _compose_final_answer(completion: dict) -> str:
         answer = str(completion.get("answer") or "").strip()
         report_content = str(completion.get("report_content") or "").strip()
@@ -223,6 +309,92 @@ class BrowserExecutionController:
             return answer
         header = f"Saved report ({report_file}):\n\n" if report_file else ""
         return f"{answer}\n\n---\n{header}{report_content}"
+
+    @staticmethod
+    def _init_recovery_and_reconciliation(
+        state: BrowserAgentState,
+        registry: BrowserToolRegistry,
+        message_manager: MessageManager,
+    ) -> None:
+        ctx = state.task.context if isinstance(state.task.context, dict) else {}
+        if flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+            prior = ctx.get("prior_recovery_state")
+            if isinstance(prior, dict) and prior:
+                state.recovery_state.target_attempts = {
+                    str(k): int(v) for k, v in (prior.get("target_attempts") or {}).items()
+                }
+                state.recovery_state.target_diagnostics = {
+                    str(k): str(v) for k, v in (prior.get("target_diagnostics") or {}).items()
+                }
+                state.recovery_state.no_progress_streak = int(prior.get("no_progress_streak") or 0)
+                state.recovery_state.no_progress_seconds = float(prior.get("no_progress_seconds") or 0.0)
+
+        if flag_enabled("ATLAS_RECONCILE_WRITES_ENABLED", True):
+            ledger = getattr(registry.runtime, "action_ledger", None)
+            if ledger is not None:
+                pending = ledger.pending_reconciliations()
+                if pending:
+                    summary = "; ".join(
+                        f"{rec.tool_name} on {rec.target_url or rec.object_key or 'target'} ({rec.unresolved_condition[:120]})"
+                        for rec in pending[:3]
+                    )
+                    message_manager.add(
+                        "user",
+                        "RECONCILIATION MODE: Previous mutation outcome(s) are UNCERTAIN: "
+                        f"{summary}. Inspect or reopen the target object first to verify whether "
+                        "the change already persisted before performing any retry.",
+                    )
+                state.action_outcomes = ledger.serialize()
+
+    @staticmethod
+    def _target_identity_key(tool_call: ToolCall, obs: Optional[Any]) -> str:
+        args = tool_call.arguments or {}
+        if "element_ref" in args and obs is not None:
+            ref = args.get("element_ref")
+            node = next((el for el in obs.dom_elements if el.element_ref == ref), None)
+            if node is not None:
+                ident = node.attributes.get("id") or node.attributes.get("name") or node.href or node.label or node.text or str(ref)
+                return f"el:{obs.url}:{node.frame_id}:{node.tag_name}:{ident[:80]}"
+        if "x" in args and "y" in args and obs is not None:
+            return f"coord:{obs.url}:{int(round(float(args['x']) / 20.0))}:{int(round(float(args['y']) / 20.0))}"
+        if "url" in args:
+            return f"url:{str(args['url'])[:120]}"
+        return f"tool:{obs.url if obs else ''}:{tool_call.tool_name}"
+
+    @staticmethod
+    def _diagnostic_signature(obs: Optional[Any]) -> str:
+        if obs is None:
+            return ""
+        return f"{obs.url}|{obs.has_blocking_overlay}|{len(obs.frames)}|{len(obs.dom_elements)}|{obs.page_capability.value}"
+
+    @staticmethod
+    def _is_consequential_mutation(
+        tool_call: ToolCall,
+        intent: str,
+        state: BrowserAgentState,
+        obs: Optional[Any],
+    ) -> bool:
+        if tool_call.tool_name in {"upload_file", "insert_text"}:
+            return True
+        if tool_call.tool_name in {"click", "double_click"}:
+            target_label = ""
+            if obs is not None and "element_ref" in (tool_call.arguments or {}):
+                ref = tool_call.arguments.get("element_ref")
+                node = next((el for el in obs.dom_elements if el.element_ref == ref), None)
+                if node is not None:
+                    target_label = f"{node.label} {node.text}"
+            return bool(_CONSEQUENTIAL_CLICK_RE.search(f"{intent} {target_label}"))
+        return False
+
+    @staticmethod
+    def _mark_incomplete_mutations_uncertain(registry: Any, state: BrowserAgentState, reason: str) -> None:
+        ledger = getattr(registry.runtime, "action_ledger", None)
+        if ledger is None:
+            return
+        for rec in ledger.serialize():
+            if rec.get("status") == ActionOutcomeStatus.ATTEMPTED.value:
+                ledger.mark_uncertain(rec["action_id"], reason, target_url=rec.get("target_url", ""))
+        state.action_outcomes = ledger.serialize()
 
     @staticmethod
     def run(
@@ -256,6 +428,12 @@ class BrowserExecutionController:
         last_semantic_failed = False
         prev_coord_click_fp: Optional[str] = None
         prev_coord_click_tool: Optional[str] = None
+        last_loop_fp: Optional[str] = None
+        last_loop_ts = time.monotonic()
+        no_progress_limit = float_flag("ATLAS_NO_PROGRESS_SECONDS", 25.0, 5.0)
+        BrowserExecutionController._init_recovery_and_reconciliation(
+            state, registry, message_manager
+        )
         state.status = AgentStatus.EXECUTING
         record_event("STATE", "status_changed", step=0, status=state.status)
 
@@ -271,7 +449,11 @@ class BrowserExecutionController:
                 )
                 break
             elapsed = (datetime.now(timezone.utc) - state.start_time).total_seconds()
+            parent_rem = remaining_seconds(reserve_tail=False)
             if state.total_actions >= state.task.budget.max_actions:
+                BrowserExecutionController._mark_incomplete_mutations_uncertain(
+                    registry, state, "Maximum action budget reached while mutation was unconfirmed."
+                )
                 state.status = AgentStatus.FAILED
                 state.errors.append(
                     ExecutionError(
@@ -287,7 +469,10 @@ class BrowserExecutionController:
                     reason="Maximum action budget reached.",
                 )
                 break
-            if elapsed >= state.task.budget.max_time_seconds:
+            if elapsed >= state.task.budget.max_time_seconds or (parent_rem is not None and parent_rem <= 0.5):
+                BrowserExecutionController._mark_incomplete_mutations_uncertain(
+                    registry, state, "Task time budget reached while mutation was unconfirmed."
+                )
                 state.status = AgentStatus.FAILED
                 state.errors.append(
                     ExecutionError(
@@ -304,9 +489,45 @@ class BrowserExecutionController:
                 )
                 break
 
-            state.current_observation = obs_manager.observe()
+            after_mut = bool(
+                state.action_history
+                and state.action_history[-1].tool_result.metadata.get("mutating")
+            )
+            try:
+                state.current_observation = obs_manager.observe(after_mutation=after_mut)
+            except TypeError:
+                state.current_observation = obs_manager.observe()
             registry.bind(state.current_observation)
             BrowserExecutionController._sync_browser_downloads(state, registry)
+            now_mono = time.monotonic()
+            curr_fp = state.current_observation.page_fingerprint
+            if last_loop_fp is not None and state.action_history:
+                if curr_fp == last_loop_fp and not state.action_history[-1].tool_result.success:
+                    state.recovery_state.no_progress_streak += 1
+                    state.recovery_state.no_progress_seconds += max(0.0, now_mono - last_loop_ts)
+                elif curr_fp != last_loop_fp:
+                    state.recovery_state.no_progress_streak = 0
+                    state.recovery_state.no_progress_seconds = 0.0
+            last_loop_fp = curr_fp
+            last_loop_ts = now_mono
+
+            if (
+                flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True)
+                and state.recovery_state.no_progress_streak >= 3
+                and state.recovery_state.no_progress_seconds >= no_progress_limit
+            ):
+                state.status = AgentStatus.FAILED
+                state.errors.append(
+                    ExecutionError(
+                        type=ErrorType.SYSTEM_ERROR,
+                        message=(
+                            f"Stopped after {state.recovery_state.no_progress_seconds:.1f}s "
+                            "with no progress on current target."
+                        ),
+                        is_retriable=False,
+                    )
+                )
+                break
             if prev_coord_click_fp is not None:
                 if state.current_observation.page_fingerprint == prev_coord_click_fp:
                     if prev_coord_click_tool == "right_click":
@@ -461,9 +682,23 @@ class BrowserExecutionController:
                 continue
 
             if response.output.actions:
-                for tool_call in response.output.actions[
+                batch_actions = response.output.actions[
                     : state.task.budget.max_actions_per_step
-                ]:
+                ]
+                pre_batch_page = None
+                pre_batch_url = state.current_observation.url if state.current_observation else ""
+                pre_batch_has_dialog = bool(
+                    getattr(state.current_observation, "active_dialog", None)
+                )
+                try:
+                    pre_batch_page = registry.runtime.session.get_active_page()
+                    if getattr(pre_batch_page, "url", None):
+                        pre_batch_url = pre_batch_page.url
+                except Exception:
+                    pre_batch_page = None
+                completed_in_batch: list[str] = []
+
+                for action_idx, tool_call in enumerate(batch_actions):
                     if is_cancelled():
                         state.status = AgentStatus.CANCELLED
                         record_event(
@@ -483,12 +718,50 @@ class BrowserExecutionController:
 
                     milestone = LocalPlanner.active_milestone(state)
                     milestone_id = milestone.milestone_id if milestone else ""
+                    intent_text = response.output.next_goal or response.output.evaluation
+                    ledger = getattr(registry.runtime, "action_ledger", None)
+                    active_action_id: Optional[str] = None
+                    is_conseq = (
+                        flag_enabled("ATLAS_RECONCILE_WRITES_ENABLED", True)
+                        and ledger is not None
+                        and BrowserExecutionController._is_consequential_mutation(
+                            tool_call, intent_text, state, state.current_observation
+                        )
+                    )
+                    if is_conseq and ledger is not None:
+                        ctx_dict = state.task.context if isinstance(state.task.context, dict) else {}
+                        action_rec = ledger.prepare(
+                            step_id=str(state.step_number),
+                            operation_key=str(ctx_dict.get("operation_key") or ""),
+                            tool_name=tool_call.tool_name,
+                            object_key=state.current_observation.url,
+                            target_url=state.current_observation.url,
+                            starting_state={"page_fingerprint": state.current_observation.page_fingerprint},
+                            intended_change={"intent": intent_text, "arguments": tool_call.arguments},
+                        )
+                        active_action_id = action_rec.action_id
+                        ledger.mark_attempted(active_action_id)
+
                     result = ToolExecutor.execute(
                         registry,
                         tool_call,
                         step_number=state.step_number,
                         milestone_id=milestone_id,
                     )
+                    if is_conseq and ledger is not None and active_action_id is not None:
+                        if result.success and result.verification_level == VerificationLevel.VERIFIED:
+                            ledger.mark_confirmed(active_action_id, evidence=str(result.output)[:240])
+                        elif not result.success:
+                            err_text = result.error.message if result.error else "Mutation failed"
+                            if "timeout" in err_text.lower() or "timed out" in err_text.lower():
+                                ledger.mark_uncertain(
+                                    active_action_id,
+                                    err_text[:240],
+                                    target_url=state.current_observation.url,
+                                )
+                            else:
+                                ledger.reconcile(active_action_id, present=False, evidence=err_text[:240])
+                        state.action_outcomes = ledger.serialize()
                     evidence_ids = []
                     if isinstance(result.output, dict):
                         for key in ("evidence_id", "source_evidence_id"):
@@ -511,7 +784,9 @@ class BrowserExecutionController:
                     )
                     state.action_history.append(record)
                     state.total_actions += 1
+                    completed_in_batch.append(tool_call.tool_name)
                     BrowserExecutionController._sync_browser_downloads(state, registry)
+                    BrowserExecutionController._sync_collection_state(state, registry)
                     state.artifact_paths = registry.runtime.artifacts[:]
                     message_manager.record_tool_result(
                         tool_call.tool_name,
@@ -574,6 +849,29 @@ class BrowserExecutionController:
                                 state,
                                 warning or "Repeated browser tool failures.",
                             )
+                        elif flag_enabled("ATLAS_PERSISTENT_RECOVERY_ENABLED", True):
+                            t_key = BrowserExecutionController._target_identity_key(
+                                tool_call, state.current_observation
+                            )
+                            diag_sig = BrowserExecutionController._diagnostic_signature(
+                                state.current_observation
+                            )
+                            prev_diag = state.recovery_state.target_diagnostics.get(t_key)
+                            attempts = state.recovery_state.target_attempts.get(t_key, 0) + 1
+                            state.recovery_state.target_attempts[t_key] = attempts
+                            state.recovery_state.target_diagnostics[t_key] = diag_sig
+                            if attempts >= 4 and prev_diag == diag_sig:
+                                state.status = AgentStatus.FAILED
+                                state.errors.append(
+                                    ExecutionError(
+                                        type=ErrorType.SYSTEM_ERROR,
+                                        message=(
+                                            f"Target recovery budget exhausted ({attempts} attempts without new diagnostic information) "
+                                            f"for {t_key}."
+                                        ),
+                                        is_retriable=False,
+                                    )
+                                )
                         break
 
                     if (
@@ -608,6 +906,12 @@ class BrowserExecutionController:
                             evidence_ids=registry.runtime.completion.get("evidence_ids", []),
                         )
                         if verified:
+                            ledger = getattr(registry.runtime, "action_ledger", None)
+                            if ledger is not None:
+                                for rec in ledger.serialize():
+                                    if rec.get("status") == ActionOutcomeStatus.ATTEMPTED.value:
+                                        ledger.mark_confirmed(rec["action_id"], evidence=reason[:240])
+                                state.action_outcomes = ledger.serialize()
                             state.final_answer = BrowserExecutionController._compose_final_answer(
                                 registry.runtime.completion
                             )
@@ -668,8 +972,33 @@ class BrowserExecutionController:
                             break
                     else:
                         loop_warnings = 0
+                    if not flag_enabled("ATLAS_ACTION_BATCHING_ENABLED", True) and tool_call.tool_name in {
+                        "input",
+                        "select_dropdown",
+                    }:
+                        break
                     if result.metadata.get("ends_batch"):
                         break
+                    if action_idx + 1 < len(batch_actions) and tool_call.tool_name != "done":
+                        batch_stop_reason = BrowserExecutionController._check_batch_assumptions(
+                            registry=registry,
+                            tool_call=tool_call,
+                            result=result,
+                            pre_batch_page=pre_batch_page,
+                            pre_batch_url=pre_batch_url,
+                            pre_batch_has_dialog=pre_batch_has_dialog,
+                            completed_in_batch=completed_in_batch,
+                        )
+                        if batch_stop_reason:
+                            message_manager.add("user", batch_stop_reason)
+                            record_event(
+                                "STATE",
+                                "batch_stopped_early",
+                                step=state.step_number,
+                                reason=batch_stop_reason,
+                                completed=completed_in_batch,
+                            )
+                            break
 
                 continue
 

@@ -302,7 +302,7 @@ class ArtifactTools:
             )
 
         evidence = [resolved[key] for key in evidence_ids]
-        self.runtime.completion = {
+        completion: Dict[str, Any] = {
             "answer": answer.strip(),
             "success": success,
             "evidence": evidence,
@@ -311,4 +311,9 @@ class ArtifactTools:
             "report_path": report_path,
             "report_content": report_content,
         }
+        if getattr(self.runtime, "collection_set", None) and self.runtime.collection_set.insertion_order:
+            req = list((getattr(self.runtime, "execution_contract", {}) or {}).get("required_fields") or [])
+            completion["collection_coverage"] = self.runtime.collection_set.to_compact_report(req)
+            completion["collection_state"] = self.runtime.collection_set.to_artifact_payload(req)
+        self.runtime.completion = completion
         return self.runtime.completion
