@@ -123,6 +123,9 @@ class TaskStep(BaseModel):
     operation_key: str = ""
     plan_generation: int = 0
     attempt_id: int = 0
+    attempt_dir: Optional[str] = None
+    consumed_grants: List[str] = Field(default_factory=list)
+    produced_artifact_ids: List[str] = Field(default_factory=list)
 
 
 class UserMessage(BaseModel):
@@ -185,6 +188,10 @@ class AgentState(BaseModel):
 
     artifact_registry: Dict[str, str] = Field(default_factory=dict)
     artifact_metadata: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    run_manifest_path: Optional[str] = None
+    artifact_versions: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    input_grants: Dict[str, List[Dict[str, Any]]] = Field(default_factory=dict)
+    evidence_candidates: List[Dict[str, Any]] = Field(default_factory=list)
 
     completed_steps_log: List[str] = Field(default_factory=list)
     compressed_summary: str = ""
