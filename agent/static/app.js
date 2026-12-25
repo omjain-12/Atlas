@@ -18,7 +18,6 @@
     running: false,
     runningChatId: null,
     liveTokenUsage: null,
-    front_doorStatus: null,
     chatSearch: "",
     pendingAttachments: [],
     tasks: null,
@@ -96,7 +95,6 @@
       state.running = !!snap.running;
       state.runningChatId = snap.running_chat_id || null;
       state.liveTokenUsage = snap.token_usage || null;
-      state.front_doorStatus = snap.front_door || null;
       applyThemeSettings();
     } catch (err) {
       UI.showToast(err.message, "err");
@@ -418,7 +416,7 @@
     if (composer && overrideText === undefined) composer.value = "";
     const targetId = state.activeChatId || "new";
     try {
-      state.liveTokenUsage = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, total_tokens: 0, llm_calls: 0, front_door_tokens: 0 };
+      state.liveTokenUsage = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, total_tokens: 0, llm_calls: 0 };
       const res = await apiJson("/api/chats/" + encodeURIComponent(targetId) + "/messages", "POST", {
         content: text,
         attachments: state.pendingAttachments,
@@ -974,9 +972,7 @@
         const res = await apiJson("/api/memory/settings", "POST", patch);
         if (state.memory) {
           state.memory.settings = res.settings;
-          if (res.front_door) state.memory.front_door = res.front_door;
         }
-        if (res.front_door) state.front_doorStatus = res.front_door;
         UI.showToast("Memory setting updated");
         return;
       }
@@ -1044,7 +1040,6 @@
           state.running = !!msg.running;
           state.runningChatId = msg.running_chat_id || null;
           if (msg.token_usage) state.liveTokenUsage = msg.token_usage;
-          if (msg.front_door) state.front_doorStatus = msg.front_door;
           updateLiveTokenDom();
           if (state.route.startsWith("/chat")) render();
         } else if (msg.type === "token_usage") {
@@ -1053,7 +1048,6 @@
           if (msg.chat_id && msg.chat_tokens) {
             if (state.activeChat && state.activeChat.chat_id === msg.chat_id) {
               state.activeChat.token_usage = msg.chat_tokens;
-              if (msg.front_door_status) state.activeChat.front_door_status = msg.front_door_status;
               const msgs = state.activeChat.messages || [];
               const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
               if (lastMsg && lastMsg.role === "assistant" && lastMsg.status === "RUNNING") {
@@ -1074,7 +1068,6 @@
           if (msg.running !== undefined) state.running = !!msg.running;
           if (msg.running_chat_id !== undefined) state.runningChatId = msg.running_chat_id;
           if (msg.token_usage) state.liveTokenUsage = msg.token_usage;
-          if (msg.front_door) state.front_doorStatus = msg.front_door;
           updateLiveTokenDom();
           if (state.route.startsWith("/chat")) render();
         } else if (msg.type === "task_reminder" && msg.task) {

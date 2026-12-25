@@ -123,7 +123,6 @@
         formatTokenCount(t.prompt_tokens || 0) + " in / " +
         formatTokenCount(t.completion_tokens || 0) + " out" +
         ((t.cached_tokens || 0) ? " / " + formatTokenCount(t.cached_tokens) + " cached" : "") +
-        ((t.front_door_tokens || 0) ? " / " + formatTokenCount(t.front_door_tokens) + " gw" : "") +
         " · " + (t.llm_calls || 0) + " calls)"
       );
     }

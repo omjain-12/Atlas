@@ -38,6 +38,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from agent import AgentState, AgentStatus, HumanInterventionRequest, MainAgent
+from agent.runtime import AtlasRuntime
 from agent.frontend_services import AuthService, CalendarService, SettingsStore, TaskStore
 from agent.tracer import (
     add_live_listener as add_main_listener,
@@ -97,8 +98,6 @@ def _empty_token_usage() -> Dict[str, Any]:
         "cached_tokens": 0,
         "total_tokens": 0,
         "llm_calls": 0,
-        "front_door_tokens": 0,
-        "planner_avoided": 0,
         "by_agent": {},
     }
 
@@ -107,7 +106,7 @@ def _normalize_token_usage(raw: Any) -> Dict[str, Any]:
     base = _empty_token_usage()
     if not isinstance(raw, dict):
         return base
-    for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "total_tokens", "llm_calls", "front_door_tokens", "planner_avoided"):
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "total_tokens", "llm_calls"):
         try:
             base[key] = max(0, int(raw.get(key) or 0))
         except (TypeError, ValueError):
@@ -119,32 +118,6 @@ def _normalize_token_usage(raw: Any) -> Dict[str, Any]:
             if isinstance(k, str)
         }
     return base
-
-
-def _extract_front_door_status(decision: Any, *, tokens_used: int = 0) -> Optional[Dict[str, Any]]:
-    if decision is None:
-        return None
-    if hasattr(decision, "model_dump"):
-        d = decision.model_dump(mode="json")
-    elif isinstance(decision, dict):
-        d = decision
-    else:
-        return None
-    codes = [str(c) for c in (d.get("policy_reason_codes") or []) if c]
-    return {
-        "disposition": str(getattr(d.get("disposition"), "value", d.get("disposition")) or ""),
-        "shadow_disposition": (
-            str(getattr(d.get("shadow_disposition"), "value", d.get("shadow_disposition")))
-            if d.get("shadow_disposition") is not None
-            else None
-        ),
-        "model_used": bool(d.get("model_used")),
-        "fastpath": "deterministic_fastpath" in codes,
-        "reason_codes": codes,
-        "required_capabilities": [str(c) for c in (d.get("required_capabilities") or []) if c],
-        "bundle_generation": d.get("bundle_generation"),
-        "tokens_used": max(0, int(tokens_used or 0)),
-    }
 
 
 def _default_agent_factory(human_handler: Callable[[HumanInterventionRequest], Any]) -> MainAgent:
@@ -280,12 +253,7 @@ class UserChatManager:
         self._chats: Dict[str, Dict[str, Any]] = {}
         self._allowed_paths: Dict[str, set[str]] = {}
         self._agents: Dict[str, Any] = {}
-        self._front_door_overrides: Dict[str, Optional[bool]] = {
-            "enabled": None,
-            "shadow": None,
-            "allow_drafts": None,
-            "fastpath": None,
-        }
+        self._runtimes: Dict[str, AtlasRuntime] = {}
 
         self._running = False
         self._active_chat_id: Optional[str] = None
@@ -293,7 +261,6 @@ class UserChatManager:
         self._active_user_msg_id: Optional[str] = None
         self._run_started_at: Optional[float] = None
         self._active_turn_tokens: Dict[str, Any] = _empty_token_usage()
-        self._last_front_door_status: Optional[Dict[str, Any]] = None
         self._pending_hitl: Optional[Dict[str, Any]] = None
         self._hitl_event = threading.Event()
         self._hitl_reply: Optional[str] = None
@@ -444,59 +411,11 @@ class UserChatManager:
             "owner_id": svc.default_owner_id,
             "workspace_id": self._memory_workspace_id,
             "settings": settings.model_dump(mode="json") if hasattr(settings, "model_dump") else {},
-            "front_door": self._front_door_status_snapshot(),
             "count": len(items),
             "total_count": getattr(page, "total_count", len(items)),
             "items": items,
             "learning_rules": rules,
             "no_save_conversations": list(getattr(page, "no_save_conversations", None) or []),
-        }
-
-    def _front_door_status_snapshot(self) -> Dict[str, Any]:
-        from memory.front_door import (
-            front_door_allow_drafts,
-            front_door_deterministic_fastpath,
-            front_door_enabled,
-            front_door_shadow_enabled,
-        )
-
-        enabled = (
-            self._front_door_overrides["enabled"]
-            if self._front_door_overrides["enabled"] is not None
-            else front_door_enabled()
-        )
-        shadow = (
-            self._front_door_overrides["shadow"]
-            if self._front_door_overrides["shadow"] is not None
-            else front_door_shadow_enabled()
-        )
-        allow_drafts = (
-            self._front_door_overrides["allow_drafts"]
-            if self._front_door_overrides["allow_drafts"] is not None
-            else front_door_allow_drafts()
-        )
-        fastpath = (
-            self._front_door_overrides["fastpath"]
-            if self._front_door_overrides["fastpath"] is not None
-            else front_door_deterministic_fastpath()
-        )
-        svc = self._memory_service
-        metrics_obj = getattr(svc, "metrics", None) if svc is not None else None
-        return {
-            "enabled": bool(enabled),
-            "shadow": bool(shadow),
-            "allow_drafts": bool(allow_drafts),
-            "deterministic_fastpath": bool(fastpath),
-            "calls_total": int(getattr(metrics_obj, "front_door_calls_total", 0) or 0),
-            "model_calls_total": int(getattr(metrics_obj, "front_door_model_calls_total", 0) or 0),
-            "fastpath_total": int(getattr(metrics_obj, "front_door_deterministic_fastpath_total", 0) or 0),
-            "handoff_total": int(getattr(metrics_obj, "front_door_handoff_total", 0) or 0),
-            "planner_calls_avoided": int(getattr(metrics_obj, "main_planner_calls_avoided", 0) or 0),
-            "unsupported_claim_total": int(getattr(metrics_obj, "front_door_unsupported_claim_total", 0) or 0),
-            "invalid_model_output_total": int(getattr(metrics_obj, "front_door_invalid_model_output_total", 0) or 0),
-            "generation_mismatch_total": int(getattr(metrics_obj, "front_door_bundle_generation_mismatch_total", 0) or 0),
-            "route_counts": dict(getattr(metrics_obj, "front_door_route_counts", {}) or {}),
-            "last_decision": dict(self._last_front_door_status) if self._last_front_door_status else None,
         }
 
     def _memory_principal(self) -> PrincipalScope:
@@ -598,17 +517,8 @@ class UserChatManager:
             if k in patch
         }
         updated = self._memory_service.update_settings(principal, MemorySettingsUpdate(**allowed))
-        for field_key, ov_key in (
-            ("front_door_enabled", "enabled"),
-            ("front_door_shadow", "shadow"),
-            ("front_door_allow_drafts", "allow_drafts"),
-            ("front_door_fastpath", "fastpath"),
-        ):
-            if field_key in patch:
-                self._front_door_overrides[ov_key] = bool(patch[field_key])
         return {
             "settings": updated.model_dump(mode="json"),
-            "front_door": self._front_door_status_snapshot(),
         }
 
     def memory_set_chat_no_save(self, chat_id: str, no_save: bool) -> Dict[str, Any]:
@@ -871,7 +781,6 @@ class UserChatManager:
             "session_id": chat.get("session_id"),
             "pending_hitl": chat.get("pending_hitl"),
             "token_usage": _normalize_token_usage(chat.get("token_usage")),
-            "front_door_status": chat.get("front_door_status"),
             "messages": list(chat.get("messages") or []),
         }
 
@@ -914,7 +823,6 @@ class UserChatManager:
                 "running": self._running,
                 "running_chat_id": self._active_chat_id,
                 "token_usage": dict(self._active_turn_tokens),
-                "front_door": self._front_door_status_snapshot(),
             }
 
     def create_chat(self, title: Optional[str] = None) -> Dict[str, Any]:
@@ -930,7 +838,6 @@ class UserChatManager:
                 "session_id": None,
                 "pending_hitl": None,
                 "token_usage": _empty_token_usage(),
-                "front_door_status": None,
                 "messages": [],
                 "agent_state": None,
             }
@@ -1215,27 +1122,6 @@ class UserChatManager:
                 agent.set_memory_principal(principal)
         elif hasattr(agent, "set_memory_principal"):
             agent.set_memory_principal(principal)
-        gw_ov = self._front_door_overrides.get("enabled")
-        shadow_ov = self._front_door_overrides.get("shadow")
-        drafts_ov = self._front_door_overrides.get("allow_drafts")
-        fast_ov = self._front_door_overrides.get("fastpath")
-        if (gw_ov is True or shadow_ov is True) and self._memory_service is not None:
-            try:
-                from memory.front_door import FrontDoor
-
-                eff_shadow = (shadow_ov if shadow_ov is not None else False) or (gw_ov is False)
-                agent._front_door = FrontDoor(
-                    self._memory_service,
-                    default_shadow_mode=eff_shadow if shadow_ov is not None or gw_ov is not True else None,
-                    default_allow_drafts=drafts_ov,
-                    default_deterministic_fastpath=fast_ov,
-                )
-                agent._front_door_explicitly_provided = True
-            except Exception:
-                pass
-        elif gw_ov is False and shadow_ov is not True and getattr(agent, "_front_door_explicitly_provided", False):
-            agent._front_door = None
-            agent._front_door_explicitly_provided = False
 
     def _sync_retention_locked(
         self,
@@ -1307,8 +1193,10 @@ class UserChatManager:
                     pass
             self._bind_agent_memory_locked(agent, chat)
             self._agents[cid] = agent
+            self._runtimes[cid] = AtlasRuntime(agent, memory_service=self._memory_service)
         else:
             self._bind_agent_memory_locked(agent, chat)
+            self._runtimes.setdefault(cid, AtlasRuntime(agent, memory_service=self._memory_service))
         return agent
 
     def _make_human_handler(self, chat_id: str) -> Callable[[HumanInterventionRequest], str]:
@@ -1406,7 +1294,6 @@ class UserChatManager:
             "hitl": None,
             "duration_seconds": None,
             "token_usage": _empty_token_usage(),
-            "front_door": None,
             "created_at": time.time(),
         }
         chat["messages"].append(msg)
@@ -1427,7 +1314,6 @@ class UserChatManager:
             "hitl": None,
             "duration_seconds": None,
             "token_usage": _empty_token_usage(),
-            "front_door": None,
             "created_at": time.time(),
         }
         chat["messages"].append(msg)
@@ -1444,7 +1330,8 @@ class UserChatManager:
 
     def _run_worker(self, chat_id: str, agent: Any, prompt: str) -> None:
         try:
-            result = agent.run(prompt)
+            runtime = self._runtimes.get(chat_id)
+            result = runtime.handle_turn(prompt) if runtime is not None else agent.run(prompt)
             with self._lock:
                 chat = self._chats.get(chat_id)
                 if chat is None:
@@ -1506,21 +1393,6 @@ class UserChatManager:
                             mtu["cached_tokens"] += delta_ca
                             mtu["total_tokens"] += delta_tot
                             msg_ref["token_usage"] = mtu
-
-                if hasattr(agent, "get_state"):
-                    try:
-                        st_obj = agent.get_state()
-                        gw_dec = getattr(st_obj, "front_door_decision", None)
-                        if gw_dec is not None and not chat.get("front_door_status"):
-                            gw_stat = _extract_front_door_status(gw_dec)
-                            if gw_stat is not None:
-                                chat["front_door_status"] = gw_stat
-                                self._last_front_door_status = gw_stat
-                                msg_ref2 = self._find_message_locked(chat, self._active_msg_id)
-                                if msg_ref2 is not None and msg_ref2.get("front_door") is None:
-                                    msg_ref2["front_door"] = gw_stat
-                    except Exception:
-                        pass
 
                 active_assistant_msg = None
                 if raw_status == "WAITING_FOR_HUMAN" and isinstance(dumped.get("human_intervention"), dict):
@@ -1753,44 +1625,6 @@ class UserChatManager:
                 msg["token_usage"] = msg_tu
                 token_changed = True
 
-            elif source == "MAIN" and phase == "FRONT_DOOR" and event == "front_door_evaluated":
-                gw_tok = max(0, int(data.get("tokens_used") or 0))
-                disp = str(data.get("disposition") or "")
-                gw_stat = _extract_front_door_status(data, tokens_used=gw_tok)
-                if gw_stat is not None:
-                    self._last_front_door_status = gw_stat
-                    chat["front_door_status"] = gw_stat
-                    msg["front_door"] = gw_stat
-                if gw_tok > 0:
-                    self._active_turn_tokens["front_door_tokens"] += gw_tok
-                    self._active_turn_tokens["total_tokens"] += gw_tok
-                    if data.get("model_used"):
-                        self._active_turn_tokens["llm_calls"] += 1
-                    chat_tu = _normalize_token_usage(chat.get("token_usage"))
-                    chat_tu["front_door_tokens"] += gw_tok
-                    chat_tu["total_tokens"] += gw_tok
-                    if data.get("model_used"):
-                        chat_tu["llm_calls"] += 1
-                    chat["token_usage"] = chat_tu
-                    msg_tu = _normalize_token_usage(msg.get("token_usage"))
-                    msg_tu["front_door_tokens"] += gw_tok
-                    msg_tu["total_tokens"] += gw_tok
-                    if data.get("model_used"):
-                        msg_tu["llm_calls"] += 1
-                    msg["token_usage"] = msg_tu
-                    token_changed = True
-                if disp == "respond":
-                    self._active_turn_tokens["planner_avoided"] += 1
-                    chat_tu = _normalize_token_usage(chat.get("token_usage"))
-                    chat_tu["planner_avoided"] += 1
-                    chat["token_usage"] = chat_tu
-                    msg["phase_label"] = "Answered from saved memory"
-                elif disp == "clarify":
-                    msg["phase_label"] = "Clarifying memory request…"
-                elif disp == "handoff":
-                    msg["phase_label"] = "Planning task…"
-                changed = True
-
             elif source == "MAIN" and phase == "PLANNING" and event in {"plan_created", "continuation_planned", "replanned"}:
                 raw_steps = data.get("steps") or data.get("new_steps") or []
                 existing = {s["id"]: s for s in (msg.get("steps") or []) if isinstance(s, dict) and s.get("id")}
@@ -1859,7 +1693,6 @@ class UserChatManager:
                         "running": self._running,
                         "turn_tokens": dict(self._active_turn_tokens),
                         "chat_tokens": _normalize_token_usage(chat.get("token_usage")),
-                        "front_door_status": chat.get("front_door_status"),
                     }
                 )
             if changed:
@@ -1894,7 +1727,6 @@ class UserChatManager:
                 "running": self._running,
                 "running_chat_id": self._active_chat_id,
                 "token_usage": dict(self._active_turn_tokens),
-                "front_door": self._front_door_status_snapshot(),
             }
         )
 
@@ -2208,7 +2040,6 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
                             "running": init_snap["running"],
                             "running_chat_id": init_snap["running_chat_id"],
                             "token_usage": init_snap.get("token_usage") or _empty_token_usage(),
-                            "front_door": init_snap.get("front_door"),
                         },
                         ensure_ascii=False,
                         default=str,

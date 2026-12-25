@@ -143,8 +143,6 @@
           '<button class="btn btn-primary btn-sm" type="button" data-new-chat>Ask Atlas</button>'
         );
 
-    const gw = mem.front_door || state.front_doorStatus || {};
-    const gwLabel = gw.shadow ? "Shadow" : (gw.enabled ? "On" : "Off");
     const memStatusLabel = memSettings.memory_enabled ? "Enabled" : "Paused";
     const memHtml =
       '<div style="display:flex;flex-direction:column;gap:10px;">' +
@@ -152,12 +150,10 @@
       UI.StatusDot(memSettings.memory_enabled ? "ok" : "warn", "Memory " + memStatusLabel) +
       '<div style="display:flex;gap:6px;">' +
       UI.Badge((mem.count || 0) + " saved", "") +
-      UI.Badge("FrontDoor: " + gwLabel, gw.enabled ? "accent" : "") +
       "</div>" +
       "  </div>" +
       '  <div style="font-size:12.5px;color:var(--muted);">Capture: ' +
       (memSettings.capture_enabled ? "On" : "Off") + " · Retrieval: " + (memSettings.retrieval_enabled ? "On" : "Off") +
-      ((gw.planner_calls_avoided || 0) > 0 ? " · Fast-path saved: " + gw.planner_calls_avoided : "") +
       "  </div>" +
       '  <button class="btn btn-ghost btn-sm" type="button" data-nav="/memory">Review memory</button>' +
       "</div>";
@@ -277,7 +273,6 @@
         let msgMetaHtml = "";
         if (!isUser) {
           const mtu = m.token_usage || {};
-          const gw = m.front_door || null;
           const isMsgLive = m.status === "RUNNING";
           const displayTu = isMsgLive && state.liveTokenUsage ? state.liveTokenUsage : mtu;
           const metaParts = [];
@@ -287,12 +282,6 @@
               UI.formatTokenCount(displayTu.total_tokens || 0) + " tok" +
               ((displayTu.llm_calls || 0) > 0 ? " (" + displayTu.llm_calls + " calls)" : "")
             );
-          }
-          if (gw && gw.disposition) {
-            const gwText = gw.disposition === "respond"
-              ? (gw.fastpath ? "memory fast-path" : "memory answer")
-              : (gw.disposition === "clarify" ? "memory clarify" : "main handoff");
-            metaParts.push(gwText);
           }
           if (metaParts.length || isMsgLive) {
             msgMetaHtml = '<div class="msg-meta-line"' + (isMsgLive ? ' data-msg-token-meta="live"' : "") + ">" +
@@ -322,17 +311,6 @@
             ' <button type="button" data-remove-att="' + i + '" style="border:none;background:none;cursor:pointer;color:inherit;" aria-label="Remove attachment">✕</button></span>';
         }).join("") +
         "</div>"
-      : "";
-
-    const gwStat = activeChat ? activeChat.front_door_status : null;
-    const gwPillHtml = gwStat && gwStat.disposition
-      ? (gwStat.disposition === "respond"
-          ? UI.Badge(gwStat.fastpath ? "Memory fast-path" : "Memory answer", "ok")
-          : (gwStat.disposition === "clarify"
-              ? UI.Badge("Memory clarify", "warn")
-              : (gwStat.shadow_disposition
-                  ? UI.Badge("Shadow: " + gwStat.shadow_disposition, "")
-                  : UI.Badge("MainAgent", "accent"))))
       : "";
 
     const headerBar = activeChat
@@ -496,7 +474,6 @@
       return '<div class="page-container">' + UI.EmptyState("Memory service unavailable", "Memory storage is not active in this session.", "") + "</div>";
     }
     const settings = mem.settings || {};
-    const gw = mem.front_door || state.front_doorStatus || {};
     const items = mem.items || [];
     const rules = mem.learning_rules || [];
 
@@ -508,11 +485,8 @@
       UI.Badge((mem.count || 0) + " items", "accent") +
       UI.Badge("Capture: " + (settings.capture_enabled ? "On" : "Off"), settings.capture_enabled ? "ok" : "warn") +
       UI.Badge("Retrieval: " + (settings.retrieval_enabled ? "On" : "Off"), settings.retrieval_enabled ? "ok" : "warn") +
-      UI.Badge("FrontDoor: " + (gw.shadow ? "Shadow" : (gw.enabled ? "On" : "Off")), gw.enabled ? "ok" : "") +
-      ((gw.planner_calls_avoided || 0) > 0 ? UI.Badge("Saved calls: " + gw.planner_calls_avoided, "accent") : "") +
       "    </div>" +
-      '    <div style="font-size:12.5px;color:var(--muted);">Disabling capture stops Atlas from saving new memories without deleting existing ones. FrontDoor metrics: ' +
-      esc((gw.calls_total || 0) + " checks · " + (gw.fastpath_total || 0) + " fast-path · " + (gw.handoff_total || 0) + " handoffs") + ".</div>" +
+      '    <div style="font-size:12.5px;color:var(--muted);">Disabling capture stops Atlas from saving new memories without deleting existing ones.</div>' +
       "  </div>" +
       '  <div style="display:flex;gap:8px;">' +
       '    <button class="btn btn-ghost btn-sm" type="button" data-mem-refresh>Refresh</button>' +
@@ -615,19 +589,12 @@
         "</div>"
       );
     } else if (sub === "privacy") {
-      const gw = (state.memory && state.memory.front_door) || state.front_doorStatus || {};
       panel = UI.Card(
         "Privacy & Memory",
         '<div style="display:flex;flex-direction:column;gap:14px;">' +
         '  <label class="toggle"><input type="checkbox" data-mem-setting="memory_enabled" ' + (memSettings.memory_enabled ? "checked" : "") + ' /><span>Enable Atlas memory</span></label>' +
         '  <label class="toggle"><input type="checkbox" data-mem-setting="capture_enabled" ' + (memSettings.capture_enabled ? "checked" : "") + ' /><span>Capture new memories from chats</span></label>' +
         '  <label class="toggle"><input type="checkbox" data-mem-setting="retrieval_enabled" ' + (memSettings.retrieval_enabled ? "checked" : "") + ' /><span>Use saved memories in responses</span></label>' +
-        '  <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">' +
-        '    <strong style="font-size:13px;">Memory FrontDoor</strong>' +
-        '    <label class="toggle"><input type="checkbox" data-mem-setting="front_door_enabled" ' + (gw.enabled ? "checked" : "") + ' /><span>Answer read-only memory questions directly (skip full task planner)</span></label>' +
-        '    <label class="toggle"><input type="checkbox" data-mem-setting="front_door_shadow" ' + (gw.shadow ? "checked" : "") + ' /><span>Shadow mode (log front_door route without skipping planner)</span></label>' +
-        '    <label class="toggle"><input type="checkbox" data-mem-setting="front_door_allow_drafts" ' + (gw.allow_drafts ? "checked" : "") + ' /><span>Allow front_door text-only drafts (no sending/external actions)</span></label>' +
-        "  </div>" +
         '  <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;gap:8px;flex-wrap:wrap;">' +
         '    <a class="btn btn-ghost btn-sm" href="/api/memory/export" download="atlas-export.json">Export all data (JSON)</a>' +
         '    <button class="btn btn-danger btn-sm" type="button" data-mem-forget-all>Forget all memories</button>' +
