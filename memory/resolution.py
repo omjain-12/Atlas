@@ -31,6 +31,11 @@ from .models import (
     new_id,
 )
 from .policy import (
+    contains_contact_literal,
+    contains_exact_address,
+    contains_instruction_override,
+    contains_prohibited_sensitive_content,
+    contains_secret_or_gov_id,
     infer_temporal_precision,
     needs_sensitive_escalation,
     validate_proposed_assertion,
@@ -40,6 +45,7 @@ from .registry import (
     POLICY_VERSION,
     PREDICATE_REGISTRY,
     REGISTRY_VERSION,
+    PredicateSpec,
     canonical_predicate,
     compute_slot_key,
     effective_capture_mode,
@@ -429,6 +435,92 @@ def commit_capture_proposal(
             created_ctx_ids.add(cid)
         return cid
 
+    def _resolve_or_materialize_target_entity(
+        display_name: str,
+        spec: PredicateSpec,
+        ckind: ContextKind,
+        cslug: str,
+        org_id_hint: Optional[str],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Safely resolve or materialize missing object_ref when an entity_ref assertion received value_text."""
+        clean = display_name.strip()
+        if not clean:
+            return None, "invalid_entity_ref_shape"
+        if contains_secret_or_gov_id(clean):
+            return None, "prohibited_secret"
+        if contains_exact_address(clean):
+            return None, "prohibited_exact_address"
+        if contains_prohibited_sensitive_content(clean, ckind):
+            return None, "prohibited_sensitive"
+        if contains_instruction_override(clean):
+            return None, "instruction_override_blocked"
+        if contains_contact_literal(clean):
+            return None, "contact_must_use_contact_predicate"
+
+        cid = _ensure_ctx(ckind, cslug)
+        allowed_objs = spec.allowed_objects or ("person",)
+        low = clean.lower()
+
+        # Check existing canonical entities in the same context and allowed object types
+        matches = [
+            e
+            for e in snap.entities
+            if e.context_id == cid
+            and e.entity_type in allowed_objs
+            and (
+                snap.entity_names.get(e.entity_id, "").strip().lower() == low
+                or (
+                    e.entity_type in {"organization", "business"}
+                    and any(
+                        m.subject_entity_id == e.entity_id
+                        and m.predicate == "person.alias"
+                        and m.lifecycle == "current"
+                        and (m.value_text or "").strip().lower() == low
+                        for m in snap.memories
+                    )
+                )
+            )
+        ]
+
+        # Check entities already queued in this capture batch
+        pending_names_by_id = {pid: pname.strip().lower() for pid, _, _, _, pname in pending_name_inserts}
+        for ce in create_entities:
+            if ce.context_id == cid and ce.entity_type in allowed_objs and pending_names_by_id.get(ce.entity_id) == low:
+                if ce not in matches:
+                    matches.append(ce)
+
+        if len(matches) > 1:
+            if org_id_hint:
+                chosen = _disambiguate_by_org(matches, org_id_hint)
+                if chosen is not None:
+                    return chosen.entity_id, None
+            return None, "ambiguous_entity_reference"
+        if len(matches) == 1:
+            return matches[0].entity_id, None
+
+        # Person / character references require an unambiguous existing match; never invent/merge people from value_text
+        non_person_types = [t for t in allowed_objs if t not in {"self", "person", "character"}]
+        if not non_person_types:
+            return None, "unresolved_object_entity"
+
+        new_ent_type = non_person_types[0]
+        new_eid = new_id("ent")
+        new_ent = EntityRecord(
+            owner_id=owner_id,
+            workspace_id=workspace_id,
+            entity_id=new_eid,
+            entity_type=new_ent_type,
+            context_kind=ckind,
+            context_id=cid,
+            is_self=False,
+            created_at=now_iso,
+        )
+        create_entities.append(new_ent)
+        created_ent_ids.add(new_eid)
+        entities_by_id[new_eid] = new_ent
+        pending_name_inserts.append((new_eid, new_ent_type, ckind, cid, clean))
+        return new_eid, None
+
     def _resolve_or_create_org(org_name: str) -> Optional[str]:
         clean = org_name.strip()
         cid = _ensure_ctx("real_world", "real_world")
@@ -715,6 +807,25 @@ def commit_capture_proposal(
         if cand_norm.context_kind != subj_ckind:
             rejected_codes.append("context_mismatch_with_subject")
             continue
+
+        spec_pre = PREDICATE_REGISTRY.get(cand_norm.predicate or "")
+        if (
+            spec_pre is not None
+            and spec_pre.value_type == "entity_ref"
+            and not cand_norm.object_ref
+            and (cand_norm.value_text or "").strip()
+        ):
+            resolved_target_id, norm_err = _resolve_or_materialize_target_entity(
+                cand_norm.value_text.strip(),
+                spec_pre,
+                cand_norm.context_kind,
+                cand_norm.context_slug,
+                quals.organization_id,
+            )
+            if norm_err or not resolved_target_id:
+                rejected_codes.append(norm_err or "invalid_entity_ref_shape")
+                continue
+            cand_norm = cand_norm.model_copy(update={"object_ref": resolved_target_id, "value_text": None})
 
         obj_id: Optional[str] = None
         obj_type: Optional[EntityType] = None

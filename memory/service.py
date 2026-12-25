@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
@@ -670,7 +671,21 @@ class MemoryService:
         ts = source_time or self.clock()
         det = deterministic_parse_controls_and_explicit_saves(user_message)
         proposal = det
-        if proposal is None and self.llm is not None:
+        looks_read_only = bool(
+            re.search(
+                r"^\s*(?:what|who|where|when|which|why|how|do\s+i|can\s+i|could\s+i|tell\s+me|show\s+me|find|check|look\s+up)\b",
+                user_message or "",
+                re.IGNORECASE,
+            )
+            or (user_message or "").strip().endswith("?")
+        )
+        has_memory_write_cue = bool(
+            re.search(r"\b(?:remember|save|store|keep\s+in\s+memory|note\s+that|correct|update)\b", user_message or "", re.IGNORECASE)
+        )
+        has_action_cue = bool(
+            re.search(r"\b(?:send|open|browse|search|create|schedule|buy|pay|submit|run|download|upload)\b", user_message or "", re.IGNORECASE)
+        )
+        if proposal is None and self.llm is not None and (has_memory_write_cue or not looks_read_only) and not has_action_cue:
             try:
                 snap = load_resolution_snapshot(self.store, principal.owner_id, principal.workspace_id)
                 proposal, tokens = self.llm.extract_proposals(

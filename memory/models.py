@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 import uuid
 
@@ -889,6 +890,212 @@ class EphemeralStepContext(BaseModel):
     nonpersistent: bool = True
 
 
+class FrontDoorDisposition(str, Enum):
+    RESPOND = "respond"
+    CLARIFY = "clarify"
+    HANDOFF = "handoff"
+
+
+class FrontDoorReasonCode(str, Enum):
+    DETERMINISTIC_FASTPATH = "deterministic_fastpath"
+    CONTROL_PRECEDENCE = "control_precedence"
+    EXTERNAL_ACTION_CUE = "external_action_cue"
+    FRESH_INFO_REQUIRED = "fresh_info_required"
+    BROWSER_CAPABILITY_REQUIRED = "browser_capability_required"
+    DESKTOP_CAPABILITY_REQUIRED = "desktop_capability_required"
+    MULTI_STEP_TASK = "multi_step_task"
+    DRAFT_ALLOWED = "draft_allowed"
+    DRAFT_DISABLED = "draft_disabled"
+    FRONT_DOOR_DISABLED = "front_door_disabled"
+    SHADOW_MODE = "shadow_mode"
+    FRONT_DOOR_MODEL_ANSWER = "front_door_model_answer"
+    FRONT_DOOR_MODEL_HANDOFF = "front_door_model_handoff"
+    FRONT_DOOR_MODEL_CLARIFY = "front_door_model_clarify"
+    INVALID_MODEL_OUTPUT = "invalid_model_output"
+    UNSUPPORTED_CLAIM = "unsupported_claim"
+    UNVERIFIED_MEMORY_REF = "unverified_memory_ref"
+    CONTACT_DISCLOSURE_RESTRICTED = "contact_disclosure_restricted"
+    AMBIGUOUS_IDENTITY_OR_CONFLICT = "ambiguous_identity_or_conflict"
+    MISSING_REQUIRED_SLOT = "missing_required_slot"
+    TRAVERSAL_INCOMPLETE = "traversal_incomplete"
+    GENERATION_MISMATCH = "generation_mismatch"
+    MEMORY_DB_UNAVAILABLE = "memory_db_unavailable"
+    FRONT_DOOR_TIMEOUT = "front_door_timeout"
+    NO_MATCHING_MEMORY = "no_matching_memory"
+    GUEST_OR_TEMP_RESTRICTED = "guest_or_temp_restricted"
+    OUT_OF_FRONT_DOOR_BUDGET = "out_of_front_door_budget"
+
+
+FrontDoorCapability = Literal["main", "browser", "desktop"]
+
+
+class MemoryIntentHints(BaseModel):
+    """Advisory deterministic query-planning hints extracted from user text."""
+
+    raw_user_query: str = ""
+    target_predicates: List[str] = Field(default_factory=list)
+    target_entities: List[str] = Field(default_factory=list)
+    required_slots: List[RequiredSlot] = Field(default_factory=list)
+    contact_access_intent: Literal["none", "lookup", "draft_handoff", "task_use"] = "none"
+    history_requested: bool = False
+    is_memory_question: bool = False
+    is_draft_request: bool = False
+    is_inspect_request: bool = False
+    mode_hint: Optional[RetrievalMode] = None
+    lexical_query: Optional[str] = None
+
+
+class MemoryTurnRequest(BaseModel):
+    """Host-supplied request context for constructing a typed MemoryQueryPlan."""
+
+    principal: PrincipalScope
+    task_id: str = ""
+    turn_id: str = ""
+    raw_user_text: str = ""
+    recent_turns: List[ChatMessageContext] = Field(default_factory=list)
+    current_objective: str = ""
+    control_proposal: Optional[Any] = None
+    requested_purpose: str = "planning"
+    contact_access_intent: Optional[Literal["none", "lookup", "draft_handoff", "task_use"]] = None
+    retention_mode: RetentionMode = "normal"
+    is_waiting_for_human: bool = False
+    is_replan: bool = False
+    base_query_plan: Optional[MemoryQueryPlan] = None
+    mode_hint: Optional[RetrievalMode] = None
+    target_predicates: Optional[List[str]] = None
+    explicit_entity_refs: Optional[List[str]] = None
+    required_slots: Optional[List[Union[RequiredSlot, str]]] = None
+    allowed_context_kinds: Optional[List[ContextKind]] = None
+    temporal_filter: Optional[TemporalFilter] = None
+    include_history: Optional[bool] = None
+    semantic_mode: Optional[SemanticMode] = None
+    token_budget: Optional[int] = None
+    retrieval_deadline: Optional[str] = None
+
+
+class FrontDoorRequest(BaseModel):
+    """Bounded input to the conditional memory-only front door."""
+
+    principal: PrincipalScope
+    conversation_id: str = ""
+    task_id: str = ""
+    turn_id: str = ""
+    message_pos: int = 0
+    user_text: str
+    recent_turns: List[ChatMessageContext] = Field(default_factory=list)
+    current_objective: str = ""
+    control_proposal: Optional[Any] = None
+    control_receipt: Optional[Any] = None
+    retention_mode: RetentionMode = "normal"
+    diagnostic_mode: DiagnosticMode = "minimized"
+    is_waiting_for_human: bool = False
+    allow_drafts: Optional[bool] = None
+    allow_contact_reveal: bool = False
+    shadow_mode: Optional[bool] = None
+    deterministic_fastpath: Optional[bool] = None
+    max_tokens: Optional[int] = None
+    timeout_ms: Optional[int] = None
+    allowed_context_kinds: Optional[List[ContextKind]] = None
+    temporal_filter: Optional[TemporalFilter] = None
+    include_history: Optional[bool] = None
+    semantic_mode: Optional[SemanticMode] = None
+    bundle_token_budget: Optional[int] = None
+    input_budget_tokens: int = 2000
+    output_budget_tokens: int = 512
+    handoff_budget_bytes: int = 12000
+
+
+class FrontDoorPolicyContext(StrictModel):
+    """Bounded host policy metadata passed to the memory-only model."""
+
+    owner_id: str
+    workspace_id: str
+    retention_mode: RetentionMode = "normal"
+    is_guest: bool = False
+    temporary_session: bool = False
+    allow_drafts: bool = False
+    allow_contact_reveal: bool = False
+    external_action_detected: bool = False
+    fresh_info_detected: bool = False
+    required_capabilities_hint: List[FrontDoorCapability] = Field(default_factory=list)
+    max_output_tokens: int = 512
+    timeout_ms: int = 1500
+
+
+class MemoryAnswer(StrictModel):
+    """Supported memory answer payload before host disposition rendering."""
+
+    text: str
+    memory_refs: List[Tuple[str, int]] = Field(default_factory=list)
+    unsupported_claims: List[str] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
+
+
+class FrontDoorModelOutput(StrictModel):
+    """Strict schema expected from the bounded memory-only model."""
+
+    disposition: FrontDoorDisposition
+    response_text: Optional[str] = None
+    memory_refs: List[Tuple[str, int]] = Field(default_factory=list)
+    unsupported_claims: List[str] = Field(default_factory=list)
+    clarification_question: Optional[str] = None
+    handoff_reason: Optional[str] = None
+    required_capabilities: List[FrontDoorCapability] = Field(default_factory=list)
+    missing_slots: List[str] = Field(default_factory=list)
+    confidence: Optional[float] = None
+    reason_codes: List[str] = Field(default_factory=list)
+
+
+class FrontDoorDecision(StrictModel):
+    """Authoritative host-validated front_door route decision."""
+
+    schema_version: int = 1
+    disposition: FrontDoorDisposition
+    response_text: Optional[str] = None
+    clarification_question: Optional[str] = None
+    handoff_reason: Optional[str] = None
+    required_capabilities: List[FrontDoorCapability] = Field(default_factory=list)
+    memory_refs: List[Tuple[str, int]] = Field(default_factory=list)
+    missing_slots: List[str] = Field(default_factory=list)
+    conflict_refs: List[Tuple[str, int]] = Field(default_factory=list)
+    confidence: Optional[float] = None
+    policy_reason_codes: List[str] = Field(default_factory=list)
+    bundle_id: Optional[str] = None
+    bundle_generation: Optional[int] = None
+    model_used: bool = False
+    model_name: Optional[str] = None
+
+
+class MainAgentHandoff(StrictModel):
+    """One-way typed handoff from FrontDoor to MainAgent/MainPlanner."""
+
+    schema_version: int = 1
+    original_objective: str
+    query_plan: Optional[MemoryQueryPlan] = None
+    bundle_id: Optional[str] = None
+    bundle_generation: Optional[int] = None
+    bundle_deletion_generation: Optional[int] = None
+    handoff_reason: Optional[str] = None
+    required_capabilities: List[FrontDoorCapability] = Field(default_factory=list)
+    reason_codes: List[str] = Field(default_factory=list)
+    missing_slots: List[str] = Field(default_factory=list)
+    conflict_refs: List[Tuple[str, int]] = Field(default_factory=list)
+    retention_mode: RetentionMode = "normal"
+
+
+class FrontDoorResult(BaseModel):
+    """Complete result envelope returned by FrontDoor.evaluate_turn."""
+
+    decision: FrontDoorDecision
+    bundle: Optional[MemoryContextBundle] = None
+    query_plan: Optional[MemoryQueryPlan] = None
+    answer: Optional[MemoryAnswer] = None
+    handoff: Optional[MainAgentHandoff] = None
+    latency_ms: float = 0.0
+    tokens_used: int = 0
+    shadow_decision: Optional[FrontDoorDecision] = None
+
+
 class MemoryMetrics(BaseModel):
     """Content-free observability counters."""
 
@@ -904,3 +1111,16 @@ class MemoryMetrics(BaseModel):
     conflicts_detected: int = 0
     revoked_grants: int = 0
     cleanup_failures: int = 0
+    front_door_calls_total: int = 0
+    front_door_model_calls_total: int = 0
+    front_door_route_counts: Dict[str, int] = Field(default_factory=dict)
+    front_door_deterministic_fastpath_total: int = 0
+    front_door_invalid_model_output_total: int = 0
+    front_door_unsupported_claim_total: int = 0
+    front_door_fallback_total: int = 0
+    front_door_handoff_total: int = 0
+    front_door_latency_ms: float = 0.0
+    front_door_tokens_used: int = 0
+    main_planner_calls_avoided: int = 0
+    front_door_bundle_generation_mismatch_total: int = 0
+    front_door_answer_rejected_reason_counts: Dict[str, int] = Field(default_factory=dict)

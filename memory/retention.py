@@ -54,6 +54,12 @@ _CONTENT_FIELDS = {
     "evidence",
     "result",
     "task",
+    "response_text",
+    "final_answer",
+    "clarification_question",
+    "handoff_reason",
+    "original_objective",
+    "user_text",
 }
 _MINIMIZED_ALLOWED_FIELDS = {
     "schema_version",
@@ -171,6 +177,19 @@ _MINIMIZED_ALLOWED_FIELDS = {
     "workspace_id",
     "bundle_id",
     "retrieval_mode",
+    "disposition",
+    "shadow_disposition",
+    "bundle_generation",
+    "model_used",
+    "model_name",
+    "fact_count",
+    "conflict_count",
+    "missing_slot_count",
+    "latency_ms",
+    "tokens_used",
+    "policy_reason_codes",
+    "required_capabilities",
+    "missing_slots",
 }
 _MINIMIZED_ALLOWED_CONTAINERS = {
     "data",
@@ -207,6 +226,9 @@ _MINIMIZED_ALLOWED_CONTAINERS = {
     "memory_evidence",
     "candidates",
     "channels_used",
+    "policy_reason_codes",
+    "required_capabilities",
+    "missing_slots",
 }
 _NEVER_PERSIST_FIELDS = {
     "memory_context",
@@ -218,6 +240,10 @@ _NEVER_PERSIST_FIELDS = {
     "ephemeral_sensitive_values",
     "contact_values",
     "permitted_contact_refs",
+    "front_door_decision",
+    "front_door_handoff",
+    "shadow_decision",
+    "front_door_prompt",
 }
 
 

@@ -177,7 +177,14 @@ def build_extraction_prompt(
     known_entity_names: List[str],
     source_time: str,
 ) -> str:
-    preds = ", ".join(sorted(PREDICATE_REGISTRY))
+    scalar_preds = ", ".join(
+        name for name, spec in sorted(PREDICATE_REGISTRY.items()) if spec.value_type != "entity_ref"
+    )
+    entity_ref_preds = "; ".join(
+        f"{name} -> allowed object entity_type: {list(spec.allowed_objects)}"
+        for name, spec in sorted(PREDICATE_REGISTRY.items())
+        if spec.value_type == "entity_ref"
+    )
     turns_txt = "\n".join(f"{t.role.upper()}: {t.content}" for t in recent_turns[-6:]) or "(none)"
     rules_txt = (
         "\n".join(
@@ -197,8 +204,12 @@ def build_extraction_prompt(
         "4. Contacts (`contact.email`, `contact.phone`) require explicit save intent (`capture_mode='explicit'`).\n"
         "5. Exclude credentials, secrets, government IDs, exact street addresses, real-person health/finance/religion/child details, "
         "drafts/quotations/hypotheticals (`is_hypothetical_or_draft=true`), and negated claims (`is_negated=true` unless correction).\n"
-        f"6. Allowed predicates ONLY: [{preds}]. Put residual approved context in `proposed_notes`.\n"
-        "7. Use `person.name` on `subject_ref='self'` for the user's own name, `location.birth_city` for hometown/originally-from, `location.residence_city` for current city, and `qualifiers.organization_name` for `relationship.reports_to` at an organization.\n"
+        f"6. Allowed scalar/structured predicates (use value_text / schedule_value / location_value): [{scalar_preds}]. "
+        f"Allowed entity-reference predicates (MUST emit a `proposed_entities` item with an allowed `entity_type` and set `object_ref` to its `temp_ref`, leaving `value_text=null`): [{entity_ref_preds}]. "
+        "Put residual approved context in `proposed_notes`.\n"
+        "7. Examples: `person.name` on `subject_ref='self'` for the user's own name; `location.birth_city` / `location.residence_city` for cities; "
+        "`education.institution` (school/college/university) and `employment.organization` require a `proposed_entities` entry (`entity_type='organization'`) linked via `object_ref`; "
+        "`relationship.reports_to` requires a `proposed_entities` person linked via `object_ref` (with optional `qualifiers.organization_name`).\n"
         f"SOURCE_TIME: {source_time}\n"
         f"KNOWN_ENTITY_NAMES: {', '.join(known_entity_names[:40]) or '(none)'}\n"
         f"ACTIVE_RULES:\n{rules_txt}\n"
