@@ -240,10 +240,6 @@ _NEVER_PERSIST_FIELDS = {
     "ephemeral_sensitive_values",
     "contact_values",
     "permitted_contact_refs",
-    "front_door_decision",
-    "front_door_handoff",
-    "shadow_decision",
-    "front_door_prompt",
 }
 
 
