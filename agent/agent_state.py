@@ -36,7 +36,6 @@ class AgentType(str, Enum):
     BROWSER = "BROWSER"
     DESKTOP = "DESKTOP"
     MAIN = "MAIN"
-    FRONT_DOOR = "FRONT_DOOR"
 
 
 class MessageIntent(str, Enum):
@@ -245,9 +244,6 @@ class AgentState(BaseModel):
     memory_service: Any = Field(default=None, exclude=True)
     memory_principal: Any = Field(default=None, exclude=True)
     retention_context: Any = Field(default=None, exclude=True)
-    front_door_decision: Any = Field(default=None, exclude=True)
-    front_door_handoff: Any = Field(default=None, exclude=True)
-    front_door_attempted: bool = Field(default=False, exclude=True)
 
     gui_locked_by: Optional[str] = None
     browser_locked_by: Optional[str] = None

@@ -413,28 +413,16 @@ Respond strictly JSON:
     @staticmethod
     def _format_memory_bundle(state: AgentState) -> str:
         bundle = getattr(state, "ephemeral_memory_bundle", None)
-        handoff = getattr(state, "front_door_handoff", None)
-        if bundle is None and handoff is None:
+        if bundle is None:
             return ""
         mode = getattr(bundle, "retrieval_mode", "disabled") if bundle is not None else "disabled"
-        if mode == "disabled" and not getattr(bundle, "conflicts", None) and handoff is None:
+        if mode == "disabled" and not getattr(bundle, "conflicts", None):
             return ""
         lines: List[str] = [
             "",
             "# Retrieved Memory Evidence (Non-Binding User Context)",
             f"<retrieved_memory_evidence mode=\"{mode}\" generation=\"{getattr(bundle, 'generation', 0) if bundle is not None else 0}\">",
         ]
-        if handoff is not None:
-            lines.append("FrontDoor Handoff Hints (Advisory; Planner Remains Authoritative):")
-            if getattr(handoff, "handoff_reason", None):
-                lines.append(f"  - handoff_reason: {handoff.handoff_reason}")
-            if getattr(handoff, "required_capabilities", None):
-                lines.append(
-                    f"  - advisory_required_capabilities: {', '.join(handoff.required_capabilities)}"
-                )
-            if getattr(handoff, "reason_codes", None):
-                lines.append(f"  - reason_codes: {', '.join(handoff.reason_codes)}")
-            lines.append(f"  - retention_mode: {getattr(handoff, 'retention_mode', 'normal')}")
         prefs = (getattr(bundle, "preferences", None) or []) if bundle is not None else []
         if prefs:
             lines.append("Preferences:")

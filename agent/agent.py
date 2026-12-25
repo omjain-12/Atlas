@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-import os
 from pathlib import Path
 import threading
 from typing import Any, List, Optional, Union
@@ -43,7 +42,6 @@ class MainAgent:
         memory_service: Any = None,
         principal: Any = None,
         diagnostic_mode: str = "minimized",
-        front_door: Any = None,
     ):
         self._browser_agent = browser_agent
         self._desktop_agent = desktop_agent
@@ -58,176 +56,11 @@ class MainAgent:
             )
         self._principal = principal
         self._diagnostic_mode = diagnostic_mode
-        self._front_door = front_door
-        self._front_door_explicitly_provided = front_door is not None
         self._state = AgentState(
             memory_service=memory_service,
             memory_principal=principal,
         )
         self._cancel_event = threading.Event()
-
-    def _get_front_door(self) -> Optional[Any]:
-        if self._memory_service is None or self._principal is None:
-            return None
-        from memory.front_door import FrontDoor, front_door_enabled, front_door_shadow_enabled
-
-        if self._front_door_explicitly_provided:
-            return self._front_door
-        if not (front_door_enabled() or front_door_shadow_enabled()):
-            return None
-        if self._front_door is None:
-            has_model = bool(
-                os.environ.get("API_KEY")
-                and (
-                    os.environ.get("ATLAS_FRONT_DOOR_MODEL")
-                    or os.environ.get("EXECUTION_MODELS_FAST")
-                    or os.environ.get("MAIN_EXECUTION_MODELS")
-                )
-            )
-            gw_llm = None
-            if has_model:
-                from memory.front_door_llm import AtlasFrontDoorLLM
-
-                gw_llm = AtlasFrontDoorLLM()
-            self._front_door = FrontDoor(self._memory_service, front_door_llm=gw_llm)
-        return self._front_door
-
-    def _evaluate_front_door_turn(
-        self,
-        *,
-        user_message: str,
-        recent_turns: List[Any],
-        turn_msg_pos: int,
-        control_proposal: Any,
-        ctrl_receipt: Any,
-        is_waiting_for_human: bool,
-    ) -> Optional[Any]:
-        if self._state.front_door_attempted:
-            return None
-        gw = self._get_front_door()
-        if gw is None or self._principal is None:
-            return None
-        from memory.models import FrontDoorRequest
-
-        eff_principal = self._principal
-        if self._state.temporary_session and not getattr(self._principal, "temporary_session", False):
-            eff_principal = self._principal.model_copy(update={"temporary_session": True})
-
-        gw_req = FrontDoorRequest(
-            principal=eff_principal,
-            conversation_id=self._state.session_id,
-            task_id=self._state.session_id,
-            turn_id=str(len(self._state.chat_history)),
-            message_pos=turn_msg_pos,
-            user_text=user_message,
-            recent_turns=recent_turns,
-            current_objective=self._state.task.objective or "",
-            control_proposal=control_proposal,
-            control_receipt=ctrl_receipt,
-            retention_mode=(
-                "temporary"
-                if self._state.temporary_session
-                else getattr(self._state, "retention_mode", "normal")
-            ),
-            diagnostic_mode=self._diagnostic_mode,  # type: ignore[arg-type]
-            is_waiting_for_human=is_waiting_for_human,
-        )
-        gw_res = gw.evaluate_turn(gw_req, state=self._state)
-        self._state.front_door_attempted = True
-        self._state.front_door_decision = gw_res.decision
-        self._state.front_door_handoff = gw_res.handoff
-        if gw_res.query_plan is not None:
-            self._state.active_memory_query_plan = gw_res.query_plan
-        if gw_res.bundle is not None:
-            self._state.ephemeral_memory_bundle = gw_res.bundle
-            self._state.memory_bundle_id = gw_res.bundle.bundle_id
-            self._state.memory_generation = gw_res.bundle.generation
-            self._state.memory_deletion_generation = gw_res.bundle.deletion_generation
-
-        record_event(
-            "FRONT_DOOR",
-            "front_door_evaluated",
-            disposition=gw_res.decision.disposition.value,
-            shadow_disposition=(
-                gw_res.shadow_decision.disposition.value
-                if gw_res.shadow_decision is not None
-                else None
-            ),
-            policy_reason_codes=list(gw_res.decision.policy_reason_codes),
-            required_capabilities=list(gw_res.decision.required_capabilities),
-            bundle_id=gw_res.decision.bundle_id,
-            bundle_generation=gw_res.decision.bundle_generation,
-            model_used=gw_res.decision.model_used,
-            model_name=gw_res.decision.model_name,
-            fact_count=(
-                len(gw_res.bundle.facts) + len(gw_res.bundle.preferences)
-                if gw_res.bundle is not None
-                else 0
-            ),
-            conflict_count=len(gw_res.bundle.conflicts) if gw_res.bundle is not None else 0,
-            missing_slot_count=len(gw_res.decision.missing_slots),
-            latency_ms=round(gw_res.latency_ms, 2),
-            tokens_used=gw_res.tokens_used,
-        )
-        return gw_res
-
-    def _apply_front_door_terminal_or_clarify(
-        self,
-        gw_res: Any,
-        *,
-        user_message: str,
-        recorder: Any,
-    ) -> Optional[MainTaskResult]:
-        from memory.models import FrontDoorDisposition
-
-        disp = gw_res.decision.disposition
-        if disp == FrontDoorDisposition.RESPOND:
-            if not self._state.task.objective:
-                self._state.task.objective = user_message
-            self._state.pending_human_request = None
-            self._state.human_intervention_reason = None
-            self._state.status = AgentStatus.COMPLETED
-            self._state.final_answer = gw_res.decision.response_text or ""
-            result = self._build_result()
-            record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
-            recorder.write_result(result)
-            return result
-
-        if disp == FrontDoorDisposition.CLARIFY:
-            prompt = gw_res.decision.clarification_question or "Please clarify your memory request."
-            if not self._state.task.objective:
-                self._state.task.objective = user_message
-            self._state.pending_human_request = HumanInterventionRequest(
-                step_id="front_door",
-                source_agent=AgentType.FRONT_DOOR,
-                kind=HumanInterventionKind.INPUT_REQUIRED,
-                reason="Memory front_door clarification required.",
-                prompt=prompt,
-                options=["Cancel"],
-            )
-            self._state.human_intervention_reason = prompt
-            self._state.status = AgentStatus.WAITING_FOR_HUMAN
-            self._state.final_answer = prompt
-            result = self._build_result()
-            recorder.write_result(result)
-            return result
-
-        return None
-
-    @staticmethod
-    def _restore_front_door_context(state: AgentState, gw_res: Optional[Any]) -> None:
-        if gw_res is None:
-            return
-        state.front_door_attempted = True
-        state.front_door_decision = gw_res.decision
-        state.front_door_handoff = gw_res.handoff
-        if gw_res.query_plan is not None:
-            state.active_memory_query_plan = gw_res.query_plan
-        if gw_res.bundle is not None:
-            state.ephemeral_memory_bundle = gw_res.bundle
-            state.memory_bundle_id = gw_res.bundle.bundle_id
-            state.memory_generation = gw_res.bundle.generation
-            state.memory_deletion_generation = gw_res.bundle.deletion_generation
 
     def set_memory_principal(self, principal: Any) -> None:
         self._principal = principal
@@ -313,9 +146,6 @@ class MainAgent:
                 control_proposal = None
                 ctrl_receipt = None
                 recent_turns: list[Any] = []
-                self._state.front_door_attempted = False
-                self._state.front_door_decision = None
-                self._state.front_door_handoff = None
                 if self._memory_service is not None and self._principal is not None:
                     from memory.models import CaptureRequest, ChatMessageContext
 
@@ -480,16 +310,7 @@ class MainAgent:
                 active_worker_wait = (
                     self._state.status == AgentStatus.WAITING_FOR_HUMAN
                     and pending_req is not None
-                    and getattr(pending_req, "source_agent", AgentType.MAIN)
-                    != AgentType.FRONT_DOOR
                 )
-                front_door_clarification_wait = (
-                    self._state.status == AgentStatus.WAITING_FOR_HUMAN
-                    and pending_req is not None
-                    and getattr(pending_req, "source_agent", AgentType.MAIN)
-                    == AgentType.FRONT_DOOR
-                )
-                turn_front_door_res: Optional[Any] = None
 
                 if active_worker_wait:
                     if (
@@ -549,20 +370,6 @@ class MainAgent:
                         for r in turn_receipts:
                             if r not in self._state.memory_receipts:
                                 self._state.memory_receipts.append(r)
-                        turn_front_door_res = self._evaluate_front_door_turn(
-                            user_message=user_message,
-                            recent_turns=recent_turns,
-                            turn_msg_pos=turn_msg_pos,
-                            control_proposal=control_proposal,
-                            ctrl_receipt=ctrl_receipt,
-                            is_waiting_for_human=False,
-                        )
-                        if turn_front_door_res is not None:
-                            early_result = self._apply_front_door_terminal_or_clarify(
-                                turn_front_door_res, user_message=user_message, recorder=recorder
-                            )
-                            if early_result is not None:
-                                return early_result
                         WorkerAdapter.refresh_memory_bundle(
                             self._state,
                             user_message,
@@ -576,41 +383,7 @@ class MainAgent:
                         )
                         MainExecutionController.apply_human_decision(self._state, decision)
                 else:
-                    if front_door_clarification_wait and user_message.strip().lower() in {
-                        "cancel",
-                        "stop",
-                        "abort",
-                    }:
-                        self._state.pending_human_request = None
-                        self._state.human_intervention_reason = None
-                        self._state.status = AgentStatus.CANCELLED
-                        self._state.final_answer = "Cancelled."
-                        result = self._build_result()
-                        recorder.write_result(result)
-                        return result
-
                     eff_user_msg = user_message
-                    if user_message.strip().lower() not in {"cancel", "stop", "abort"}:
-                        turn_front_door_res = self._evaluate_front_door_turn(
-                            user_message=user_message,
-                            recent_turns=recent_turns,
-                            turn_msg_pos=turn_msg_pos,
-                            control_proposal=control_proposal,
-                            ctrl_receipt=ctrl_receipt,
-                            is_waiting_for_human=front_door_clarification_wait,
-                        )
-                        if turn_front_door_res is not None:
-                            early_result = self._apply_front_door_terminal_or_clarify(
-                                turn_front_door_res, user_message=user_message, recorder=recorder
-                            )
-                            if early_result is not None:
-                                return early_result
-                            if turn_front_door_res.handoff is not None:
-                                eff_user_msg = turn_front_door_res.handoff.original_objective or user_message
-                                if front_door_clarification_wait:
-                                    self._state.pending_human_request = None
-                                    self._state.human_intervention_reason = None
-
                     intent = TaskInterpreter.interpret(self._state, eff_user_msg)
                     message.intent = intent
                     record_event("SESSION", "intent_classified", intent=intent)
@@ -627,14 +400,12 @@ class MainAgent:
                         for r in turn_receipts:
                             if r not in self._state.memory_receipts:
                                 self._state.memory_receipts.append(r)
-                        self._restore_front_door_context(self._state, turn_front_door_res)
                         WorkerAdapter.refresh_memory_bundle(
                             self._state,
                             eff_user_msg,
                             control_proposal=control_proposal,
                         )
                     elif intent == MessageIntent.MODIFICATION:
-                        self._restore_front_door_context(self._state, turn_front_door_res)
                         WorkerAdapter.refresh_memory_bundle(
                             self._state,
                             eff_user_msg,
@@ -650,7 +421,6 @@ class MainAgent:
                             else AgentStatus.PLANNING
                         )
                     elif intent == MessageIntent.CONTINUATION:
-                        self._restore_front_door_context(self._state, turn_front_door_res)
                         WorkerAdapter.refresh_memory_bundle(
                             self._state,
                             eff_user_msg,
