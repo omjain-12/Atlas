@@ -60,7 +60,12 @@ class EmbeddingIndexWorker:
                 attached += 1
             except Exception as exc:
                 failed += 1
-                self.store.fail_embedding_job(job["job_id"], str(exc), retry=True)
+                message = str(exc)
+                retryable = not any(
+                    marker in message.casefold()
+                    for marker in ("stale", "guard rejected", "restricted", "unavailable")
+                )
+                self.store.fail_embedding_job(job["job_id"], message, retry=retryable)
         return {"claimed": len(jobs), "processed": processed, "attached": attached, "failed": failed}
 
     def reconcile_pending(self) -> int:
