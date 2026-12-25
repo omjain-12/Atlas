@@ -36,6 +36,7 @@ class AgentType(str, Enum):
     BROWSER = "BROWSER"
     DESKTOP = "DESKTOP"
     MAIN = "MAIN"
+    FRONT_DOOR = "FRONT_DOOR"
 
 
 class MessageIntent(str, Enum):
@@ -235,6 +236,7 @@ class AgentState(BaseModel):
     memory_deletion_generation: int = 0
     memory_dependencies: List[str] = Field(default_factory=list)
     memory_receipts: List[Dict[str, Any]] = Field(default_factory=list)
+    next_message_pos: int = 0
     temporary_session: bool = False
     retention_mode: str = "normal"
     ephemeral_memory_bundle: Any = Field(default=None, exclude=True)
@@ -243,6 +245,9 @@ class AgentState(BaseModel):
     memory_service: Any = Field(default=None, exclude=True)
     memory_principal: Any = Field(default=None, exclude=True)
     retention_context: Any = Field(default=None, exclude=True)
+    front_door_decision: Any = Field(default=None, exclude=True)
+    front_door_handoff: Any = Field(default=None, exclude=True)
+    front_door_attempted: bool = Field(default=False, exclude=True)
 
     gui_locked_by: Optional[str] = None
     browser_locked_by: Optional[str] = None
@@ -272,11 +277,18 @@ class AgentState(BaseModel):
     run_dir: str = ""
     trace_path: Optional[str] = None
 
+    def allocate_message_pos(self) -> int:
+        """Return a strictly monotonic 1-based message position across turns and HITL replies."""
+        pos = max(len(self.chat_history), int(self.next_message_pos) + 1)
+        self.next_message_pos = pos
+        return pos
+
     def reset_for_new_task(self, objective: str) -> None:
         """Reset per-task state in-place while preserving session identity and logs."""
         fresh = AgentState(
             session_id=self.session_id,
             chat_history=self.chat_history,
+            next_message_pos=self.next_message_pos,
             run_dir=self.run_dir,
             trace_path=self.trace_path,
             temporary_session=self.temporary_session,

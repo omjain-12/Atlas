@@ -413,24 +413,36 @@ Respond strictly JSON:
     @staticmethod
     def _format_memory_bundle(state: AgentState) -> str:
         bundle = getattr(state, "ephemeral_memory_bundle", None)
-        if bundle is None:
+        handoff = getattr(state, "front_door_handoff", None)
+        if bundle is None and handoff is None:
             return ""
-        mode = getattr(bundle, "retrieval_mode", "disabled")
-        if mode == "disabled" and not getattr(bundle, "conflicts", None):
+        mode = getattr(bundle, "retrieval_mode", "disabled") if bundle is not None else "disabled"
+        if mode == "disabled" and not getattr(bundle, "conflicts", None) and handoff is None:
             return ""
         lines: List[str] = [
             "",
             "# Retrieved Memory Evidence (Non-Binding User Context)",
-            f"<retrieved_memory_evidence mode=\"{mode}\" generation=\"{getattr(bundle, 'generation', 0)}\">",
+            f"<retrieved_memory_evidence mode=\"{mode}\" generation=\"{getattr(bundle, 'generation', 0) if bundle is not None else 0}\">",
         ]
-        prefs = getattr(bundle, "preferences", None) or []
+        if handoff is not None:
+            lines.append("FrontDoor Handoff Hints (Advisory; Planner Remains Authoritative):")
+            if getattr(handoff, "handoff_reason", None):
+                lines.append(f"  - handoff_reason: {handoff.handoff_reason}")
+            if getattr(handoff, "required_capabilities", None):
+                lines.append(
+                    f"  - advisory_required_capabilities: {', '.join(handoff.required_capabilities)}"
+                )
+            if getattr(handoff, "reason_codes", None):
+                lines.append(f"  - reason_codes: {', '.join(handoff.reason_codes)}")
+            lines.append(f"  - retention_mode: {getattr(handoff, 'retention_mode', 'normal')}")
+        prefs = (getattr(bundle, "preferences", None) or []) if bundle is not None else []
         if prefs:
             lines.append("Preferences:")
             for p in prefs:
                 lines.append(
                     f"  - [{p.memory_id} rev={p.revision} | {p.source_class} | {p.source_time}] {p.rendered_claim}"
                 )
-        facts = getattr(bundle, "facts", None) or []
+        facts = (getattr(bundle, "facts", None) or []) if bundle is not None else []
         if facts:
             lines.append("Facts:")
             for f in facts:
@@ -438,7 +450,7 @@ Respond strictly JSON:
                 lines.append(
                     f"  - [{f.memory_id} rev={f.revision} | {f.lifecycle}{temporal} | {f.source_class} | {f.source_time}] {f.rendered_claim}"
                 )
-        paths = getattr(bundle, "relation_paths", None) or []
+        paths = (getattr(bundle, "relation_paths", None) or []) if bundle is not None else []
         if paths:
             lines.append("Relationships:")
             for rp in paths:
@@ -447,7 +459,7 @@ Respond strictly JSON:
                 org_tag = f" org={rp.organization_name}" if getattr(rp, "organization_name", None) else ""
                 lc_tag = f" {rp.lifecycle}" if getattr(rp, "lifecycle", "current") != "current" else ""
                 lines.append(f"  - [{refs} | {hop_tag}{org_tag}{lc_tag}] {rp.path_text}")
-        contacts = getattr(bundle, "permitted_contact_refs", None) or []
+        contacts = (getattr(bundle, "permitted_contact_refs", None) or []) if bundle is not None else []
         if contacts:
             lines.append("Masked Contact Handles (use requested_memory_refs on authorized step only):")
             for c in contacts:
@@ -455,18 +467,18 @@ Respond strictly JSON:
                 lines.append(
                     f"  - [{c.memory_id} rev={c.revision}] {c.subject_name} ({c.predicate}): {c.masked_value}{stale_tag}"
                 )
-        conflicts = getattr(bundle, "conflicts", None) or []
+        conflicts = (getattr(bundle, "conflicts", None) or []) if bundle is not None else []
         if conflicts:
             lines.append("Conflicts Requiring Clarification:")
             for cf in conflicts:
                 lines.append(f"  - [{cf.slot_key}] {cf.description}")
-        missing = getattr(bundle, "missing_information", None) or []
+        missing = (getattr(bundle, "missing_information", None) or []) if bundle is not None else []
         if missing:
             lines.append("Missing Memory Information:")
             for m in missing:
                 lines.append(f"  - {m}")
-        missing_slots = getattr(bundle, "missing_slots", None) or []
-        incomplete_reasons = getattr(bundle, "incomplete_reasons", None) or []
+        missing_slots = (getattr(bundle, "missing_slots", None) or []) if bundle is not None else []
+        incomplete_reasons = (getattr(bundle, "incomplete_reasons", None) or []) if bundle is not None else []
         if missing_slots or incomplete_reasons:
             lines.append("Incomplete Query Slots:")
             for ms in missing_slots:
@@ -474,7 +486,7 @@ Respond strictly JSON:
             for ir in incomplete_reasons:
                 if ir not in missing:
                     lines.append(f"  - {ir}")
-        freshness = getattr(bundle, "freshness_requirements", None) or []
+        freshness = (getattr(bundle, "freshness_requirements", None) or []) if bundle is not None else []
         if freshness:
             lines.append("Freshness Requirements:")
             for fr in freshness:

@@ -1408,6 +1408,16 @@ class MainExecutionController:
                 return True
 
             reply_text = str(raw_reply or "").strip()
+            msg_pos = (
+                max(len(state.chat_history) + 1, int(getattr(state, "next_message_pos", 0) or 0) + 1)
+                if reply_text
+                else int(getattr(state, "next_message_pos", 0) or 0)
+            )
+            if reply_text:
+                state.next_message_pos = msg_pos
+            ctrl_rcpt = None
+            mem_prop = None
+            cap_rcpt = None
             if (
                 reply_text
                 and getattr(state, "memory_service", None) is not None
@@ -1422,7 +1432,7 @@ class MainExecutionController:
                 ctrl_rcpt, mem_prop = state.memory_service.interpret_turn_controls(
                     state.memory_principal,
                     conversation_id=state.session_id,
-                    message_pos=len(state.chat_history) + 1,
+                    message_pos=msg_pos,
                     user_message=reply_text,
                     recent_turns=recent_turns,
                 )
@@ -1456,7 +1466,7 @@ class MainExecutionController:
                         CaptureRequest(
                             principal=state.memory_principal,
                             conversation_id=state.session_id,
-                            message_pos=len(state.chat_history) + 1,
+                            message_pos=msg_pos,
                             source_text=reply_text,
                             retention_mode=state.retention_mode,  # type: ignore[arg-type]
                             recent_turns=recent_turns,
@@ -1464,6 +1474,54 @@ class MainExecutionController:
                         )
                     )
                     state.memory_receipts.append(cap_rcpt.model_dump(mode="json"))
+
+                if mem_prop is not None and WorkerAdapter.has_memory_task_execution_cue(reply_text):
+                    mem_prop.has_task_component = True
+
+                pre_plan_wait = request.step_id is None and not state.plan
+                if (
+                    pre_plan_wait
+                    and ctrl_rcpt is not None
+                    and (mem_prop is None or not mem_prop.has_task_component)
+                    and ctrl_rcpt.status != "clarification_required"
+                ):
+                    state.chat_history.append(
+                        UserMessage(content=reply_text, intent=MessageIntent.HUMAN_RESPONSE)
+                    )
+                    state.pending_human_request = None
+                    state.human_intervention_reason = None
+                    state.status = AgentStatus.COMPLETED
+                    state.final_answer = ctrl_rcpt.reply_text
+                    return False
+
+                has_mem_payload = bool(
+                    mem_prop is not None
+                    and (
+                        mem_prop.proposed_assertions
+                        or mem_prop.proposed_notes
+                        or mem_prop.proposed_entities
+                    )
+                )
+                if (
+                    pre_plan_wait
+                    and cap_rcpt is not None
+                    and mem_prop is not None
+                    and not mem_prop.has_task_component
+                    and (has_mem_payload or WorkerAdapter.has_explicit_memory_save_intent(reply_text))
+                ):
+                    state.chat_history.append(
+                        UserMessage(content=reply_text, intent=MessageIntent.HUMAN_RESPONSE)
+                    )
+                    if not state.task.objective:
+                        state.task.objective = reply_text
+                    state.pending_human_request = None
+                    state.human_intervention_reason = None
+                    state.status = AgentStatus.COMPLETED
+                    state.final_answer = WorkerAdapter.format_memory_capture_reply(
+                        state.memory_service, state.memory_principal, cap_rcpt
+                    )
+                    return False
+
                 WorkerAdapter.refresh_memory_bundle(state, reply_text, control_proposal=mem_prop)
 
             intent, parsed_decision = MainExecutionController._interpret_reply_with_budget(
@@ -1476,7 +1534,7 @@ class MainExecutionController:
                     WorkerAdapter.refresh_memory_bundle(
                         state,
                         reply_text,
-                        control_proposal=mem_prop if locals().get("mem_prop") is not None else None,
+                        control_proposal=mem_prop,
                     )
                 state.status = AgentStatus.PLANNING
                 snap = get_budget()
@@ -1492,6 +1550,8 @@ class MainExecutionController:
                     status=state.status,
                 )
                 return True
+            if reply_text:
+                state.chat_history.append(UserMessage(content=reply_text, intent=intent))
             if intent == MessageIntent.CANCEL:
                 decision = parsed_decision or HumanDecision(
                     approved=False,

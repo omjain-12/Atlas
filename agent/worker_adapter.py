@@ -250,144 +250,105 @@ class WorkerAdapter:
         principal = getattr(state, "memory_principal", None)
         if principal is None:
             return None
-        from memory.models import MemoryQueryPlan, RequiredSlot
-        from memory.retrieval_policy import detect_role_intent
-
-        eff_principal = principal
-        if state.temporary_session and not getattr(principal, "temporary_session", False):
-            eff_principal = principal.model_copy(update={"temporary_session": True})
+        from memory.models import MemoryTurnRequest
+        from memory.query_planning import build_memory_query_plan
 
         base_plan = getattr(state, "active_memory_query_plan", None)
         is_replan = query_text is None and control_proposal is None and base_plan is not None
-        if is_replan:
-            assert isinstance(base_plan, MemoryQueryPlan)
-            upd: Dict[str, Any] = {
-                "principal": eff_principal,
-                "task_id": state.session_id,
-                "purpose": purpose or base_plan.purpose,
-            }
-            if mode_hint is not None:
-                upd["mode_hint"] = mode_hint
-            if contact_intent is not None:
-                upd["contact_access_intent"] = contact_intent
-            if target_predicates is not None:
-                upd["target_predicates"] = list(target_predicates)
-            if explicit_entity_refs is not None:
-                upd["target_entities"] = list(explicit_entity_refs)
-            if required_slots is not None:
-                upd["required_slots"] = list(required_slots)
-            if allowed_context_kinds is not None:
-                upd["allowed_context_kinds"] = list(allowed_context_kinds)
-            if temporal_filter is not None:
-                upd["temporal_filter"] = temporal_filter
-            if include_history is not None:
-                upd["history_requested"] = bool(include_history)
-            return base_plan.model_copy(update=upd)
-
-        clarifying_reply = bool(
-            state.status == AgentStatus.WAITING_FOR_HUMAN
-            and query_text is not None
-            and query_text.strip()
-            and base_plan is not None
-            and getattr(base_plan, "raw_user_query", "")
-        )
-        if clarifying_reply and query_text is not None:
-            clean_q = query_text.strip()
-            base_raw = base_plan.raw_user_query.strip()
-            raw_query = base_raw if clean_q == base_raw else f"{base_raw}\nClarification: {clean_q}"
-        else:
-            raw_query = (query_text or state.task.objective or "").strip()
-
-        prop_search = (getattr(control_proposal, "search_query", None) or "").strip() if control_proposal else ""
-        lexical_query: Optional[str] = prop_search or None
-        semantic_query = raw_query
-
-        merged_preds: List[str] = []
-        for src in (
-            target_predicates,
-            getattr(control_proposal, "target_predicates", None) if control_proposal else None,
-            getattr(base_plan, "target_predicates", None) if clarifying_reply else None,
-        ):
-            for p in src or ():
-                if p and p not in merged_preds:
-                    merged_preds.append(p)
-
-        merged_entities: List[str] = []
-        for src in (
-            explicit_entity_refs,
-            getattr(control_proposal, "target_entity_names", None) if control_proposal else None,
-            getattr(base_plan, "target_entities", None) if clarifying_reply else None,
-        ):
-            for e in src or ():
-                if e and e not in merged_entities:
-                    merged_entities.append(e)
-        lookup_name = getattr(control_proposal, "contact_lookup_target_name", None) if control_proposal else None
-        if lookup_name and lookup_name not in merged_entities:
-            merged_entities.append(lookup_name)
-
-        if contact_intent is not None:
-            eff_contact = contact_intent
-        elif lookup_name or any(str(p).startswith("contact.") for p in merged_preds):
-            eff_contact = "draft_handoff"
-        elif WorkerAdapter._CONTACT_ACTION_RE.search(raw_query):
-            eff_contact = "draft_handoff"
-        elif clarifying_reply and getattr(base_plan, "contact_access_intent", "none") != "none":
-            eff_contact = base_plan.contact_access_intent
-        else:
-            eff_contact = "none"
-
-        eff_mode_hint = (
-            mode_hint
-            if mode_hint is not None
-            else (getattr(control_proposal, "retrieval_mode_hint", None) if control_proposal else None)
-        )
-        eff_history = bool(
-            include_history
-            or (getattr(control_proposal, "include_historical", False) if control_proposal else False)
-            or (temporal_filter is not None and getattr(temporal_filter, "include_historical", False))
-            or WorkerAdapter._HISTORY_CUE_RE.search(raw_query)
-            or (clarifying_reply and getattr(base_plan, "history_requested", False))
+        return build_memory_query_plan(
+            MemoryTurnRequest(
+                principal=principal,
+                task_id=state.session_id,
+                turn_id=str(len(state.chat_history)),
+                raw_user_text=query_text or "",
+                current_objective=state.task.objective or "",
+                control_proposal=control_proposal,
+                requested_purpose=purpose,
+                contact_access_intent=contact_intent,  # type: ignore[arg-type]
+                retention_mode=(
+                    "temporary"
+                    if state.temporary_session
+                    else getattr(state, "retention_mode", "normal")
+                ),
+                is_waiting_for_human=(state.status == AgentStatus.WAITING_FOR_HUMAN),
+                is_replan=is_replan,
+                base_query_plan=base_plan,
+                mode_hint=mode_hint,  # type: ignore[arg-type]
+                target_predicates=target_predicates,
+                explicit_entity_refs=explicit_entity_refs,
+                required_slots=required_slots,
+                allowed_context_kinds=allowed_context_kinds,  # type: ignore[arg-type]
+                temporal_filter=temporal_filter,
+                include_history=include_history,
+            )
         )
 
-        if required_slots is not None:
-            eff_slots = list(required_slots)
-        elif clarifying_reply and getattr(base_plan, "required_slots", None):
-            eff_slots = list(base_plan.required_slots)
-        else:
-            eff_slots = []
-            inferred_role = detect_role_intent(raw_query)
-            if eff_contact != "none" and inferred_role:
-                eff_slots.append(
-                    RequiredSlot(
-                        slot_name="recipient_contact",
-                        entity_ref="self",
-                        predicate=inferred_role,
-                    )
-                )
+    @staticmethod
+    def _bundle_matches_plan(
+        svc: Any,
+        existing_bundle: Any,
+        existing_plan: Any,
+        new_plan: Any,
+    ) -> bool:
+        """Return True only when existing_bundle matches the exact plan identity, purpose, and live scope generations."""
+        try:
+            p1 = getattr(existing_plan, "principal", None)
+            p2 = getattr(new_plan, "principal", None)
+            if p1 is None or p2 is None:
+                return False
+            if (
+                p1.owner_id != p2.owner_id
+                or p1.workspace_id != p2.workspace_id
+                or bool(p1.include_personal_scope) != bool(p2.include_personal_scope)
+                or p1.personal_workspace_id != p2.personal_workspace_id
+                or bool(p1.is_guest) != bool(p2.is_guest)
+                or bool(p1.temporary_session) != bool(p2.temporary_session)
+                or p1.account_context != p2.account_context
+            ):
+                return False
+            if (
+                existing_plan.raw_user_query != new_plan.raw_user_query
+                or existing_plan.lexical_query != new_plan.lexical_query
+                or existing_plan.semantic_query != new_plan.semantic_query
+                or existing_plan.semantic_mode != new_plan.semantic_mode
+                or existing_plan.purpose != new_plan.purpose
+                or existing_plan.contact_access_intent != new_plan.contact_access_intent
+                or bool(existing_plan.history_requested) != bool(new_plan.history_requested)
+                or existing_plan.temporal_filter != new_plan.temporal_filter
+                or list(existing_plan.target_entities) != list(new_plan.target_entities)
+                or list(existing_plan.target_predicates) != list(new_plan.target_predicates)
+                or list(existing_plan.required_slots) != list(new_plan.required_slots)
+                or list(existing_plan.allowed_context_kinds) != list(new_plan.allowed_context_kinds)
+                or existing_plan.mode_hint != new_plan.mode_hint
+            ):
+                return False
 
-        eff_ctx = (
-            list(allowed_context_kinds)
-            if allowed_context_kinds is not None
-            else ["real_world", "general_reference"]
-        )
-        return MemoryQueryPlan(
-            principal=eff_principal,
-            readable_workspaces=[],
-            task_id=state.session_id,
-            turn_id=str(len(state.chat_history)),
-            raw_user_query=raw_query,
-            lexical_query=lexical_query,
-            semantic_query=semantic_query,
-            target_entities=merged_entities,
-            target_predicates=merged_preds,
-            required_slots=eff_slots,
-            allowed_context_kinds=eff_ctx,  # type: ignore[arg-type]
-            history_requested=eff_history,
-            temporal_filter=temporal_filter,
-            purpose=purpose,
-            contact_access_intent=eff_contact,  # type: ignore[arg-type]
-            mode_hint=eff_mode_hint,  # type: ignore[arg-type]
-        )
+            store = getattr(svc, "store", None)
+            if store is None:
+                return False
+            scope_gens = getattr(existing_bundle, "scope_generations", None) or {}
+            if scope_gens:
+                for ws, (mut_g, del_g, search_g) in scope_gens.items():
+                    cur = store.get_scope_state(p2.owner_id, ws)
+                    if cur is None:
+                        return False
+                    if (
+                        int(cur.mutation_generation) != int(mut_g)
+                        or int(cur.deletion_generation) != int(del_g)
+                        or int(cur.search_generation) != int(search_g)
+                    ):
+                        return False
+                return True
+
+            cur_primary = store.get_scope_state(p2.owner_id, existing_bundle.workspace_id)
+            if cur_primary is None:
+                return False
+            return (
+                int(cur_primary.mutation_generation) == int(existing_bundle.generation)
+                and int(cur_primary.deletion_generation) == int(existing_bundle.deletion_generation)
+            )
+        except Exception:
+            return False
 
     @staticmethod
     def refresh_memory_bundle(
@@ -431,6 +392,21 @@ class WorkerAdapter:
         default_semantic_mode = getattr(svc, "semantic_default_mode", "disabled")
         if plan.semantic_mode == "disabled" and default_semantic_mode != "disabled":
             plan = plan.model_copy(update={"semantic_mode": default_semantic_mode})
+
+        existing_bundle = getattr(state, "ephemeral_memory_bundle", None)
+        existing_plan = getattr(state, "active_memory_query_plan", None)
+        if (
+            existing_bundle is not None
+            and existing_plan is not None
+            and not getattr(existing_bundle, "unavailable", False)
+            and WorkerAdapter._bundle_matches_plan(svc, existing_bundle, existing_plan, plan)
+        ):
+            state.active_memory_query_plan = existing_plan
+            state.memory_bundle_id = existing_bundle.bundle_id
+            state.memory_generation = existing_bundle.generation
+            state.memory_deletion_generation = existing_bundle.deletion_generation
+            return existing_bundle
+
         bundle = svc.retrieve(
             RetrievalRequest(
                 principal=plan.principal,
@@ -1172,6 +1148,12 @@ class WorkerAdapter:
         re.IGNORECASE | re.DOTALL,
     )
     _ATTACHED_FILES_BLOCK_RE = re.compile(r"\n+Attached files:\s*\n(?:- .*(?:\n|$))+", re.IGNORECASE)
+    _EXTERNAL_TASK_WITH_MEMORY_RE = re.compile(
+        r"\b(?:extract|read|open|browse|search|find|check|summarize|fetch|download|scrape|crawl|"
+        r"compile|analyze|inspect\s+(?:the\s+)?(?:file|doc|cv|resume|pdf|page|site)|"
+        r"draft|write|send|compose|fill|submit|upload|run)\b",
+        re.IGNORECASE,
+    )
 
     @staticmethod
     def _strip_attached_files_block(text: str) -> str:
@@ -1184,6 +1166,49 @@ class WorkerAdapter:
         if not clean or WorkerAdapter._MEMORY_SAVE_NEGATED_RE.search(clean):
             return False
         return bool(WorkerAdapter._MEMORY_SAVE_EXPLICIT_RE.search(clean))
+
+    @staticmethod
+    def has_memory_task_execution_cue(user_message: str) -> bool:
+        """True only when a message with attachments or save-intent also requests executing a task."""
+        msg = user_message or ""
+        if "\nAttached files:\n" in msg:
+            return True
+        if not WorkerAdapter.has_explicit_memory_save_intent(msg):
+            return False
+        clean = WorkerAdapter._strip_attached_files_block(msg)
+        return bool(WorkerAdapter._EXTERNAL_TASK_WITH_MEMORY_RE.search(clean))
+
+    @staticmethod
+    def format_memory_capture_reply(svc: Any, principal: Any, cap_receipt: Any) -> str:
+        """Build an accurate user-facing confirmation or rejection summary from a MutationReceipt."""
+        changed_ids = (
+            set(getattr(cap_receipt, "saved_ids", None) or [])
+            | set(getattr(cap_receipt, "updated_ids", None) or [])
+            | set(getattr(cap_receipt, "corroborated_ids", None) or [])
+        )
+        rejected = list(getattr(cap_receipt, "rejected_codes", None) or [])
+        clarifications = list(getattr(cap_receipt, "clarifications", None) or [])
+        status = getattr(cap_receipt, "status", "noop")
+        if changed_ids and svc is not None and principal is not None:
+            from memory.models import InspectRequest
+
+            page = svc.inspect(InspectRequest(principal=principal, limit=50))
+            saved_labels = [
+                f"{it.display_value} ({it.predicate or it.kind})"
+                for it in page.items
+                if it.memory_id in changed_ids
+            ]
+            summary_items = ", ".join(saved_labels) if saved_labels else f"{len(changed_ids)} item(s)"
+            reply = f"Remembered in personal memory: {summary_items}."
+            if rejected:
+                reply += f" (Skipped: {', '.join(rejected)}.)"
+            return reply
+        if clarifications:
+            return " ".join(clarifications)
+        if rejected or status in {"rejected", "unavailable"}:
+            reasons = ", ".join(rejected) or str(status)
+            return f"I could not save those details to memory ({reasons})."
+        return "Noted — no new personal memory changes were needed."
 
     @staticmethod
     def _collect_task_extraction_text(state: AgentState) -> str:
