@@ -238,6 +238,7 @@ class AgentState(BaseModel):
     temporary_session: bool = False
     retention_mode: str = "normal"
     ephemeral_memory_bundle: Any = Field(default=None, exclude=True)
+    active_memory_query_plan: Any = Field(default=None, exclude=True)
     ephemeral_step_contexts: Dict[str, Any] = Field(default_factory=dict, exclude=True)
     memory_service: Any = Field(default=None, exclude=True)
     memory_principal: Any = Field(default=None, exclude=True)

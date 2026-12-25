@@ -31,14 +31,17 @@ def _normalize_origin(url: Optional[str]) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
-def _is_contact_purpose_allowed(purpose: str, allowed_fields: List[str]) -> bool:
+def _is_contact_purpose_allowed(purpose: str, allowed_fields: List[str], predicate: Optional[str] = None) -> bool:
     p_low = (purpose or "").lower()
-    if any(f.startswith("contact") for f in allowed_fields):
-        return any(
-            kw in p_low
-            for kw in ("draft", "email", "compose", "contact", "message", "lookup", "address", "call")
-        )
-    return False
+    purpose_ok = any(
+        kw in p_low
+        for kw in ("draft", "email", "compose", "contact", "message", "lookup", "address", "call")
+    )
+    if not purpose_ok:
+        return False
+    if predicate is not None:
+        return predicate in allowed_fields
+    return any(f in {"contact.email", "contact.phone"} for f in allowed_fields)
 
 
 class GrantManager:
@@ -75,7 +78,6 @@ class GrantManager:
         ):
             eff_ws.append(principal.personal_workspace_id)
 
-        contact_allowed = _is_contact_purpose_allowed(request.purpose, request.allowed_fields)
         verified_refs: List[Tuple[str, int]] = []
 
         with self._store.read_connection() as con:
@@ -95,9 +97,11 @@ class GrantManager:
                         f"Memory {mid}@{rev} is missing, stale, expired, or outside principal scope."
                     )
                 mem = row_to_memory(row)
-                if mem.predicate in {"contact.email", "contact.phone"} and not contact_allowed:
+                if mem.predicate in {"contact.email", "contact.phone"} and not _is_contact_purpose_allowed(
+                    request.purpose, request.allowed_fields, mem.predicate
+                ):
                     raise ScopeViolationError(
-                        f"Step purpose '{request.purpose}' is not authorized to receive contact fields."
+                        f"Step purpose '{request.purpose}' is not authorized to receive {mem.predicate}."
                     )
                 verified_refs.append((mid, rev))
 
@@ -112,6 +116,7 @@ class GrantManager:
             allowed_fields=list(request.allowed_fields),
             target_account=request.target_account or principal.account_context,
             target_origin=_normalize_origin(request.target_origin) or None,
+            allowed_workspaces=list(eff_ws),
             expires_at=expires_at,
             mutation_generation=scope_state.mutation_generation,
             deletion_generation=scope_state.deletion_generation,
@@ -151,13 +156,15 @@ class GrantManager:
                     self._metrics.revoked_grants += 1
                 raise GrantRevokedError(f"Memory grant {grant_id} expired.")
 
-            if grant.target_origin and scope.current_origin:
-                if _normalize_origin(scope.current_origin) != grant.target_origin:
+            if grant.target_origin:
+                norm_origin = _normalize_origin(scope.current_origin)
+                if not norm_origin or norm_origin != grant.target_origin:
                     raise ScopeViolationError(
                         f"Origin mismatch for grant {grant_id}: expected {grant.target_origin}."
                     )
-            if grant.target_account and scope.current_account:
-                if grant.target_account.strip().lower() != scope.current_account.strip().lower():
+            if grant.target_account:
+                cur_account = (scope.current_account or "").strip().lower()
+                if not cur_account or cur_account != grant.target_account.strip().lower():
                     raise ScopeViolationError(
                         f"Account mismatch for grant {grant_id}: expected {grant.target_account}."
                     )
@@ -176,12 +183,21 @@ class GrantManager:
 
         eff_ws = [scope.workspace_id]
         if cur_state.settings.include_personal_scope:
-            eff_ws.append("personal")
+            if grant.allowed_workspaces:
+                for ws in grant.allowed_workspaces:
+                    if ws not in eff_ws:
+                        eff_ws.append(ws)
+            elif "personal" not in eff_ws:
+                eff_ws.append("personal")
+        if grant.allowed_workspaces:
+            eff_ws = [ws for ws in eff_ws if ws in grant.allowed_workspaces]
+        if not eff_ws:
+            self.revoke_by_id(grant_id)
+            raise ScopeViolationError(f"Workspace access revoked for grant {grant_id}.")
 
         facts: List[RetrievedFact] = []
         preferences: List[RetrievedFact] = []
         contact_values: List[Dict[str, str]] = []
-        contact_allowed = _is_contact_purpose_allowed(grant.purpose, grant.allowed_fields)
 
         with self._store.read_connection() as con:
             ws_ph = ", ".join("?" for _ in eff_ws)
@@ -205,8 +221,10 @@ class GrantManager:
                 ctx_labels = self._store.load_context_labels(con, scope.owner_id, mem.workspace_id)
 
                 if mem.predicate in {"contact.email", "contact.phone"}:
-                    if not contact_allowed:
-                        raise ScopeViolationError("Contact field access not authorized for step.")
+                    if not _is_contact_purpose_allowed(grant.purpose, grant.allowed_fields, mem.predicate):
+                        raise ScopeViolationError(
+                            f"Contact field {mem.predicate} access not authorized for step."
+                        )
                     subj_name = (
                         "You"
                         if mem.subject_entity_id.endswith(":self")
@@ -286,7 +304,7 @@ class GrantManager:
                     continue
                 if owner_id is not None and g.owner_id != owner_id:
                     continue
-                if workspace_id is not None and g.workspace_id != workspace_id:
+                if workspace_id is not None and g.workspace_id != workspace_id and workspace_id not in (g.allowed_workspaces or ()):
                     continue
                 if task_id is not None and g.task_id != task_id:
                     continue

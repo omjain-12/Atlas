@@ -111,6 +111,7 @@ class MainVerifier:
         reason = f"Verification failed. Unmet: {', '.join(unmet)}" if unmet else "Verification failed."
         record_event("VERIFICATION", "objective_rejected", reason=reason, unmet=unmet)
 
+        WorkerAdapter.refresh_memory_bundle(state)
         new_plan = MainPlanner.replan(state, reason)
         if state.pending_human_request is not None:
             state.plan = new_plan if new_plan is not None else state.plan

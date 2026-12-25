@@ -63,16 +63,27 @@ _MINIMIZED_ALLOWED_FIELDS = {
     "sequence",
     "step",
     "step_id",
+    "id",
     "timestamp",
     "phase",
     "event",
+    "agent",
     "agent_type",
+    "source",
+    "source_agent",
+    "kind",
+    "action",
+    "operation",
     "status",
     "intent",
     "response_type",
     "model",
+    "role",
     "attempt",
     "plan_generation",
+    "mutation_generation",
+    "deletion_generation",
+    "search_generation",
     "duration_ms",
     "elapsed_seconds",
     "usage",
@@ -92,12 +103,15 @@ _MINIMIZED_ALLOWED_FIELDS = {
     "steps_failed",
     "steps_total",
     "reason_code",
+    "reason_codes",
+    "rejected_codes",
     "error_type",
     "step_succeeded",
     "objective_achieved",
     "needs_replanning",
     "needs_clarification",
     "requires_gui",
+    "requires_human_approval",
     "tool_name",
     "success",
     "verification_level",
@@ -107,6 +121,18 @@ _MINIMIZED_ALLOWED_FIELDS = {
     "retriable",
     "retry_count",
     "memory_receipts",
+    "receipt_id",
+    "operation_id",
+    "source_event_id",
+    "control_kind",
+    "affected_ids",
+    "saved_ids",
+    "updated_ids",
+    "corroborated_ids",
+    "deleted_ids",
+    "replayed_receipt",
+    "no_save_active",
+    "temporary_session",
     "retention_mode",
     "diagnostic_mode",
     "trace_path",
@@ -129,12 +155,66 @@ _MINIMIZED_ALLOWED_FIELDS = {
     "cache_write_tokens",
     "cache_key_applied",
     "system_prompt_override",
+    "dependencies",
+    "memory_purpose",
+    "allowed_memory_fields",
+    "memory_grant_id",
+    "page_capability",
+    "capability",
+    "observation_id",
+    "page_identity",
+    "active_tab_id",
+    "tab_id",
+    "milestone_id",
+    "channel_id",
+    "owner_id",
+    "workspace_id",
+    "bundle_id",
+    "retrieval_mode",
+}
+_MINIMIZED_ALLOWED_CONTAINERS = {
+    "data",
+    "worker_context",
+    "usage",
+    "raw_usage",
+    "token_usage",
+    "steps",
+    "new_steps",
+    "memory_receipts",
+    "outcome",
+    "human_intervention",
+    "request",
+    "decision",
+    "artifacts",
+    "metrics",
+    "rulebook",
+    "recovery_state",
+    "coverage_summary",
+    "task",
+    "pack_ids",
+    "rule_ids",
+    "skill_ids",
+    "dependencies",
+    "affected_ids",
+    "saved_ids",
+    "updated_ids",
+    "corroborated_ids",
+    "deleted_ids",
+    "rejected_codes",
+    "reason_codes",
+    "allowed_memory_fields",
+    "requested_memory_refs",
+    "memory_evidence",
+    "candidates",
+    "channels_used",
 }
 _NEVER_PERSIST_FIELDS = {
     "memory_context",
     "memory_bundle",
+    "ephemeral_memory_bundle",
     "retrieved_memory_inputs",
     "ephemeral_step_context",
+    "ephemeral_step_contexts",
     "ephemeral_sensitive_values",
     "contact_values",
     "permitted_contact_refs",
@@ -304,6 +384,8 @@ def scrub_diagnostic_payload(
         if key and key.lower() in _CONTENT_FIELDS:
             return "<omitted_by_retention>"
         if isinstance(value, dict):
+            if key is not None and key.lower() not in _MINIMIZED_ALLOWED_CONTAINERS:
+                return "<omitted_by_retention>"
             cleaned: Dict[str, Any] = {}
             for k, v in value.items():
                 sk = str(k)
@@ -315,9 +397,11 @@ def scrub_diagnostic_payload(
                     cleaned[sk] = scrub_diagnostic_payload(v, active, key=sk, live_display=live_display)
             return cleaned
         if isinstance(value, (list, tuple)):
-            return [scrub_diagnostic_payload(item, active, live_display=live_display) for item in value]
+            if key is not None and key.lower() not in _MINIMIZED_ALLOWED_CONTAINERS:
+                return "<omitted_by_retention>"
+            return [scrub_diagnostic_payload(item, active, key=key, live_display=live_display) for item in value]
         if isinstance(value, str):
-            if key and key.lower() not in _MINIMIZED_ALLOWED_FIELDS:
+            if not key or key.lower() not in _MINIMIZED_ALLOWED_FIELDS:
                 return "<omitted_by_retention>"
             return scrub_sensitive_text(value, active)
         return value
@@ -326,6 +410,8 @@ def scrub_diagnostic_payload(
         if key and key.lower() in _CONTENT_FIELDS:
             return "<minimized>"
         if isinstance(value, dict):
+            if key is not None and key.lower() not in _MINIMIZED_ALLOWED_CONTAINERS:
+                return "<minimized>"
             out: Dict[str, Any] = {}
             for k, v in value.items():
                 sk = str(k)
@@ -337,8 +423,12 @@ def scrub_diagnostic_payload(
                     out[sk] = scrub_diagnostic_payload(v, active, key=sk, live_display=False)
             return out
         if isinstance(value, (list, tuple)):
-            return [scrub_diagnostic_payload(item, active, live_display=False) for item in value]
+            if key is not None and key.lower() not in _MINIMIZED_ALLOWED_CONTAINERS:
+                return "<minimized>"
+            return [scrub_diagnostic_payload(item, active, key=key, live_display=False) for item in value]
         if isinstance(value, str):
+            if not key or key.lower() not in _MINIMIZED_ALLOWED_FIELDS:
+                return "<minimized>"
             return scrub_sensitive_text(value, active)
         return value
 

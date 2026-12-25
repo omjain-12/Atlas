@@ -41,6 +41,7 @@ class PredicateSpec:
     update_rule: UpdateRule
     allowed_objects: Tuple[EntityType, ...] = ()
     enum_values: Tuple[str, ...] = ()
+    allowed_qualifiers: Tuple[str, ...] = ()
     requires_explicit_capture: bool = False
     keeps_auto_history: bool = False
 
@@ -94,6 +95,16 @@ PREDICATE_ALIASES: Dict[str, str] = {
     "business_hours": "business.hours",
     "location": "business.location",
     "character_in": "fiction.character_in",
+    "school": "education.institution",
+    "college": "education.institution",
+    "university": "education.institution",
+    "alma_mater": "education.institution",
+    "degree": "education.degree",
+    "major": "education.degree",
+    "skill": "skill.technical",
+    "technical_skill": "skill.technical",
+    "hobby": "hobby.interest",
+    "interest": "hobby.interest",
 }
 
 PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
@@ -243,6 +254,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         use_scope="response_default",
         index_policy="normal",
         update_rule="replace_obsolete",
+        allowed_qualifiers=("domain_scope", "channel", "recipient_id", "recipient_role"),
     ),
     "preference.format": PredicateSpec(
         name="preference.format",
@@ -255,6 +267,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="replace_obsolete",
         enum_values=("bullet_options", "table", "prose", "concise_steps"),
+        allowed_qualifiers=("domain_scope", "channel", "recipient_id", "recipient_role"),
     ),
     "preference.explanation_level": PredicateSpec(
         name="preference.explanation_level",
@@ -267,6 +280,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="replace_obsolete",
         enum_values=("simple", "normal", "technical"),
+        allowed_qualifiers=("domain_scope",),
     ),
     "preference.diet": PredicateSpec(
         name="preference.diet",
@@ -278,6 +292,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         use_scope="topic_bound",
         index_policy="normal",
         update_rule="replace_obsolete",
+        allowed_qualifiers=("domain_scope",),
     ),
     "preference.food": PredicateSpec(
         name="preference.food",
@@ -289,6 +304,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         use_scope="topic_bound",
         index_policy="normal",
         update_rule="replace_obsolete",
+        allowed_qualifiers=("domain_scope", "like_or_avoid"),
     ),
     # Relationships
     "relationship.reports_to": PredicateSpec(
@@ -302,6 +318,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="keep_transition_history",
         allowed_objects=("self", "person", "character"),
+        allowed_qualifiers=("organization_id", "organization_name", "project_id"),
         keeps_auto_history=True,
     ),
     "relationship.colleague_of": PredicateSpec(
@@ -315,6 +332,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="keep_transition_history",
         allowed_objects=("self", "person", "character"),
+        allowed_qualifiers=("organization_id", "organization_name", "project_id", "relation_role"),
         keeps_auto_history=True,
     ),
     "relationship.related_to": PredicateSpec(
@@ -328,6 +346,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="keep_transition_history",
         allowed_objects=("self", "person", "character"),
+        allowed_qualifiers=("relation_role", "relative_age"),
         keeps_auto_history=True,
     ),
     "relationship.works_on": PredicateSpec(
@@ -341,6 +360,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="keep_transition_history",
         allowed_objects=("project", "activity", "other"),
+        allowed_qualifiers=("organization_id", "organization_name", "project_id", "relation_role"),
         keeps_auto_history=True,
     ),
     "relationship.operates": PredicateSpec(
@@ -354,6 +374,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="keep_transition_history",
         allowed_objects=("business", "organization", "project", "other"),
+        allowed_qualifiers=("organization_id", "organization_name", "project_id"),
         keeps_auto_history=True,
     ),
     "relationship.pursues": PredicateSpec(
@@ -367,6 +388,58 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         index_policy="normal",
         update_rule="replace_obsolete",
         allowed_objects=("activity", "project", "event", "other"),
+        allowed_qualifiers=("domain_scope",),
+    ),
+    # Education, Skills, and Hobbies
+    "education.institution": PredicateSpec(
+        name="education.institution",
+        family="education",
+        allowed_subjects=("self", "person", "character"),
+        allowed_contexts=("real_world", "fictional_project"),
+        value_type="entity_ref",
+        is_single_valued=True,
+        use_scope="topic_bound",
+        index_policy="normal",
+        update_rule="keep_transition_history",
+        allowed_objects=("organization", "business", "other"),
+        allowed_qualifiers=("education_episode_id", "domain_scope"),
+        keeps_auto_history=True,
+    ),
+    "education.degree": PredicateSpec(
+        name="education.degree",
+        family="education",
+        allowed_subjects=("self", "person", "character"),
+        allowed_contexts=("real_world", "fictional_project"),
+        value_type="text",
+        is_single_valued=True,
+        use_scope="topic_bound",
+        index_policy="normal",
+        update_rule="replace_correction",
+        allowed_qualifiers=("education_episode_id", "organization_id", "organization_name", "domain_scope"),
+    ),
+    "skill.technical": PredicateSpec(
+        name="skill.technical",
+        family="profile",
+        allowed_subjects=("self", "person", "character"),
+        allowed_contexts=("real_world", "fictional_project"),
+        value_type="text",
+        is_single_valued=False,
+        use_scope="topic_bound",
+        index_policy="normal",
+        update_rule="replace_correction",
+        allowed_qualifiers=("domain_scope", "project_id", "organization_id", "organization_name"),
+    ),
+    "hobby.interest": PredicateSpec(
+        name="hobby.interest",
+        family="profile",
+        allowed_subjects=("self", "person", "character"),
+        allowed_contexts=("real_world", "fictional_project"),
+        value_type="text",
+        is_single_valued=False,
+        use_scope="topic_bound",
+        index_policy="normal",
+        update_rule="replace_correction",
+        allowed_qualifiers=("domain_scope", "like_or_avoid"),
     ),
     # Contacts
     "contact.email": PredicateSpec(
@@ -379,6 +452,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         use_scope="on_request",
         index_policy="restricted_exact",
         update_rule="replace_obsolete",
+        allowed_qualifiers=("contact_label", "organization_id", "organization_name"),
         requires_explicit_capture=True,
     ),
     "contact.phone": PredicateSpec(
@@ -391,6 +465,7 @@ PREDICATE_REGISTRY: Dict[str, PredicateSpec] = {
         use_scope="on_request",
         index_policy="restricted_exact",
         update_rule="replace_obsolete",
+        allowed_qualifiers=("contact_label", "organization_id", "organization_name"),
         requires_explicit_capture=True,
     ),
     # Context / Projects / Activities / Events / Business
@@ -521,10 +596,13 @@ def canonical_predicate(name: Optional[str]) -> Optional[str]:
 
 def norm_scope(predicate: str, qualifiers: Qualifiers) -> str:
     parts = []
-    if qualifiers.organization_id:
-        parts.append(f"org={qualifiers.organization_id.strip()}")
-    elif qualifiers.organization_name:
-        parts.append(f"org_name={qualifiers.organization_name.strip().lower()}")
+    if predicate != "education.institution":
+        if qualifiers.organization_id:
+            parts.append(f"org={qualifiers.organization_id.strip()}")
+        elif qualifiers.organization_name:
+            parts.append(f"org_name={qualifiers.organization_name.strip().lower()}")
+    if predicate in {"education.institution", "education.degree"} and qualifiers.education_episode_id:
+        parts.append(f"edu={qualifiers.education_episode_id.strip().lower()}")
     if qualifiers.project_id:
         parts.append(f"project={qualifiers.project_id.strip()}")
     if qualifiers.channel:
@@ -542,6 +620,11 @@ def norm_scope(predicate: str, qualifiers: Qualifiers) -> str:
     if predicate in {"relationship.related_to", "relationship.colleague_of"} and qualifiers.relation_role:
         parts.append(f"role={qualifiers.relation_role.strip().lower()}")
     return ";".join(parts) if parts else "default"
+
+
+def normalize_literal_member_key(value_text: Optional[str]) -> str:
+    """Conservative literal member key that preserves distinct technical terms and variants."""
+    return " ".join((value_text or "").strip().casefold().split())
 
 
 def qualifiers_to_json(qualifiers: Qualifiers) -> str:
@@ -575,7 +658,7 @@ def compute_slot_key(
     if spec.value_type == "entity_ref":
         member_key = (object_entity_id or "").strip()
     else:
-        member_key = (value_text or "").strip().lower()
+        member_key = normalize_literal_member_key(value_text)
     return f"{context_id}|{subject_entity_id}|{spec.name}|{scope}|{member_key}", False
 
 

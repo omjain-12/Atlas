@@ -179,10 +179,15 @@ class BrowserToolRegistry:
             parameters = definition.parameter_model.model_validate(tool_call.arguments)
             page_url = str(getattr(self.session.get_active_page(), "url", "") or "")
             if definition.mutating and getattr(self.runtime, "memory_grant_recheck", None) is not None:
+                check_url = (
+                    str(getattr(parameters, "url", "") or "")
+                    if tool_call.tool_name == "navigate"
+                    else page_url
+                )
                 try:
                     self.runtime.revalidate_memory_grant(
                         operation=tool_call.tool_name,
-                        target_url=page_url,
+                        target_url=check_url,
                     )
                 except Exception as exc:
                     return self._error(

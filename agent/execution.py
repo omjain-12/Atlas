@@ -560,7 +560,8 @@ class MainExecutionController:
     def _activate_plan(state: AgentState) -> None:
         state.plan_generation += 1
         for step in state.plan:
-            step.plan_generation = state.plan_generation
+            if step.status not in {TaskStepStatus.COMPLETED, TaskStepStatus.SKIPPED}:
+                step.plan_generation = state.plan_generation
 
     @staticmethod
     def _drain_futures(
@@ -1239,6 +1240,7 @@ class MainExecutionController:
             return
 
         if needs_replanning:
+            WorkerAdapter.refresh_memory_bundle(state)
             new_plan = MainPlanner.replan(state, replan_reason)
             if state.pending_human_request is not None:
                 state.plan = new_plan if new_plan is not None else state.plan
@@ -1439,6 +1441,7 @@ class MainExecutionController:
                         )
                         state.ephemeral_step_contexts.clear()
                         state.ephemeral_memory_bundle = None
+                        state.active_memory_query_plan = None
                         state.compressed_summary_tainted = True
                         state.plan_generation += 1
                 settings = state.memory_service.get_settings(state.memory_principal)
@@ -1461,7 +1464,7 @@ class MainExecutionController:
                         )
                     )
                     state.memory_receipts.append(cap_rcpt.model_dump(mode="json"))
-                WorkerAdapter.refresh_memory_bundle(state, reply_text)
+                WorkerAdapter.refresh_memory_bundle(state, reply_text, control_proposal=mem_prop)
 
             intent, parsed_decision = MainExecutionController._interpret_reply_with_budget(
                 state, request, reply_text
@@ -1469,6 +1472,12 @@ class MainExecutionController:
             if intent == MessageIntent.NEW_TASK and reply_text:
                 state.chat_history.append(UserMessage(content=reply_text, intent=MessageIntent.NEW_TASK))
                 state.reset_for_new_task(reply_text)
+                if state.memory_service is not None:
+                    WorkerAdapter.refresh_memory_bundle(
+                        state,
+                        reply_text,
+                        control_proposal=mem_prop if locals().get("mem_prop") is not None else None,
+                    )
                 state.status = AgentStatus.PLANNING
                 snap = get_budget()
                 if snap is not None:
@@ -1613,6 +1622,7 @@ class MainExecutionController:
                 target_step.status = TaskStepStatus.PENDING
             if decision.message:
                 state.task.constraints.append(f"User adjustment: {decision.message}")
+            WorkerAdapter.refresh_memory_bundle(state, decision.message or None)
             new_plan = MainPlanner.replan(state, f"User modified instructions: {decision.message}")
             if state.pending_human_request is not None:
                 state.plan = new_plan if new_plan is not None else state.plan

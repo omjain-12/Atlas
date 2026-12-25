@@ -429,7 +429,7 @@ def commit_capture_proposal(
             created_ctx_ids.add(cid)
         return cid
 
-    def _resolve_or_create_org(org_name: str) -> str:
+    def _resolve_or_create_org(org_name: str) -> Optional[str]:
         clean = org_name.strip()
         cid = _ensure_ctx("real_world", "real_world")
         matches = [
@@ -441,6 +441,25 @@ def commit_capture_proposal(
         ]
         if len(matches) == 1:
             return matches[0].entity_id
+        if len(matches) > 1:
+            return None
+        alias_matches = [
+            e
+            for e in snap.entities
+            if e.context_id == cid
+            and e.entity_type in {"organization", "business"}
+            and any(
+                m.subject_entity_id == e.entity_id
+                and m.predicate == "person.alias"
+                and m.lifecycle == "current"
+                and (m.value_text or "").strip().lower() == clean.lower()
+                for m in snap.memories
+            )
+        ]
+        if len(alias_matches) == 1:
+            return alias_matches[0].entity_id
+        if len(alias_matches) > 1:
+            return None
         for ent in create_entities:
             if ent.context_id == cid and ent.entity_type == "organization":
                 if any(
@@ -676,7 +695,11 @@ def commit_capture_proposal(
         # Resolve organization qualifier if named
         quals = cand_norm.qualifiers.model_copy()
         if quals.organization_name and not quals.organization_id:
-            quals.organization_id = _resolve_or_create_org(quals.organization_name)
+            resolved_org = _resolve_or_create_org(quals.organization_name)
+            if resolved_org is None:
+                rejected_codes.append("ambiguous_organization_reference")
+                continue
+            quals.organization_id = resolved_org
 
         subj_info = _resolve_ref(
             cand_norm.subject_ref,
@@ -1122,7 +1145,60 @@ def commit_capture_proposal(
         cur_state = store._get_scope_state_in_tx(con, owner_id, workspace_id)
         assert cur_state is not None
 
-        # Recheck no-save, deletion barriers, and expected generations before commit!
+        # Recheck idempotency (operation_id + ingestion_ledger) inside the writer transaction!
+        if request.operation_id:
+            prior_row = con.execute(
+                """
+                SELECT receipt_id, operation_id, source_event_id, status, reason_codes_json,
+                       mutation_generation, deletion_generation
+                FROM mutation_receipts
+                WHERE owner_id = ? AND workspace_id = ? AND operation_id = ?;
+                """,
+                (owner_id, workspace_id, request.operation_id),
+            ).fetchone()
+            if prior_row is not None:
+                return MutationReceipt(
+                    receipt_id=prior_row["receipt_id"],
+                    operation_id=prior_row["operation_id"],
+                    source_event_id=prior_row["source_event_id"],
+                    status=prior_row["status"],
+                    rejected_codes=list(json.loads(prior_row["reason_codes_json"] or "[]")),
+                    mutation_generation=int(prior_row["mutation_generation"]),
+                    deletion_generation=int(prior_row["deletion_generation"]),
+                    replayed_receipt=True,
+                )
+
+        ledger_evt = con.execute(
+            """
+            SELECT 1 FROM ingestion_ledger
+            WHERE owner_id = ? AND workspace_id = ? AND source_event_id = ?;
+            """,
+            (owner_id, workspace_id, request.source_event_id),
+        ).fetchone()
+        ledger_pos = (
+            con.execute(
+                """
+                SELECT 1 FROM ingestion_ledger
+                WHERE owner_id = ? AND workspace_id = ? AND conversation_id = ? AND message_pos = ?;
+                """,
+                (owner_id, workspace_id, request.conversation_id, request.message_pos),
+            ).fetchone()
+            if ledger_evt is None and request.message_pos >= 0
+            else None
+        )
+        if ledger_evt is not None or ledger_pos is not None:
+            return MutationReceipt(
+                receipt_id=receipt_id,
+                operation_id=request.operation_id,
+                source_event_id=request.source_event_id,
+                status="noop",
+                rejected_codes=["already_ingested"],
+                mutation_generation=cur_state.mutation_generation,
+                deletion_generation=cur_state.deletion_generation,
+                replayed_receipt=True,
+            )
+
+        # Recheck no-save, deletion barriers, and expected/snapshot generations before commit!
         ctrl = con.execute(
             "SELECT no_save FROM conversation_controls WHERE owner_id = ? AND workspace_id = ? AND conversation_id = ?;",
             (owner_id, workspace_id, request.conversation_id),
@@ -1138,12 +1214,44 @@ def commit_capture_proposal(
                 deletion_generation=cur_state.deletion_generation,
             )
 
+        barrier_row = con.execute(
+            """
+            SELECT barrier_id FROM deletion_barriers
+            WHERE owner_id = ? AND workspace_id = ?
+              AND (
+                  (selector_kind = 'conversation' AND target_conversation_id = ?)
+                  OR (cutoff_source_time IS NOT NULL AND ? <= cutoff_source_time AND ? = 1)
+              )
+            LIMIT 1;
+            """,
+            (owner_id, workspace_id, request.conversation_id, request.source_time, 1 if request.is_backfill else 0),
+        ).fetchone()
+        blocked_by_cutoff = bool(
+            request.is_backfill
+            and cur_state.deletion_cutoff_source_time
+            and request.source_time <= cur_state.deletion_cutoff_source_time
+        )
+        if barrier_row is not None or blocked_by_cutoff:
+            return MutationReceipt(
+                receipt_id=receipt_id,
+                operation_id=request.operation_id,
+                source_event_id=request.source_event_id,
+                status="skipped",
+                rejected_codes=["blocked_by_deletion_barrier"],
+                mutation_generation=cur_state.mutation_generation,
+                deletion_generation=cur_state.deletion_generation,
+            )
+
         if (
-            request.expected_deletion_generation is not None
-            and cur_state.deletion_generation != request.expected_deletion_generation
-        ) or (
-            request.expected_mutation_generation is not None
-            and cur_state.mutation_generation != request.expected_mutation_generation
+            (
+                request.expected_deletion_generation is not None
+                and cur_state.deletion_generation != request.expected_deletion_generation
+            )
+            or (
+                request.expected_mutation_generation is not None
+                and cur_state.mutation_generation != request.expected_mutation_generation
+            )
+            or cur_state.deletion_generation != snap.scope_state.deletion_generation
         ):
             return MutationReceipt(
                 receipt_id=receipt_id,
@@ -1154,6 +1262,91 @@ def commit_capture_proposal(
                 mutation_generation=cur_state.mutation_generation,
                 deletion_generation=cur_state.deletion_generation,
             )
+
+        if cur_state.mutation_generation != snap.scope_state.mutation_generation:
+            # Verify whether any rule, touched slot, referenced record, or pending entity name changed.
+            stale_conflict = bool(reconcile_out.decisions)
+            if not stale_conflict:
+                cur_rule_ids = {
+                    r[0]
+                    for r in con.execute(
+                        "SELECT rule_id FROM learning_rules WHERE owner_id = ? AND workspace_id = ?;",
+                        (owner_id, workspace_id),
+                    ).fetchall()
+                }
+                if cur_rule_ids != {r.rule_id for r in snap.rules}:
+                    stale_conflict = True
+            if not stale_conflict:
+                touched_slots = (
+                    {m.slot_key for m, _ in planned_inserts}
+                    | {m.slot_key for m, _ in planned_updates}
+                )
+                if touched_slots:
+                    s_ph = ", ".join("?" for _ in touched_slots)
+                    cur_slot_map = {
+                        (r["slot_key"], r["memory_id"], int(r["revision"]), r["lifecycle"])
+                        for r in con.execute(
+                            f"""
+                            SELECT slot_key, memory_id, revision, lifecycle FROM memories
+                            WHERE owner_id = ? AND workspace_id = ? AND slot_key IN ({s_ph})
+                              AND lifecycle = 'current';
+                            """,
+                            [owner_id, workspace_id, *sorted(touched_slots)],
+                        ).fetchall()
+                    }
+                    snap_slot_map = {
+                        (m.slot_key, m.memory_id, m.revision, m.lifecycle)
+                        for m in snap.memories
+                        if m.slot_key in touched_slots and m.lifecycle == "current"
+                    }
+                    if cur_slot_map != snap_slot_map:
+                        stale_conflict = True
+            if not stale_conflict:
+                ref_mids = (
+                    {mid for mid, _ in planned_corroborations}
+                    | {m.memory_id for m, _ in planned_updates}
+                    | {mid for mid, *_ in planned_transitions}
+                    | set(planned_conflicts)
+                )
+                if ref_mids:
+                    m_ph = ", ".join("?" for _ in ref_mids)
+                    cur_revs = {
+                        (r["memory_id"], int(r["revision"]), r["lifecycle"])
+                        for r in con.execute(
+                            f"""
+                            SELECT memory_id, revision, lifecycle FROM memories
+                            WHERE owner_id = ? AND workspace_id = ? AND memory_id IN ({m_ph});
+                            """,
+                            [owner_id, workspace_id, *sorted(ref_mids)],
+                        ).fetchall()
+                    }
+                    snap_revs = {
+                        (m.memory_id, m.revision, m.lifecycle)
+                        for m in snap.memories
+                        if m.memory_id in ref_mids
+                    }
+                    if cur_revs != snap_revs:
+                        stale_conflict = True
+            if not stale_conflict and pending_name_inserts:
+                cur_names = {
+                    (r[0] or "").strip().lower()
+                    for r in con.execute(
+                        "SELECT value_text FROM memories WHERE owner_id = ? AND workspace_id = ? AND predicate = 'person.name' AND lifecycle = 'current';",
+                        (owner_id, workspace_id),
+                    ).fetchall()
+                }
+                if any(pname.strip().lower() in cur_names for _, _, _, _, pname in pending_name_inserts):
+                    stale_conflict = True
+            if stale_conflict:
+                return MutationReceipt(
+                    receipt_id=receipt_id,
+                    operation_id=request.operation_id,
+                    source_event_id=request.source_event_id,
+                    status="stale_rejected",
+                    rejected_codes=["stale_generation_conflict"],
+                    mutation_generation=cur_state.mutation_generation,
+                    deletion_generation=cur_state.deletion_generation,
+                )
 
         ingress_seq = cur_state.ingress_sequence + 1
         con.execute(
@@ -1495,6 +1688,16 @@ def commit_capture_proposal(
             ).fetchall():
                 if r["memory_id"] not in del_mems:
                     sync_ids.add(r["memory_id"])
+            for eid in renamed_entities:
+                for r in con.execute(
+                    """
+                    SELECT memory_id FROM memories
+                    WHERE owner_id = ? AND workspace_id = ? AND qualifiers_json LIKE ?;
+                    """,
+                    (owner_id, workspace_id, f'%"{eid}"%'),
+                ).fetchall():
+                    if r["memory_id"] not in del_mems:
+                        sync_ids.add(r["memory_id"])
 
         if sync_ids:
             store.sync_memories_search(con, owner_id, workspace_id, sync_ids, now_iso)

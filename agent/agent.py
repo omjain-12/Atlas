@@ -173,6 +173,7 @@ class MainAgent:
                             )
                             self._state.ephemeral_step_contexts.clear()
                             self._state.ephemeral_memory_bundle = None
+                            self._state.active_memory_query_plan = None
                             self._state.compressed_summary_tainted = True
                             self._state.plan_generation += 1
                         if ctrl_receipt.temporary_session:
@@ -318,6 +319,7 @@ class MainAgent:
                             self._state.pending_human_request = None
                             self._state.human_intervention_reason = None
                             self._state.ephemeral_memory_bundle = None
+                            self._state.active_memory_query_plan = None
                             self._state.ephemeral_step_contexts.clear()
                             self._state.compressed_summary_tainted = True
                             self._state.status = AgentStatus.COMPLETED
@@ -347,8 +349,17 @@ class MainAgent:
                         for r in turn_receipts:
                             if r not in self._state.memory_receipts:
                                 self._state.memory_receipts.append(r)
+                        WorkerAdapter.refresh_memory_bundle(
+                            self._state,
+                            user_message,
+                            control_proposal=control_proposal,
+                        )
                     elif decision is not None:
-                        WorkerAdapter.refresh_memory_bundle(self._state, user_message)
+                        WorkerAdapter.refresh_memory_bundle(
+                            self._state,
+                            user_message,
+                            control_proposal=control_proposal,
+                        )
                         MainExecutionController.apply_human_decision(self._state, decision)
                 else:
                     intent = TaskInterpreter.interpret(self._state, user_message)
@@ -370,15 +381,13 @@ class MainAgent:
                         WorkerAdapter.refresh_memory_bundle(
                             self._state,
                             user_message,
-                            target_predicates=list(getattr(control_proposal, "target_predicates", []) or []),
-                            explicit_entity_refs=list(getattr(control_proposal, "target_entity_names", []) or []),
+                            control_proposal=control_proposal,
                         )
                     elif intent == MessageIntent.MODIFICATION:
                         WorkerAdapter.refresh_memory_bundle(
                             self._state,
                             user_message,
-                            target_predicates=list(getattr(control_proposal, "target_predicates", []) or []),
-                            explicit_entity_refs=list(getattr(control_proposal, "target_entity_names", []) or []),
+                            control_proposal=control_proposal,
                         )
                         self._reset_turn_budget()
                         if self._state.plan:
@@ -390,7 +399,11 @@ class MainAgent:
                             else AgentStatus.PLANNING
                         )
                     elif intent == MessageIntent.CONTINUATION:
-                        WorkerAdapter.refresh_memory_bundle(self._state, user_message)
+                        WorkerAdapter.refresh_memory_bundle(
+                            self._state,
+                            user_message,
+                            control_proposal=control_proposal,
+                        )
                         if self._state.status in {
                             AgentStatus.COMPLETED,
                             AgentStatus.FAILED,

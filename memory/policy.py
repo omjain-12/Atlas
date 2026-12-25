@@ -10,6 +10,7 @@ from .models import (
     EntityType,
     ProposedAssertion,
     ProposedNote,
+    Qualifiers,
     TemporalPrecision,
 )
 from .registry import PREDICATE_REGISTRY, canonical_predicate
@@ -142,6 +143,59 @@ def _validate_date_value(raw_val: str) -> Tuple[bool, Optional[str], Optional[st
     return True, cleaned, None
 
 
+def validate_qualifiers(
+    predicate: str,
+    qualifiers: Qualifiers,
+    context_kind: ContextKind,
+) -> Tuple[bool, Optional[str]]:
+    """Validate qualifiers against predicate allowance, length, and privacy rules."""
+    spec = PREDICATE_REGISTRY.get(predicate)
+    if spec is None:
+        return False, "unknown_predicate"
+    data = qualifiers.model_dump(exclude_none=True)
+    if not data:
+        return True, None
+    if spec.allowed_qualifiers:
+        for field_name in data:
+            if field_name not in spec.allowed_qualifiers:
+                return False, "invalid_qualifier_for_predicate"
+    else:
+        # Predicates without explicit qualifier support disallow non-generic qualifiers such as education/contact/fiction ones.
+        restricted_only = {
+            "education_episode_id",
+            "contact_label",
+            "edit_scope",
+            "like_or_avoid",
+            "relative_age",
+            "relation_role",
+        }
+        for field_name in data:
+            if field_name in restricted_only:
+                return False, "invalid_qualifier_for_predicate"
+
+    id_fields = {"organization_id", "project_id", "recipient_id", "education_episode_id"}
+    for field_name, raw in data.items():
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned or len(cleaned) > 120:
+            return False, "invalid_qualifier_value"
+        if contains_secret_or_gov_id(cleaned):
+            return False, "prohibited_secret"
+        if contains_exact_address(cleaned):
+            return False, "prohibited_exact_address"
+        if contains_instruction_override(cleaned):
+            return False, "instruction_override_blocked"
+        if contains_prohibited_sensitive_content(cleaned, context_kind):
+            return False, "prohibited_sensitive"
+        if field_name in id_fields:
+            if _EMAIL_SEARCH_RE.search(cleaned):
+                return False, "contact_must_use_contact_predicate"
+        elif contains_contact_literal(cleaned):
+            return False, "contact_must_use_contact_predicate"
+    return True, None
+
+
 def validate_proposed_assertion(
     candidate: ProposedAssertion,
     subject_type: EntityType,
@@ -165,6 +219,9 @@ def validate_proposed_assertion(
         return False, None, "invalid_subject_type"
     if candidate.context_kind not in spec.allowed_contexts:
         return False, None, "invalid_context_kind"
+    q_ok, q_err = validate_qualifiers(spec.name, candidate.qualifiers, candidate.context_kind)
+    if not q_ok:
+        return False, None, q_err
     if spec.requires_explicit_capture and candidate.capture_mode != "explicit":
         if spec.family == "contacts":
             return False, None, "contact_requires_explicit_save"

@@ -242,16 +242,19 @@ class MainPlanner:
             )
             return True
         missing = getattr(bundle, "missing_information", None) or []
+        incomplete_reasons = getattr(bundle, "incomplete_reasons", None) or []
+        traversal_incomplete = bool(getattr(bundle, "traversal_incomplete", False))
         ambig = [
             m
-            for m in missing
-            if re.search(r"\b(?:multiple|ambiguous)\b", m, re.IGNORECASE)
+            for m in [*missing, *incomplete_reasons]
+            if re.search(r"\b(?:multiple|ambiguous|traversal_incomplete)\b", m, re.IGNORECASE)
         ]
-        if ambig:
+        if traversal_incomplete or ambig:
+            detail = ambig[0] if ambig else "Graph traversal could not safely resolve all relationships."
             MainPlanner._request_clarification(
                 state,
-                "Ambiguous memory match.",
-                f"{ambig[0]} Please specify which person or contact you mean.",
+                "Ambiguous or incomplete memory match.",
+                f"{detail} Please clarify before I proceed.",
             )
             return True
         return False

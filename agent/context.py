@@ -443,7 +443,10 @@ Respond strictly JSON:
             lines.append("Relationships:")
             for rp in paths:
                 refs = ", ".join(f"{mid}:{rev}" for mid, rev in rp.memory_refs)
-                lines.append(f"  - [{refs}] {rp.path_text}")
+                hop_tag = f"hops={getattr(rp, 'hop_count', 1)}"
+                org_tag = f" org={rp.organization_name}" if getattr(rp, "organization_name", None) else ""
+                lc_tag = f" {rp.lifecycle}" if getattr(rp, "lifecycle", "current") != "current" else ""
+                lines.append(f"  - [{refs} | {hop_tag}{org_tag}{lc_tag}] {rp.path_text}")
         contacts = getattr(bundle, "permitted_contact_refs", None) or []
         if contacts:
             lines.append("Masked Contact Handles (use requested_memory_refs on authorized step only):")
@@ -462,6 +465,15 @@ Respond strictly JSON:
             lines.append("Missing Memory Information:")
             for m in missing:
                 lines.append(f"  - {m}")
+        missing_slots = getattr(bundle, "missing_slots", None) or []
+        incomplete_reasons = getattr(bundle, "incomplete_reasons", None) or []
+        if missing_slots or incomplete_reasons:
+            lines.append("Incomplete Query Slots:")
+            for ms in missing_slots:
+                lines.append(f"  - missing_slot: {ms}")
+            for ir in incomplete_reasons:
+                if ir not in missing:
+                    lines.append(f"  - {ir}")
         freshness = getattr(bundle, "freshness_requirements", None) or []
         if freshness:
             lines.append("Freshness Requirements:")
