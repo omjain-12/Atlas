@@ -201,7 +201,19 @@ def _with_attached_screenshot(event: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_html(events: List[Dict[str, Any]], title: str = "Desktop Agent Trace") -> str:
     """Return a self-contained HTML trace viewer."""
-    rendered_events = [_with_attached_screenshot(event) for event in events]
+    try:
+        from memory.retention import get_retention_context, scrub_diagnostic_payload
+
+        rctx = get_retention_context()
+    except Exception:
+        rctx = None
+        scrub_diagnostic_payload = lambda x, **kw: x
+    rendered_events = []
+    for event in events:
+        if rctx is not None and (rctx.content_suppressed or rctx.diagnostic_mode == "minimized"):
+            rendered_events.append(scrub_diagnostic_payload(event, rctx))
+        else:
+            rendered_events.append(_with_attached_screenshot(event))
     payload = (
         json.dumps(rendered_events, ensure_ascii=False)
         .replace("<", "\\u003c")
@@ -219,8 +231,15 @@ def build_html(events: List[Dict[str, Any]], title: str = "Desktop Agent Trace")
     )
 
 
-def write_html(trace_path: str, output_path: Optional[str] = None) -> Path:
+def write_html(trace_path: str, output_path: Optional[str] = None) -> Optional[Path]:
     """Render a JSONL trace into a self-contained HTML file."""
+    try:
+        from memory.retention import should_suppress_trace_persistence
+
+        if should_suppress_trace_persistence():
+            return None
+    except Exception:
+        pass
     source = Path(trace_path).resolve()
     destination = Path(output_path).resolve() if output_path else source.with_suffix(".html")
     destination.write_text(

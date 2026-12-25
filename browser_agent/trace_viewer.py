@@ -50,25 +50,62 @@ _active_recorder: ContextVar[Optional["BrowserTraceRecorder"]] = ContextVar(
 )
 _live_lock = threading.Lock()
 _live_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+_live_display_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
 
 
-def add_live_listener(callback: Callable[[str, Dict[str, Any]], None]) -> None:
+def add_live_listener(
+    callback: Callable[[str, Dict[str, Any]], None],
+    *,
+    live_display: bool = False,
+) -> None:
     with _live_lock:
         if callback not in _live_listeners:
             _live_listeners.append(callback)
+        if live_display and callback not in _live_display_listeners:
+            _live_display_listeners.append(callback)
 
 
 def remove_live_listener(callback: Callable[[str, Dict[str, Any]], None]) -> None:
     with _live_lock:
-        _live_listeners[:] = [fn for fn in _live_listeners if fn is not callback]
+        _live_listeners[:] = [fn for fn in _live_listeners if fn != callback]
+        _live_display_listeners[:] = [fn for fn in _live_display_listeners if fn != callback]
 
 
-def _notify_live_listeners(record: Dict[str, Any]) -> None:
+def _should_use_live_display_for_sanitize() -> bool:
+    with _live_lock:
+        has_live = bool(_live_display_listeners)
+    if not has_live:
+        return False
+    try:
+        from memory.retention import should_build_live_display_record
+
+        return should_build_live_display_record()
+    except Exception:
+        return False
+
+
+def _notify_live_listeners(
+    record: Dict[str, Any],
+    live_record_builder: Optional[Callable[[], Dict[str, Any]]] = None,
+) -> None:
     with _live_lock:
         listeners = list(_live_listeners)
-    for fn in listeners:
+        live_display_set = list(_live_display_listeners)
+    if not listeners:
+        return
+    live_record: Optional[Dict[str, Any]] = None
+    if live_record_builder is not None and live_display_set:
         try:
-            fn("BROWSER", record)
+            from memory.retention import should_build_live_display_record
+
+            if should_build_live_display_record():
+                live_record = live_record_builder()
+        except Exception:
+            live_record = None
+    for fn in listeners:
+        payload = live_record if (live_record is not None and fn in live_display_set) else record
+        try:
+            fn("BROWSER", payload)
         except Exception:
             pass
 
@@ -87,39 +124,49 @@ def _is_secret_key(key: Optional[str]) -> bool:
     return any(marker in lower for marker in _SECRET_SUBSTRINGS)
 
 
-def _safe_value(value: Any, key: Optional[str] = None) -> Any:
+def _safe_value(value: Any, key: Optional[str] = None, *, live_display: bool = False) -> Any:
     """Convert objects into JSON-safe values while redacting sensitive credentials."""
     if _is_secret_key(key):
         return "<redacted>"
+
+    def _scrub(obj: Any) -> Any:
+        try:
+            from memory.retention import scrub_diagnostic_payload
+
+            return scrub_diagnostic_payload(obj, key=key, live_display=live_display)
+        except Exception:
+            return obj
+
     if value is None or isinstance(value, (str, int, float, bool)):
-        return value
+        return _scrub(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, Enum):
-        return _safe_value(value.value, key)
+        return _safe_value(value.value, key, live_display=live_display)
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
-        return {str(k): _safe_value(v, str(k)) for k, v in value.items()}
+        return _scrub({str(k): _safe_value(v, str(k), live_display=live_display) for k, v in value.items()})
     if isinstance(value, (list, tuple, set)):
-        return [_safe_value(item) for item in value]
+        return [_safe_value(item, live_display=live_display) for item in value]
     if hasattr(value, "model_dump"):
-        return _safe_value(value.model_dump(), key)
+        return _scrub(_safe_value(value.model_dump(), key, live_display=live_display))
     if hasattr(value, "dict"):
-        return _safe_value(value.dict(), key)
-    return repr(value)
+        return _scrub(_safe_value(value.dict(), key, live_display=live_display))
+    return _scrub(repr(value))
 
 
 def sanitize_messages_for_trace(messages: Any) -> tuple[Any, List[str]]:
     """Preserve prompt text while detaching large inline data-URI images into attachments."""
+    live_display = _should_use_live_display_for_sanitize()
     if not isinstance(messages, list):
-        return _safe_value(messages), []
+        return _safe_value(messages, live_display=live_display), []
 
     images: List[str] = []
     cleaned_messages: List[Dict[str, Any]] = []
     for msg in messages:
         if not isinstance(msg, dict):
-            cleaned_messages.append(_safe_value(msg))
+            cleaned_messages.append(_safe_value(msg, live_display=live_display))
             continue
         role = str(msg.get("role", "user"))
         content = msg.get("content")
@@ -141,12 +188,12 @@ def sanitize_messages_for_trace(messages: Any) -> tuple[Any, List[str]]:
                             }
                         )
                     else:
-                        parts.append(_safe_value(part))
+                        parts.append(_safe_value(part, live_display=live_display))
                 else:
-                    parts.append(_safe_value(part))
+                    parts.append(_safe_value(part, live_display=live_display))
             cleaned_messages.append({"role": role, "content": parts})
         else:
-            cleaned_messages.append({"role": role, "content": _safe_value(content)})
+            cleaned_messages.append({"role": role, "content": _safe_value(content, live_display=live_display)})
     return cleaned_messages, images
 
 
@@ -171,8 +218,14 @@ class BrowserTraceRecorder:
         self.path: Optional[Path] = None
         self.html_path: Optional[Path] = None
         self.enabled = _is_enabled()
+        try:
+            from memory.retention import should_suppress_trace_persistence
 
-        if not self.enabled:
+            self.persist_enabled = self.enabled and not should_suppress_trace_persistence()
+        except Exception:
+            self.persist_enabled = self.enabled
+
+        if not self.persist_enabled:
             return
 
         try:
@@ -180,6 +233,7 @@ class BrowserTraceRecorder:
             self.path = self.directory / "trace.jsonl"
             self._file = self.path.open("a", encoding="utf-8")
         except OSError:
+            self.persist_enabled = False
             self.enabled = False
 
     def __enter__(self) -> "BrowserTraceRecorder":
@@ -200,7 +254,7 @@ class BrowserTraceRecorder:
         step: Optional[int] = None,
         **data: Any,
     ) -> None:
-        if not self.enabled or self._file is None:
+        if not self.enabled:
             return
 
         effective_step = step if step is not None else self.current_step
@@ -218,12 +272,26 @@ class BrowserTraceRecorder:
         with self._lock:
             self.sequence += 1
             record["sequence"] = self.sequence
-            try:
-                self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
-                self._file.flush()
-            except (OSError, TypeError, ValueError):
-                pass
-        _notify_live_listeners(record)
+            if getattr(self, "persist_enabled", True) and self._file is not None:
+                try:
+                    self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    self._file.flush()
+                except (OSError, TypeError, ValueError):
+                    pass
+        def _build_live_record() -> Dict[str, Any]:
+            return {
+                "schema_version": TRACE_SCHEMA_VERSION,
+                "run_id": self.run_id,
+                "task_id": self.task_id,
+                "sequence": record["sequence"],
+                "step": effective_step,
+                "timestamp": record["timestamp"],
+                "phase": phase,
+                "event": event,
+                "data": _safe_value(data, live_display=True),
+            }
+
+        _notify_live_listeners(record, _build_live_record)
 
     def close(self) -> None:
         if self._file is not None:
@@ -233,7 +301,7 @@ class BrowserTraceRecorder:
                 pass
             finally:
                 self._file = None
-        if self.path is not None and self.html_path is None:
+        if self.path is not None and self.html_path is None and getattr(self, "persist_enabled", True):
             try:
                 self.html_path = write_html(str(self.directory))
             except (OSError, ValueError):
@@ -961,8 +1029,15 @@ def build_html(
     )
 
 
-def write_html(source_path: str | Path, output_path: Optional[str | Path] = None) -> Path:
+def write_html(source_path: str | Path, output_path: Optional[str | Path] = None) -> Optional[Path]:
     """Render a browser run directory or trace.jsonl into a self-contained HTML file."""
+    try:
+        from memory.retention import should_suppress_trace_persistence, scrub_diagnostic_payload
+
+        if should_suppress_trace_persistence():
+            return None
+    except Exception:
+        scrub_diagnostic_payload = lambda x, **kw: x
     source = Path(source_path).resolve()
     if source.is_dir():
         run_dir = source
@@ -1000,11 +1075,11 @@ def write_html(source_path: str | Path, output_path: Optional[str | Path] = None
     )
     destination.write_text(
         build_html(
-            events,
+            scrub_diagnostic_payload(events),
             run_id=str(run_id),
-            objective=objective,
-            result=result or None,
-            retained=retained,
+            objective=scrub_diagnostic_payload(objective, key="objective"),
+            result=scrub_diagnostic_payload(result) or None,
+            retained=scrub_diagnostic_payload(retained),
             base_dir=run_dir,
             title=f"Atlas Browser Agent Trace · {run_id}",
         ),

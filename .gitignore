@@ -1,31 +1,22 @@
 .venv/
-Windows-Use/
-browser-Use-main/
-developer_files/
-tests/
-browser_agent/tests/
-!browser_agent/tests/
-browser_agent/tests/*
-!browser_agent/tests/test_tool_contracts.py
-!browser_agent/tests/test_hybrid_agent.py
-!browser_agent/tests/run_wikipedia_docs.py
-!browser_agent/tests/run_tools_smoke.py
 .env
 __pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Isolated developer plans, docs, scripts, notebooks, and reference repos
+developer_files/
+
+# Runtime logs, traces, and generated data
 logs/
 data/
 desktop_agent/traces/
-*.pyc
-test_llm_api
 
+# Local stray/generated files
+test_llm_api
 task.xlsx
 reminder.xlsx
 todos.xlsx
 
 browser_agent/trace_viewer.py
-browser_agent/HYBRID_AGENT_IMPLEMENTATION_PLAN.md
-browser_agent/PRACTICAL_HYBRID_AUTOMATION_PLAN.md
-browser_agent/TOOLS.md
-desktop_agent/PROMPT_GUIDE.md
-desktop_agent/RELIABILITY_PLAN.md
-docs/

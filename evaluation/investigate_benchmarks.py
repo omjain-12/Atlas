@@ -111,6 +111,6 @@ for tid, runs in sorted(groups.items()):
         ts=[stamp(e) for e in ev if stamp(e)]
         c=collections.Counter(e.get('event') for e in ev)
         print(tid, p.parent.name[:8], r.get('status'), str(round((max(ts)-min(ts)).total_seconds(),1)) if ts else '?', 'calls', c['request_started'], 'replans', c['replanned'], 'rejects', c['objective_rejected'], 'errors',str(r.get('errors'))[:120])
-dest=base/'docs/atlas_20_investigation_evidence.md'
+dest=base/'developer_files/docs/atlas_20_investigation_evidence.md'
 dest.write_text('\n'.join(lines), encoding='utf-8')
 print('Matched', {k:len(v) for k,v in sorted(groups.items())}, 'report', dest)

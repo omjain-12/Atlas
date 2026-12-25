@@ -134,7 +134,10 @@ class LiveRunManager:
         self,
         agent_factory: Optional[Callable[[Callable[[HumanInterventionRequest], Any]], Any]] = None,
         attach_tracers: bool = True,
+        memory_service: Optional[Any] = None,
+        workspace_id: str = "default",
     ) -> None:
+        self._custom_agent_factory = agent_factory is not None
         self._agent_factory = agent_factory or _default_agent_factory
         self._lock = threading.RLock()
         self._events: List[Dict[str, Any]] = []
@@ -164,17 +167,146 @@ class LiveRunManager:
         self._hitl_reply: Optional[str] = None
         self._run_thread: Optional[threading.Thread] = None
         self._tracers_attached = False
+        self._memory_service = memory_service
+        self._workspace_id = workspace_id or "default"
+        self._temporary_session = False
+        self._retention_mode = "normal"
+        self._memory_receipts: List[Dict[str, Any]] = []
 
         self._reset_state_locked()
+        if not self._custom_agent_factory and self._memory_service is None:
+            self._auto_attach_enabled_memory_store()
         if attach_tracers:
             self.attach_tracers()
+
+    def _auto_attach_enabled_memory_store(self) -> None:
+        """Reconnect persisted MemoryService automatically after server restarts when already enabled in SQLite."""
+        try:
+            import sqlite3
+            from memory.service import DEFAULT_MEMORY_ROOT
+
+            profile_file = DEFAULT_MEMORY_ROOT / "owner_profile.json"
+            if not profile_file.is_file():
+                return
+            data = json.loads(profile_file.read_text(encoding="utf-8"))
+            owner_id = str(data.get("owner_id") or "").strip()
+            if not owner_id:
+                return
+            db_path = DEFAULT_MEMORY_ROOT / owner_id / "memory.sqlite3"
+            if not db_path.is_file():
+                return
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                row = con.execute(
+                    "SELECT memory_enabled FROM memory_scopes WHERE owner_id = ? AND workspace_id = ?;",
+                    (owner_id, self._workspace_id),
+                ).fetchone()
+            finally:
+                con.close()
+            if row and int(row[0]) == 1:
+                self.get_memory_service()
+        except Exception:
+            pass
+
+    def get_memory_service(self) -> Any:
+        with self._lock:
+            if self._memory_service is None:
+                from memory import AtlasMemoryLLM, MemoryService
+
+                self._memory_service = MemoryService(
+                    workspace_id=self._workspace_id,
+                    llm=AtlasMemoryLLM(),
+                )
+            return self._memory_service
+
+    def trusted_principal(
+        self,
+        *,
+        workspace_id: Optional[str] = None,
+        temporary_session: Optional[bool] = None,
+        requested_owner_id: Optional[str] = None,
+    ) -> Any:
+        from memory.models import PrincipalScope, ScopeViolationError
+
+        svc = self.get_memory_service()
+        server_owner = svc.default_owner_id
+        if requested_owner_id and str(requested_owner_id).strip() != server_owner:
+            raise ScopeViolationError("Owner identity cannot be switched by request payload.")
+        ws = (workspace_id or self._workspace_id or "default").strip() or "default"
+        if ws not in {"default", "personal", "work"} and not ws.startswith("ws_"):
+            raise ScopeViolationError(f"Invalid workspace identifier: {ws}")
+        temp = self._temporary_session if temporary_session is None else bool(temporary_session)
+        return PrincipalScope(
+            owner_id=server_owner,
+            workspace_id=ws,
+            active_session=True,
+            temporary_session=temp,
+            include_personal_scope=(ws != "personal"),
+        )
+
+    def set_temporary_session(self, enabled: bool) -> Dict[str, Any]:
+        with self._lock:
+            self._temporary_session = bool(enabled)
+            self._retention_mode = "temporary" if self._temporary_session else "normal"
+            if self._temporary_session:
+                self._events = []
+                self._final_result = None
+            if self._agent is not None and hasattr(self._agent, "set_memory_principal"):
+                try:
+                    self._agent.set_memory_principal(
+                        self.trusted_principal(temporary_session=self._temporary_session)
+                    )
+                except Exception:
+                    pass
+            snap = self.snapshot()
+            self._broadcast_locked({"type": "snapshot", "snapshot": snap})
+            return {"temporary_session": self._temporary_session, "snapshot": snap}
+
+    def invalidate_transient_ui(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        affected_ids: Optional[List[str]] = None,
+        reason: str = "memory_control",
+    ) -> None:
+        with self._lock:
+            if conversation_id and conversation_id == self._session_id:
+                self._events = []
+                self._final_result = None
+            elif affected_ids:
+                # Purge live events and cached result that may reference deleted memory items.
+                self._events = []
+                if isinstance(self._final_result, dict):
+                    self._final_result = None
+            if self._agent is not None and self._memory_service is not None:
+                try:
+                    self._memory_service.revoke_grants(
+                        owner_id=self._memory_service.default_owner_id,
+                        task_id=self._session_id,
+                    )
+                    st = self._agent.get_state() if hasattr(self._agent, "get_state") else None
+                    if st is not None:
+                        st.ephemeral_step_contexts.clear()
+                        st.ephemeral_memory_bundle = None
+                        st.compressed_summary_tainted = True
+                        st.plan_generation += 1
+                except Exception:
+                    pass
+            self._broadcast_locked(
+                {
+                    "type": "memory_invalidated",
+                    "reason": reason,
+                    "affected_ids": affected_ids or [],
+                    "snapshot": self.snapshot(),
+                }
+            )
 
     def attach_tracers(self) -> None:
         if self._tracers_attached:
             return
-        add_main_listener(self._on_trace_event)
-        add_browser_listener(self._on_trace_event)
-        add_desktop_listener(self._on_trace_event)
+        add_main_listener(self._on_trace_event, live_display=True)
+        add_browser_listener(self._on_trace_event, live_display=True)
+        add_desktop_listener(self._on_trace_event, live_display=True)
         self._tracers_attached = True
 
     def close(self) -> None:
@@ -238,7 +370,13 @@ class LiveRunManager:
             self._broadcast_locked({"type": "reset", "snapshot": snap})
             return snap
 
-    def start_task(self, objective: str) -> Dict[str, Any]:
+    def start_task(
+        self,
+        objective: str,
+        *,
+        temporary_session: Optional[bool] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         prompt = (objective or "").strip()
         if not prompt:
             raise ValueError("Task prompt cannot be empty.")
@@ -246,9 +384,35 @@ class LiveRunManager:
         with self._lock:
             if self._running:
                 raise RuntimeError("A task is already running. Wait for completion or reset.")
+            if workspace_id:
+                self._workspace_id = workspace_id.strip() or self._workspace_id
+            if temporary_session is not None:
+                self._temporary_session = bool(temporary_session)
+                self._retention_mode = "temporary" if self._temporary_session else "normal"
             is_fresh = self._agent is None or self._status in {"IDLE"}
             if is_fresh:
-                self._agent = self._agent_factory(self._handle_human_intervention)
+                if not self._custom_agent_factory and (
+                    self._memory_service is not None
+                    or os.environ.get("ATLAS_MEMORY_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+                ):
+                    svc = self.get_memory_service()
+                    principal = self.trusted_principal(temporary_session=self._temporary_session)
+                    self._agent = MainAgent(
+                        browser_agent=BrowserAgent(),
+                        desktop_agent=DesktopAgent(),
+                        human_handler=self._handle_human_intervention,
+                        memory_service=svc,
+                        principal=principal,
+                    )
+                else:
+                    self._agent = self._agent_factory(self._handle_human_intervention)
+            if hasattr(self._agent, "set_memory_principal") and self._memory_service is not None:
+                try:
+                    self._agent.set_memory_principal(
+                        self.trusted_principal(temporary_session=self._temporary_session)
+                    )
+                except Exception:
+                    pass
             if hasattr(self._agent, "reset_cancel"):
                 self._agent.reset_cancel()
             if is_fresh and hasattr(self._agent, "get_state"):
@@ -259,6 +423,9 @@ class LiveRunManager:
             self._objective = prompt
             self._final_result = None
             self._run_error = None
+            self._pending_hitl = None
+            self._hitl_reply = None
+            self._hitl_event.clear()
             self._started_at = time.time()
             self._finished_at = None
             self._channels["main"]["status"] = "RUNNING"
@@ -310,7 +477,13 @@ class LiveRunManager:
                 if hasattr(result, "model_dump"):
                     dumped = result.model_dump(mode="json")
                 else:
-                    dumped = {"summary": str(result)}
+                    raw_hitl = getattr(result, "human_intervention", None)
+                    hitl_dict = (
+                        raw_hitl.model_dump(mode="json")
+                        if hasattr(raw_hitl, "model_dump")
+                        else (raw_hitl if isinstance(raw_hitl, dict) else None)
+                    )
+                    dumped = {"summary": str(result), "human_intervention": hitl_dict}
                 for art in dumped.get("artifacts") or []:
                     if isinstance(art, dict) and art.get("path"):
                         self._register_path_locked(art["path"])
@@ -318,8 +491,18 @@ class LiveRunManager:
                     if p:
                         self._register_path_locked(p)
                 self._final_result = dumped
+                for rcpt in dumped.get("memory_receipts") or []:
+                    if isinstance(rcpt, dict) and rcpt not in self._memory_receipts:
+                        self._memory_receipts.append(rcpt)
                 self._channels["main"]["status"] = raw_status
-                self._broadcast_locked({"type": "snapshot", "snapshot": self.snapshot()})
+                if raw_status == "WAITING_FOR_HUMAN" and isinstance(dumped.get("human_intervention"), dict):
+                    self._pending_hitl = dumped["human_intervention"]
+                    self._broadcast_locked(
+                        {"type": "hitl_request", "request": self._pending_hitl, "snapshot": self.snapshot()}
+                    )
+                else:
+                    self._pending_hitl = None
+                    self._broadcast_locked({"type": "snapshot", "snapshot": self.snapshot()})
         except RunCancelledError:
             with self._lock:
                 self._running = False
@@ -365,9 +548,32 @@ class LiveRunManager:
         with self._lock:
             if self._pending_hitl is None:
                 raise RuntimeError("No pending human intervention request.")
-            self._hitl_reply = (reply or "").strip()
-            self._hitl_event.set()
-            return {"accepted": True, "reply": self._hitl_reply}
+            clean_reply = (reply or "").strip()
+            if self._running:
+                self._hitl_reply = clean_reply
+                self._hitl_event.set()
+                return {"accepted": True, "reply": clean_reply}
+            if self._agent is None:
+                raise RuntimeError("No active session to resume.")
+            if hasattr(self._agent, "reset_cancel"):
+                self._agent.reset_cancel()
+            self._pending_hitl = None
+            self._hitl_reply = None
+            self._hitl_event.clear()
+            self._running = True
+            self._status = "RUNNING"
+            self._finished_at = None
+            self._channels["main"]["status"] = "RUNNING"
+            self._broadcast_locked({"type": "hitl_cleared", "reply": clean_reply, "snapshot": self.snapshot()})
+            thread = threading.Thread(
+                target=self._run_worker,
+                args=(self._agent, clean_reply or "Approved, continue."),
+                name="AtlasLiveRun",
+                daemon=True,
+            )
+            self._run_thread = thread
+            thread.start()
+            return {"accepted": True, "reply": clean_reply}
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=2000)
@@ -390,6 +596,27 @@ class LiveRunManager:
                 for ch in self._channels.values()
                 if ch["id"] != "main" and ch.get("status") == "RUNNING"
             ]
+            mem_status: Dict[str, Any] = {
+                "available": self._memory_service is not None,
+                "temporary_session": self._temporary_session,
+                "retention_mode": self._retention_mode,
+                "memory_used": False,
+                "memory_bundle_id": None,
+                "memory_generation": 0,
+                "receipts": list(self._memory_receipts[-5:]),
+            }
+            if self._agent is not None and hasattr(self._agent, "get_state"):
+                st = self._agent.get_state()
+                mem_status["temporary_session"] = bool(
+                    self._temporary_session or getattr(st, "temporary_session", False)
+                )
+                mem_status["retention_mode"] = getattr(st, "retention_mode", self._retention_mode)
+                mem_status["memory_bundle_id"] = getattr(st, "memory_bundle_id", None)
+                mem_status["memory_generation"] = getattr(st, "memory_generation", 0)
+                deps = getattr(st, "memory_dependencies", None) or []
+                mem_status["memory_used"] = bool(deps)
+                if getattr(st, "memory_receipts", None):
+                    mem_status["receipts"] = list(st.memory_receipts[-5:])
             return {
                 "running": self._running,
                 "status": self._status,
@@ -406,6 +633,7 @@ class LiveRunManager:
                 "run_error": self._run_error,
                 "pending_hitl": self._pending_hitl,
                 "last_seq": self._next_seq,
+                "memory_status": mem_status,
             }
 
     def is_allowed_artifact(self, path_str: str) -> Optional[Path]:
@@ -676,9 +904,27 @@ class LiveRunManager:
                 self._register_path_locked(p)
 
     def _on_trace_event(self, source: str, record: Dict[str, Any]) -> None:
+        try:
+            from memory.retention import get_retention_context, scrub_diagnostic_payload
+
+            rctx = get_retention_context()
+            live_allowed = not (
+                self._temporary_session
+                or self._retention_mode == "no_save"
+                or (rctx is not None and rctx.content_suppressed)
+            )
+            safe_data = scrub_diagnostic_payload(
+                record.get("data") or {},
+                rctx,
+                live_display=live_allowed,
+            )
+        except Exception:
+            live_allowed = not (self._temporary_session or self._retention_mode == "no_save")
+            safe_data = record.get("data") or {}
         with self._lock:
-            channel_id, channel = self._resolve_channel_locked(source, record)
-            self._update_channel_metrics_locked(source, channel, record)
+            safe_rec = {**record, "data": safe_data}
+            channel_id, channel = self._resolve_channel_locked(source, safe_rec)
+            self._update_channel_metrics_locked(source, channel, safe_rec)
             channel["event_count"] += 1
             self._next_seq += 1
             payload = {
@@ -689,11 +935,12 @@ class LiveRunManager:
                 "phase": record.get("phase"),
                 "event": record.get("event"),
                 "step": record.get("step"),
-                "data": record.get("data") or {},
+                "data": safe_data,
             }
-            self._events.append(payload)
-            if len(self._events) > 5000:
-                self._events = self._events[-4000:]
+            if live_allowed:
+                self._events.append(payload)
+                if len(self._events) > 5000:
+                    self._events = self._events[-4000:]
             snap = self.snapshot()
             self._broadcast_locked({"type": "event", "event": payload, "snapshot": snap})
 
@@ -760,6 +1007,47 @@ def _make_handler(
             self.wfile.write(raw)
             self.close_connection = True
 
+        def _check_same_origin(self) -> bool:
+            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-site mutation rejected."})
+                return False
+            host_hdr = str(self.headers.get("Host") or "").split(":", 1)[0].strip().lower()
+            origin_hdr = str(self.headers.get("Origin") or "").strip()
+            referer_hdr = str(self.headers.get("Referer") or "").strip()
+            allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]", ""}
+            if host_hdr:
+                allowed_hosts.add(host_hdr)
+            for hdr in (origin_hdr, referer_hdr):
+                if not hdr:
+                    continue
+                hp = urlparse(hdr)
+                hdr_host = (hp.hostname or "").strip().lower()
+                if hdr_host not in allowed_hosts:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request rejected."})
+                    return False
+            return True
+
+        def _handle_memory_error(self, exc: Exception) -> None:
+            from memory.models import (
+                AmbiguousTargetError,
+                MemoryUnavailableError,
+                PolicyRejectedError,
+                ScopeViolationError,
+                StaleRevisionError,
+            )
+
+            if isinstance(exc, ScopeViolationError):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc), "code": exc.code})
+            elif isinstance(exc, (StaleRevisionError, AmbiguousTargetError)):
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "code": exc.code})
+            elif isinstance(exc, PolicyRejectedError):
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc), "code": exc.code})
+            elif isinstance(exc, MemoryUnavailableError):
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc), "code": exc.code})
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
         def _read_json(self) -> Dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0:
@@ -771,6 +1059,40 @@ def _make_handler(
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            if path == "/api/memory":
+                try:
+                    from urllib.parse import unquote
+                    from memory.models import InspectRequest
+
+                    qs = parse_qs(parsed.query)
+                    req_owner = (qs.get("owner_id") or [None])[0]
+                    ws = (qs.get("workspace_id") or [None])[0]
+                    principal = manager.trusted_principal(
+                        workspace_id=ws,
+                        requested_owner_id=req_owner,
+                    )
+                    svc = manager.get_memory_service()
+                    limit = max(1, min(200, int((qs.get("limit") or ["50"])[0] or "50")))
+                    cursor = (qs.get("cursor") or [None])[0]
+                    ctx_kind = (qs.get("context_kind") or [None])[0]
+                    lifecycle = (qs.get("lifecycle") or [None])[0]
+                    page = svc.inspect(
+                        InspectRequest(
+                            principal=principal,
+                            limit=limit,
+                            cursor=unquote(cursor) if cursor else None,
+                            context_kind=ctx_kind,  # type: ignore[arg-type]
+                            lifecycle=lifecycle,  # type: ignore[arg-type]
+                        )
+                    )
+                    out = page.model_dump(mode="json")
+                    out["owner_id"] = principal.owner_id
+                    out["metrics"] = svc.metrics.model_dump(mode="json")
+                    self._send_json(HTTPStatus.OK, out)
+                except Exception as exc:
+                    self._handle_memory_error(exc)
+                return
 
             if path.startswith("/benchmark/"):
                 self._serve_fixture()
@@ -899,8 +1221,205 @@ def _make_handler(
             if path.startswith("/benchmark/"):
                 self._serve_fixture()
                 return
+            if not self._check_same_origin():
+                return
             try:
                 body = self._read_json()
+                if path == "/api/memory":
+                    from memory.models import CaptureRequest, ExtractionProposal, ProposedAssertion, ProposedEntity, Qualifiers
+
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    predicate = str(body.get("predicate") or "").strip()
+                    person_name = str(body.get("person_name") or "").strip()
+                    value_text = str(body.get("value_text") or "").strip()
+                    org_name = str(body.get("organization_name") or "").strip() or None
+                    contact_label = str(body.get("contact_label") or "work").strip()
+                    if not predicate:
+                        raise ValueError("predicate is required")
+                    if predicate in {"contact.email", "contact.phone"}:
+                        rcpt = svc.save_explicit_contact(
+                            principal,
+                            person_name=person_name or "Me",
+                            predicate=predicate,
+                            value=value_text,
+                            contact_label=contact_label,
+                            organization_name=org_name,
+                            source_text=str(body.get("source_text") or f"{person_name} {predicate}: {value_text}"),
+                        )
+                    elif predicate.startswith("relationship.") and person_name:
+                        rcpt = svc.save_explicit_relationship(
+                            principal,
+                            person_name=person_name,
+                            predicate=predicate,
+                            organization_name=org_name,
+                            source_text=str(body.get("source_text") or f"{person_name} ({predicate})"),
+                        )
+                    else:
+                        ents = []
+                        subj_ref = "self"
+                        if person_name and person_name.lower() not in {"self", "me"}:
+                            ents.append(ProposedEntity(temp_ref="e1", entity_type="person", display_name=person_name))
+                            subj_ref = "e1"
+                        prop = ExtractionProposal(
+                            proposed_entities=ents,
+                            proposed_assertions=[
+                                ProposedAssertion(
+                                    subject_ref=subj_ref,
+                                    predicate=predicate,
+                                    value_text=value_text,
+                                    qualifiers=Qualifiers(organization_name=org_name),
+                                    capture_mode="explicit",
+                                    retention_intent="keep",
+                                    evidence_kind="self_report",
+                                )
+                            ],
+                        )
+                        rcpt = svc.capture(
+                            CaptureRequest(
+                                principal=principal,
+                                conversation_id="ui_explicit",
+                                message_pos=0,
+                                source_text=str(body.get("source_text") or f"{predicate}: {value_text}"),
+                                precomputed_proposal=prop,
+                            )
+                        )
+                    manager._memory_receipts.append(rcpt.model_dump(mode="json"))
+                    self._send_json(HTTPStatus.OK, rcpt.model_dump(mode="json"))
+                    return
+                if path.startswith("/api/memory/") and path.endswith("/reveal"):
+                    from urllib.parse import unquote
+
+                    mem_id = unquote(path[len("/api/memory/"):-len("/reveal")].strip("/"))
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    val = svc.reveal_contact(principal, mem_id)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "memory_id": mem_id,
+                            "value": val,
+                            "audit": "Revealed explicitly upon authenticated owner UI action.",
+                        },
+                    )
+                    return
+                if path == "/api/memory/settings":
+                    from memory.models import ControlRequest, MemorySettingsUpdate
+
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    upd = MemorySettingsUpdate.model_validate(
+                        {k: v for k, v in body.items() if k in MemorySettingsUpdate.model_fields}
+                    )
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id="ui_settings",
+                            control_kind="update_settings",
+                            settings_update=upd,
+                        )
+                    )
+                    settings_out = svc.get_settings(principal).model_dump(mode="json")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"receipt": rcpt.model_dump(mode="json"), "settings": settings_out},
+                    )
+                    return
+                if path == "/api/memory/forget":
+                    from memory.models import ControlRequest, ProposedForget
+
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    selector = ProposedForget(
+                        scope_kind=body.get("scope_kind") or "full_scope",  # type: ignore[arg-type]
+                        target_memory_ids=([str(body["memory_id"])] if body.get("memory_id") else list(body.get("target_memory_ids") or [])),
+                        target_entity_names=list(body.get("target_entity_names") or []),
+                        target_predicates=list(body.get("target_predicates") or []),
+                        target_description=str(body.get("target_description") or ""),
+                        target_conversation_id=body.get("conversation_id"),
+                        explicit_broad_confirm=bool(body.get("explicit_broad_confirm", body.get("scope_kind") == "full_scope")),
+                    )
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id=str(body.get("conversation_id") or manager.snapshot().get("session_id") or "ui_forget"),
+                            control_kind="forget",
+                            forget_selector=selector,
+                        )
+                    )
+                    rcpt_dict = rcpt.model_dump(mode="json")
+                    manager._memory_receipts.append(rcpt_dict)
+                    manager.invalidate_transient_ui(
+                        conversation_id=body.get("conversation_id"),
+                        affected_ids=list(rcpt.affected_ids),
+                        reason="forget",
+                    )
+                    self._send_json(HTTPStatus.OK, rcpt_dict)
+                    return
+                if path == "/api/memory/rules":
+                    from memory.models import ControlRequest, ProposedLearningRule
+
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    rule = ProposedLearningRule(
+                        action="create",
+                        rule_scope=body.get("rule_scope") or "topic",  # type: ignore[arg-type]
+                        target_predicate=body.get("target_predicate"),
+                        target_selector_text=body.get("target_selector_text"),
+                    )
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id="ui_rules",
+                            control_kind="add_learning_rule",
+                            learning_rule=rule,
+                        )
+                    )
+                    rcpt_dict = rcpt.model_dump(mode="json")
+                    manager._memory_receipts.append(rcpt_dict)
+                    self._send_json(HTTPStatus.OK, rcpt_dict)
+                    return
+                if path == "/api/memory/no-save":
+                    if "temporary_session" in body and body.get("temporary_session") is not None and not body.get("conversation_id"):
+                        out = manager.set_temporary_session(bool(body.get("temporary_session")))
+                        self._send_json(HTTPStatus.OK, out)
+                        return
+                    from memory.models import ControlRequest
+
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    conv_id = str(body.get("conversation_id") or manager.snapshot().get("session_id") or "ui_session")
+                    kind = "one_turn_no_save" if body.get("one_turn_only") else "no_save"
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id=conv_id,
+                            control_kind=kind,
+                        )
+                    )
+                    rcpt_dict = rcpt.model_dump(mode="json")
+                    manager._memory_receipts.append(rcpt_dict)
+                    manager.invalidate_transient_ui(conversation_id=conv_id, affected_ids=list(rcpt.affected_ids), reason=kind)
+                    self._send_json(HTTPStatus.OK, rcpt_dict)
+                    return
                 if path == "/api/benchmark/prepare":
                     from agent.benchmark_presets import prepare
                     # Use the bound local server port, never an untrusted Host header.
@@ -909,7 +1428,11 @@ def _make_handler(
                     self._send_json(HTTPStatus.OK, out)
                     return
                 if path == "/api/run":
-                    out = manager.start_task(str(body.get("objective") or ""))
+                    out = manager.start_task(
+                        str(body.get("objective") or ""),
+                        temporary_session=body.get("temporary_session"),
+                        workspace_id=body.get("workspace_id"),
+                    )
                     self._send_json(HTTPStatus.OK, out)
                     return
                 if path == "/api/stop":
@@ -949,6 +1472,124 @@ def _make_handler(
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except RuntimeError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            except Exception as exc:
+                self._handle_memory_error(exc)
+
+        def do_PATCH(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if not self._check_same_origin():
+                return
+            try:
+                body = self._read_json()
+                if path == "/api/memory/settings":
+                    from memory.models import ControlRequest, MemorySettingsUpdate
+
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    upd = MemorySettingsUpdate.model_validate(
+                        {k: v for k, v in body.items() if k in MemorySettingsUpdate.model_fields}
+                    )
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id="ui_settings",
+                            control_kind="update_settings",
+                            settings_update=upd,
+                        )
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "receipt": rcpt.model_dump(mode="json"),
+                            "settings": svc.get_settings(principal).model_dump(mode="json"),
+                        },
+                    )
+                    return
+                if path.startswith("/api/memory/"):
+                    from urllib.parse import unquote
+                    from memory.models import ControlRequest
+
+                    mem_id = unquote(path[len("/api/memory/"):].strip("/"))
+                    principal = manager.trusted_principal(
+                        workspace_id=body.get("workspace_id"),
+                        requested_owner_id=body.get("owner_id"),
+                    )
+                    svc = manager.get_memory_service()
+                    exp_rev = body.get("expected_revision")
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id="ui_edit",
+                            control_kind="edit",
+                            memory_id=mem_id,
+                            expected_revision=int(exp_rev) if exp_rev is not None else None,
+                            new_value_text=str(body.get("value_text") or ""),
+                        )
+                    )
+                    rcpt_dict = rcpt.model_dump(mode="json")
+                    manager._memory_receipts.append(rcpt_dict)
+                    manager.invalidate_transient_ui(affected_ids=list(rcpt.affected_ids), reason="edit")
+                    self._send_json(HTTPStatus.OK, rcpt_dict)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                self._handle_memory_error(exc)
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if not self._check_same_origin():
+                return
+            try:
+                from urllib.parse import unquote
+                from memory.models import ControlRequest, ProposedForget, ProposedLearningRule
+
+                qs = parse_qs(parsed.query)
+                ws = (qs.get("workspace_id") or [None])[0]
+                req_owner = (qs.get("owner_id") or [None])[0]
+                principal = manager.trusted_principal(workspace_id=ws, requested_owner_id=req_owner)
+                svc = manager.get_memory_service()
+
+                if path.startswith("/api/memory/rules/"):
+                    rule_id = unquote(path[len("/api/memory/rules/"):].strip("/"))
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id="ui_rules",
+                            control_kind="remove_learning_rule",
+                            learning_rule=ProposedLearningRule(action="remove", target_selector_text=rule_id),
+                        )
+                    )
+                    rcpt_dict = rcpt.model_dump(mode="json")
+                    manager._memory_receipts.append(rcpt_dict)
+                    self._send_json(HTTPStatus.OK, rcpt_dict)
+                    return
+                if path.startswith("/api/memory/"):
+                    mem_id = unquote(path[len("/api/memory/"):].strip("/"))
+                    rcpt = svc.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            conversation_id="ui_forget",
+                            control_kind="forget",
+                            forget_selector=ProposedForget(scope_kind="item", target_memory_ids=[mem_id]),
+                        )
+                    )
+                    rcpt_dict = rcpt.model_dump(mode="json")
+                    manager._memory_receipts.append(rcpt_dict)
+                    manager.invalidate_transient_ui(affected_ids=list(rcpt.affected_ids), reason="delete")
+                    self._send_json(HTTPStatus.OK, rcpt_dict)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                self._handle_memory_error(exc)
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
@@ -1224,8 +1865,26 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
   }
   .ev-time { color: var(--muted); font-family: var(--mono); font-size: 11px; margin-left: auto; }
   .ev-summary { font-size: 12px; color: #dbe7f6; line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
+  .ev-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); white-space: pre-wrap; word-break: break-word; margin-bottom: 3px; }
+  .ev-preview { font-size: 12px; color: #dbe7f6; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   details { margin-top: 2px; }
   summary { cursor: pointer; font-size: 11px; color: var(--accent); user-select: none; }
+  .more-dropdown { margin-top: 4px; }
+  .more-toggle {
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-size: 11px;
+    font-weight: 600; color: var(--accent); user-select: none; list-style: none;
+    padding: 2px 7px; border-radius: 5px; background: rgba(56,189,248,0.08);
+    border: 1px solid rgba(56,189,248,0.24);
+  }
+  .more-toggle::-webkit-details-marker { display: none; }
+  .more-toggle:hover { background: rgba(56,189,248,0.16); border-color: var(--accent); }
+  .more-dropdown[open] > .more-toggle .more-closed { display: none; }
+  .more-dropdown:not([open]) > .more-toggle .more-open { display: none; }
+  .retention-note {
+    display: inline-block; font-family: var(--mono); font-size: 11px; color: var(--warn);
+    background: rgba(251,191,36,0.1); border: 1px solid rgba(251,191,36,0.3);
+    border-radius: 4px; padding: 1px 6px;
+  }
   pre {
     margin: 5px 0 0; padding: 8px; border-radius: 6px; background: #090e18; border: 1px solid #1e293b;
     font-family: var(--mono); font-size: 11px; line-height: 1.4; color: #cbd5e1;
@@ -1244,6 +1903,7 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <span>Atlas Live Test Console</span>
       <span id="globalStatus" class="badge status-IDLE">IDLE</span>
+      <span id="memoryBadge" class="badge" style="color:var(--muted);border-color:var(--border)">Memory: OFF</span>
       <span id="parallelBadge" class="badge" style="display:none;color:var(--warn);border-color:var(--warn)">PARALLEL ACTIVE</span>
     </div>
     <div class="metrics">
@@ -1267,6 +1927,8 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
       <button id="loadBenchBtn">Load Preset</button>
       <button id="splitBtn">Split Parallel View: OFF</button>
       <button id="autoScrollBtn">Auto-scroll: ON</button>
+      <button id="memoryBtn">Memory</button>
+      <button id="tempChatBtn">Temporary Chat: OFF</button>
       <button id="historyBtn">History</button>
       <button id="resetBtn">New Session / Clear</button>
       <button id="restartBtn" class="warn" title="Restart the Python frontend server process to load updated code">Restart Server</button>
@@ -1325,6 +1987,44 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div id="memoryModal" class="modal-backdrop">
+  <div class="modal" style="width:min(880px,95vw)">
+    <div class="modal-head">
+      <span>Personal Memory Controls &amp; Receipts</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="memWorkspace" style="padding:4px 8px">
+          <option value="default">Workspace: default</option>
+          <option value="personal">Workspace: personal</option>
+          <option value="work">Workspace: work</option>
+        </select>
+        <button id="memRefreshBtn">Refresh</button>
+        <button id="closeMemoryBtn">Close</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;gap:14px;flex-wrap:wrap;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-2);font-size:12px">
+        <label><input type="checkbox" id="chkMemEnabled" /> Memory Enabled</label>
+        <label><input type="checkbox" id="chkCapEnabled" /> Auto Capture</label>
+        <label><input type="checkbox" id="chkRetEnabled" /> Retrieval Enabled</label>
+        <label><input type="checkbox" id="chkPersonalScope" /> Include Personal Scope</label>
+        <button id="memNoSaveBtn" class="warn" style="margin-left:auto;padding:4px 10px">Mark Session No-Save</button>
+        <button id="memForgetAllBtn" class="danger" style="padding:4px 10px">Forget Workspace</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;padding:8px;border:1px solid var(--border);border-radius:8px;background:#0c1322;font-size:12px">
+        <input id="memRuleInput" type="text" placeholder="Never remember topic / rule..." style="flex:1;min-width:180px;padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:#0a101b;color:var(--text)" />
+        <button id="memAddRuleBtn">Add Rule</button>
+      </div>
+      <div id="memStatusNote" style="font-size:11px;color:var(--muted)"></div>
+      <div class="side-title"><span>Saved Memories</span><span id="memCount">0 items</span></div>
+      <div id="memItemsList" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div class="side-title"><span>Learning Rules</span></div>
+      <div id="memRulesList" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div class="side-title"><span>Recent Receipts</span></div>
+      <div id="memReceiptsList" style="display:flex;flex-direction:column;gap:4px;font-size:11px;font-family:var(--mono)"></div>
+    </div>
+  </div>
+</div>
+
 <script>
 const state = {
   bootId: null,
@@ -1355,6 +2055,92 @@ function clip(s, n = 1200) {
   return str.length > n ? str.slice(0, n) + "\n...[truncated " + (str.length - n) + " chars]" : str;
 }
 
+function formatMaybeJson(value) {
+  if (value == null) return "";
+  if (typeof value !== "string") {
+    try { return JSON.stringify(value, null, 2); } catch (_e) { return String(value); }
+  }
+  const trimmed = value.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch (_e) {}
+  }
+  return value;
+}
+
+function extractMessageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      if (part && typeof part === "object" && part.type === "text") return part.text || "";
+      if (part && typeof part === "object" && part.type === "image_url") {
+        return `[image: ${(part.image_url && part.image_url.url) || ""}]`;
+      }
+      return JSON.stringify(part);
+    }).join("\n");
+  }
+  if (content == null) return "";
+  return typeof content === "object" ? JSON.stringify(content, null, 2) : String(content);
+}
+
+function makePreview(text, maxChars = 240, maxLines = 4) {
+  const str = String(text ?? "");
+  if (!str) return { truncated: false, preview: "", full: str, remaining: 0, total: 0 };
+  const lines = str.split("\n");
+  let cut = lines.slice(0, maxLines).join("\n");
+  let wasCut = lines.length > maxLines;
+  if (cut.length > maxChars) {
+    cut = cut.slice(0, maxChars);
+    wasCut = true;
+  }
+  if (!wasCut) {
+    return { truncated: false, preview: str, full: str, remaining: 0, total: str.length };
+  }
+  const trimmed = cut.replace(/\s+$/, "");
+  return {
+    truncated: true,
+    preview: trimmed + "…",
+    full: str,
+    remaining: Math.max(0, str.length - trimmed.length),
+    total: str.length,
+  };
+}
+
+function renderMoreBlock(label, fullText, opts = {}) {
+  const { stopProp = false, prettyJson = false, openLabel = "Show less" } = opts;
+  const text = prettyJson ? formatMaybeJson(fullText) : String(fullText ?? "");
+  if (!text) return "";
+  const stopAttr = stopProp ? ` onclick="event.stopPropagation()"` : "";
+  return `
+    <details class="more-dropdown"${stopAttr}>
+      <summary class="more-toggle">
+        <span class="more-closed">▸ ${esc(label)}</span>
+        <span class="more-open">▾ ${esc(openLabel)}</span>
+      </summary>
+      <pre>${esc(text)}</pre>
+    </details>
+  `;
+}
+
+function renderPreviewWithMore(text, opts = {}) {
+  const { maxChars = 240, maxLines = 4, label = "Read more", prettyJson = false, stopProp = false } = opts;
+  if (text == null || text === "") return "";
+  const rawStr = typeof text === "string" ? text : JSON.stringify(text, null, 2);
+  if (!rawStr) return "";
+  if (rawStr === "<minimized>" || rawStr === "<omitted_by_retention>" || rawStr === "<omitted_ephemeral_memory>") {
+    return `<span class="retention-note" title="Content redacted by active retention/diagnostic policy">${esc(rawStr)}</span>`;
+  }
+  const p = makePreview(rawStr, maxChars, maxLines);
+  if (!p.truncated) {
+    return `<div class="ev-preview">${esc(p.preview)}</div>`;
+  }
+  const moreTitle = `${label} (+${p.remaining.toLocaleString()} chars · ${p.total.toLocaleString()} total)`;
+  return `<div class="ev-preview">${esc(p.preview)}</div>` + renderMoreBlock(moreTitle, p.full, {
+    stopProp,
+    prettyJson,
+    openLabel: "Show less",
+  });
+}
+
 function classifyEvent(ev) {
   const p = ev.phase || "";
   const e = ev.event || "";
@@ -1373,11 +2159,17 @@ function summarizeEvent(ev) {
   const p = ev.phase || "";
   const e = ev.event || "";
   const d = ev.data || {};
+  if (p === "SESSION" && e === "message_received") {
+    return String(d.content || "");
+  }
+  if (p === "SESSION" && e === "task_started") {
+    return `Objective: ${d.objective || ""}`;
+  }
   if (p === "LLM" && e === "request_started") {
     const msgs = Array.isArray(d.messages) ? d.messages : [];
-    const lastMsg = msgs.length ? msgs[msgs.length - 1].content : (d.prompt || "");
-    const chars = d.total_prompt_chars || d.prompt_chars || String(lastMsg || "").length;
-    return `Model: ${d.model || "?"} | Role: ${d.role || "execution"} | Attempt: ${d.attempt || 1} | Chars: ${chars}\n` + clip(typeof lastMsg === "string" ? lastMsg : JSON.stringify(lastMsg, null, 2), 900);
+    const lastMsg = msgs.length ? extractMessageText(msgs[msgs.length - 1].content) : String(d.prompt || "");
+    const chars = d.total_prompt_chars || d.prompt_chars || lastMsg.length;
+    return `Model: ${d.model || "?"} | Role: ${d.role || "execution"} | Attempt: ${d.attempt || 1} | Chars: ${chars}\n` + clip(lastMsg, 900);
   }
   if (p === "LLM" && e === "response_received") {
     const u = d.usage || {};
@@ -1424,26 +2216,135 @@ function summarizeEvent(ev) {
   return clip(JSON.stringify(d, null, 2), 600);
 }
 
+function buildEventSummaryHtml(ev) {
+  const p = ev.phase || "";
+  const e = ev.event || "";
+  const d = ev.data || {};
+
+  if (p === "SESSION" && e === "message_received") {
+    return renderPreviewWithMore(d.content, { maxChars: 240, maxLines: 4, label: "Read more (Message)" });
+  }
+  if (p === "SESSION" && e === "task_started") {
+    const meta = `<div class="ev-meta">Status: ${esc(d.status || "IDLE")}</div>`;
+    const objHtml = renderPreviewWithMore(d.objective || "", { maxChars: 240, maxLines: 4, label: "Read more (Objective)" });
+    const hasConstraints = d.constraints && ((Array.isArray(d.constraints) && d.constraints.length) || (typeof d.constraints === "string" && d.constraints !== "<minimized>" && d.constraints !== "<omitted_by_retention>"));
+    const conHtml = hasConstraints
+      ? renderMoreBlock("More · Constraints", typeof d.constraints === "string" ? d.constraints : JSON.stringify(d.constraints, null, 2))
+      : (typeof d.constraints === "string" && d.constraints ? renderPreviewWithMore(d.constraints) : "");
+    return meta + objHtml + conHtml;
+  }
+  if (p === "LLM" && e === "request_started") {
+    const msgs = Array.isArray(d.messages) ? d.messages : [];
+    const lastMsg = msgs.length ? extractMessageText(msgs[msgs.length - 1].content) : (d.prompt ?? "");
+    const chars = d.total_prompt_chars || d.prompt_chars || String(lastMsg || "").length;
+    const meta = `<div class="ev-meta">Model: ${esc(d.model || "?")} | Role: ${esc(d.role || "execution")} | Attempt: ${esc(d.attempt || 1)} | Chars: ${esc(chars)}</div>`;
+    return meta + renderPreviewWithMore(lastMsg, { maxChars: 240, maxLines: 4, label: "Read more (Prompt)", prettyJson: true });
+  }
+  if (p === "LLM" && e === "response_received") {
+    const u = d.usage || {};
+    const tok = `in=${u.prompt_tokens || 0} cached=${u.cached_tokens || 0} out=${u.completion_tokens || 0}`;
+    const meta = `<div class="ev-meta">Model: ${esc(d.model || "?")} | ${esc(d.duration_ms || 0)} ms | ${esc(tok)}</div>`;
+    return meta + renderPreviewWithMore(d.raw ?? "", { maxChars: 240, maxLines: 4, label: "Read more (Response)", prettyJson: true });
+  }
+  if (p === "LLM" && e === "decision_parsed") {
+    if (d.actions && Array.isArray(d.actions)) {
+      const meta = `<div class="ev-meta">Type: ${esc(d.response_type)} | Goal: ${esc(d.next_goal || "")}</div>`;
+      const actsText = d.actions.map((a) => `${a.tool_name}(${JSON.stringify(a.arguments || {})})`).join("\n") || "(none)";
+      return meta + renderPreviewWithMore(actsText, { maxChars: 220, maxLines: 4, label: "Read more (Actions)" });
+    }
+    const meta = `Type: ${d.response_type}${d.reason ? " | Reason: " + d.reason : ""}${d.intent ? " | Intent: " + d.intent : ""}`;
+    return renderPreviewWithMore(meta, { maxChars: 240, maxLines: 4, label: "Read more" });
+  }
+  if (p === "OBSERVATION") {
+    if (ev.source === "BROWSER") {
+      const meta = `<div class="ev-meta">URL: ${esc(d.url || "")}\nTitle: ${esc(d.title || "")} | Capability: ${esc(d.page_capability || "")} | Interactive: ${esc(d.included_interactive_elements ?? "?")}/${esc(d.total_interactive_elements ?? "?")}</div>`;
+      return meta + renderPreviewWithMore(d.page_text || "", { maxChars: 220, maxLines: 4, label: "Read more (Page text)" });
+    }
+    const obs = d.observation || {};
+    const win = obs && typeof obs === "object" && obs.active_window ? `${obs.active_window.title || ""} (${obs.active_window.process_name || ""})` : "";
+    const wCount = obs && typeof obs === "object" && Array.isArray(obs.windows) ? obs.windows.length : 0;
+    const meta = `<div class="ev-meta">Scope: ${esc(d.scope || (obs && obs.scope) || "")} | Active Window: ${esc(win || "N/A")} | Windows: ${esc(wCount)}</div>`;
+    if (typeof d.observation === "string") {
+      return meta + renderPreviewWithMore(d.observation, { maxChars: 220, maxLines: 4, label: "Read more (Observation)" });
+    }
+    return meta + (obs && typeof obs === "object" && Object.keys(obs).length ? renderMoreBlock("More · Observation Details", obs, { prettyJson: true }) : "");
+  }
+  if (p === "TOOL") {
+    if (e === "tool_call_started") {
+      const meta = `<div class="ev-meta">Tool: ${esc(d.tool_name || "")}</div>`;
+      return meta + renderPreviewWithMore(d.arguments ?? {}, { maxChars: 220, maxLines: 4, label: "Read more (Arguments)", prettyJson: true });
+    }
+    const status = d.success === false ? "FAILED" : "OK";
+    const dur = d.duration_ms != null ? `${d.duration_ms}ms` : (d.elapsed_seconds != null ? `${Number(d.elapsed_seconds).toFixed(2)}s` : "");
+    const meta = `<div class="ev-meta">${esc(d.tool_name || "")} [${esc(status)}] ${esc(dur)}</div>`;
+    const outVal = d.error ? d.error : (d.output ?? "");
+    return meta + renderPreviewWithMore(outVal, { maxChars: 220, maxLines: 4, label: d.error ? "Read more (Error)" : "Read more (Output)", prettyJson: true });
+  }
+  if (p === "SCHEDULER" && e === "step_dispatched") {
+    const attempt = (d.task && typeof d.task === "object" && d.task.attempt) || 1;
+    const meta = `<div class="ev-meta">Dispatching ${esc(d.step_id)} -> ${esc(d.agent_type)} (attempt ${esc(attempt)})</div>`;
+    const descHtml = renderPreviewWithMore(d.description || "", { maxChars: 220, maxLines: 3, label: "Read more (Description)" });
+    const extraHtml = d.task && typeof d.task === "object" ? renderMoreBlock("More · Task Details", d.task, { prettyJson: true }) : "";
+    return meta + descHtml + extraHtml;
+  }
+  if (p === "WORKER") {
+    if (e === "worker_started") {
+      const meta = `<div class="ev-meta">Started ${esc(d.step_id)} (${esc(d.agent_type)}, requires_gui=${esc(d.requires_gui)})</div>`;
+      return meta + renderPreviewWithMore(d.description || "", { maxChars: 220, maxLines: 3, label: "Read more (Description)" });
+    }
+    if (e === "worker_report_extracted") {
+      const meta = `<div class="ev-meta">Finished ${esc(d.step_id)} [${esc(d.status)}]</div>`;
+      const primary = d.summary || d.answer || "";
+      const bodyHtml = renderPreviewWithMore(primary, { maxChars: 220, maxLines: 4, label: "Read more (Summary)" });
+      const ansHtml = d.answer && d.answer !== d.summary
+        ? renderPreviewWithMore(d.answer, { maxChars: 180, maxLines: 3, label: "Read more (Answer)" })
+        : "";
+      return meta + bodyHtml + ansHtml;
+    }
+  }
+  if (p === "PLANNING" && (d.steps || d.new_steps)) {
+    const arr = d.steps || d.new_steps || [];
+    const previewLines = arr.map((s) => {
+      const desc = makePreview(String(s.description || ""), 120, 2).preview;
+      return `[${s.id}] ${s.agent_type}${s.requires_gui === false ? " (no-GUI)" : ""}: ${desc}`;
+    }).join("\n");
+    const fullPlan = arr.map((s) => {
+      const parts = [`[${s.id}] ${s.agent_type}${s.requires_gui === false ? " (no-GUI)" : ""}`, `Description: ${s.description || ""}`];
+      if (s.expected_outcome) parts.push(`Expected: ${s.expected_outcome}`);
+      if (Array.isArray(s.instructions) && s.instructions.length) parts.push(`Instructions:\n- ${s.instructions.join("\n- ")}`);
+      if (Array.isArray(s.constraints) && s.constraints.length) parts.push(`Constraints:\n- ${s.constraints.join("\n- ")}`);
+      return parts.join("\n");
+    }).join("\n\n");
+    const needsMore = arr.some((s) => String(s.description || "").length > 120 || (Array.isArray(s.instructions) && s.instructions.length) || (Array.isArray(s.constraints) && s.constraints.length) || s.expected_outcome);
+    return `<div class="ev-preview">${esc(previewLines)}</div>` + (needsMore ? renderMoreBlock(`More · Full Plan (${arr.length} steps)`, fullPlan) : "");
+  }
+  if (p === "PLANNING" && e === "step_evaluated") {
+    const meta = `<div class="ev-meta">Step ${esc(d.step_id)} -> ${esc(d.status)}</div>`;
+    return meta + renderPreviewWithMore(d.summary || d.rejection_reason || "", { maxChars: 220, maxLines: 4, label: "Read more (Evaluation)" });
+  }
+  return renderPreviewWithMore(d, { maxChars: 240, maxLines: 5, label: "Read more", prettyJson: true });
+}
+
 function buildDetailBlocks(ev) {
   const d = ev.data || {};
   const parts = [];
-  if (d.screenshot_path) {
+  if (d.screenshot_path && d.screenshot_path !== "<minimized>" && d.screenshot_path !== "<omitted_by_retention>") {
     parts.push(`<div><a href="/api/artifact?path=${encodeURIComponent(d.screenshot_path)}" target="_blank" style="color:var(--accent);font-size:11px">Open Screenshot</a><br/><img class="shot-thumb" src="/api/artifact?path=${encodeURIComponent(d.screenshot_path)}&t=${ev.seq}" onclick="window.open(this.src,'_blank')" /></div>`);
   }
-  if (d.observation && d.observation.screenshot_path) {
+  if (d.observation && typeof d.observation === "object" && d.observation.screenshot_path && d.observation.screenshot_path !== "<minimized>" && d.observation.screenshot_path !== "<omitted_by_retention>") {
     const p = d.observation.screenshot_path;
     parts.push(`<div><img class="shot-thumb" src="/api/artifact?path=${encodeURIComponent(p)}&t=${ev.seq}" onclick="window.open(this.src,'_blank')" /></div>`);
   }
-  if (d.reasoning_content) {
-    parts.push(`<details><summary>Reasoning (${d.reasoning_content.length} chars)</summary><pre>${esc(d.reasoning_content)}</pre></details>`);
+  if (d.reasoning_content && d.reasoning_content !== "<minimized>" && d.reasoning_content !== "<omitted_by_retention>") {
+    parts.push(renderMoreBlock(`More · Reasoning (${d.reasoning_content.length.toLocaleString()} chars)`, d.reasoning_content));
   }
-  if (d.system_prompt) {
-    parts.push(`<details><summary>System Prompt (${d.system_prompt.length} chars)</summary><pre>${esc(d.system_prompt)}</pre></details>`);
+  if (d.system_prompt && d.system_prompt !== "<minimized>" && d.system_prompt !== "<omitted_by_retention>") {
+    parts.push(renderMoreBlock(`More · System Prompt (${d.system_prompt.length.toLocaleString()} chars)`, d.system_prompt));
   }
   if (Array.isArray(d.messages)) {
-    parts.push(`<details><summary>Full Messages (${d.messages.length})</summary><pre>${esc(JSON.stringify(d.messages, null, 2))}</pre></details>`);
+    parts.push(renderMoreBlock(`More · Full Messages (${d.messages.length})`, d.messages, { prettyJson: true }));
   }
-  parts.push(`<details><summary>Raw Event JSON</summary><pre>${esc(JSON.stringify(ev, null, 2))}</pre></details>`);
+  parts.push(renderMoreBlock("More · Raw Event JSON", ev, { prettyJson: true }));
   return parts.join("");
 }
 
@@ -1455,6 +2356,30 @@ function renderHeader() {
   gs.textContent = st;
   gs.className = "badge status-" + st;
   el("parallelBadge").style.display = snap.parallel_active ? "inline-flex" : "none";
+  const ms = snap.memory_status || {};
+  const mb = el("memoryBadge");
+  if (mb) {
+    if (ms.temporary_session) {
+      mb.textContent = "Memory: TEMPORARY";
+      mb.style.color = "var(--warn)";
+    } else if (ms.retention_mode === "no_save") {
+      mb.textContent = "Memory: NO-SAVE";
+      mb.style.color = "var(--warn)";
+    } else if (ms.memory_used) {
+      mb.textContent = "Memory Used (gen " + (ms.memory_generation || 0) + ")";
+      mb.style.color = "var(--ok)";
+    } else if (ms.available) {
+      mb.textContent = "Memory Ready";
+      mb.style.color = "var(--accent)";
+    } else {
+      mb.textContent = "Memory: OFF";
+      mb.style.color = "var(--muted)";
+    }
+  }
+  const tbtn = el("tempChatBtn");
+  if (tbtn) {
+    tbtn.textContent = "Temporary Chat: " + (ms.temporary_session ? "ON" : "OFF");
+  }
   el("mSession").textContent = snap.session_id ? snap.session_id.slice(0, 8) : "-";
   const t = snap.totals || {};
   el("mCalls").textContent = t.llm_calls || 0;
@@ -1512,9 +2437,9 @@ function renderSidebar() {
           <span style="font-weight:700;font-family:var(--mono)">${esc(s.id)} · ${esc(s.agent_type)}</span>
           <span class="badge status-${esc(s.status)}">${esc(s.status)}</span>
         </div>
-        <div class="step-desc">${esc(s.description)}</div>
+        <div class="step-desc">${renderPreviewWithMore(s.description || "", { maxChars: 120, maxLines: 3, label: "Read more", stopProp: true })}</div>
         <div class="step-meta">${s.requires_gui ? "GUI" : "no-GUI"}${s.dependencies && s.dependencies.length ? " | after: " + esc(s.dependencies.join(",")) : ""}</div>
-        ${s.summary ? `<div class="step-meta" style="color:#93c5fd">${esc(clip(s.summary, 140))}</div>` : ""}
+        ${s.summary ? `<div class="step-meta" style="color:#93c5fd">${renderPreviewWithMore(s.summary, { maxChars: 110, maxLines: 2, label: "More", stopProp: true })}</div>` : ""}
       </div>
     `).join("");
   }
@@ -1573,7 +2498,7 @@ function createEventElement(ev) {
       <span style="color:var(--muted);font-size:11px">#${ev.seq}</span>
       <span class="ev-time">${esc(ts)}</span>
     </div>
-    <div class="ev-summary">${esc(summary)}</div>
+    ${buildEventSummaryHtml(ev)}
     ${buildDetailBlocks(ev)}
   `;
   return div;
@@ -1732,24 +2657,32 @@ function connectStream() {
   state.es = es;
   es.onmessage = (msg) => {
     const data = JSON.parse(msg.data);
-    if (data.type === "reset") {
+    if (data.type === "reset" || data.type === "memory_invalidated") {
       state.events = [];
       state.seenSeq = 0;
-      state.activeTab = "main";
-      state.secondTab = null;
-      state.splitView = false;
-      state.manualSplit = false;
-      state.manualTab = false;
-      el("splitBtn").textContent = "Split Parallel View: OFF";
+      if (data.type === "reset") {
+        state.activeTab = "main";
+        state.secondTab = null;
+        state.splitView = false;
+        state.manualSplit = false;
+        state.manualTab = false;
+        el("splitBtn").textContent = "Split Parallel View: OFF";
+      }
       state.snapshot = data.snapshot;
       renderHeader();
       renderSidebar();
       renderTabsBar();
       renderPanesFull();
+      if (el("memoryModal") && el("memoryModal").classList.contains("open")) {
+        loadMemoryPanel();
+      }
       return;
     }
     const prevChannels = (state.snapshot && state.snapshot.channels ? state.snapshot.channels.length : 0);
     if (data.snapshot) state.snapshot = data.snapshot;
+    if (data.type === "snapshot" && el("memoryModal") && el("memoryModal").classList.contains("open")) {
+      loadMemoryPanel();
+    }
     if (data.type === "init") {
       applyEvents(data.events);
       renderHeader();
@@ -1883,6 +2816,196 @@ async function openHistory() {
     list.innerHTML = `<div class="empty-state">Failed to load history: ${esc(err.message)}</div>`;
   }
 }
+
+async function apiJson(url, method, body) {
+  const res = await fetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+async function loadMemoryPanel() {
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const data = await apiJson(`/api/memory?workspace_id=${encodeURIComponent(ws)}&limit=50`, "GET");
+    const s = data.settings || {};
+    el("chkMemEnabled").checked = !!s.memory_enabled;
+    el("chkCapEnabled").checked = !!s.capture_enabled;
+    el("chkRetEnabled").checked = !!s.retrieval_enabled;
+    el("chkPersonalScope").checked = !!s.include_personal_scope;
+    el("memCount").textContent = `${data.total_count || 0} items (gen ${data.mutation_generation || 0}/${data.deletion_generation || 0})`;
+    const items = data.items || [];
+    el("memItemsList").innerHTML = items.length ? items.map((it) => {
+      const mid = esc(it.memory_id);
+      const rev = Number(it.revision || 1);
+      const revealBtn = it.is_contact_masked
+        ? `<button onclick="revealMem('${mid}')">Reveal</button>`
+        : "";
+      return `<div class="history-row">
+        <div class="history-meta">
+          <div class="history-top">
+            <span class="badge">${esc(it.context_kind)}</span>
+            <span>${esc(it.lifecycle)}</span>
+            <span>${esc(it.predicate || it.kind)}</span>
+            <span>rev ${rev}</span>
+          </div>
+          <div class="history-obj">${esc(it.subject_name)} — <span id="val_${mid}">${esc(it.display_value)}</span></div>
+        </div>
+        ${revealBtn}
+        <button onclick="editMem('${mid}', ${rev}, '${esc(it.display_value)}')">Edit</button>
+        <button class="danger" onclick="forgetMem('${mid}')">Forget</button>
+      </div>`;
+    }).join("") : '<div class="empty-state" style="margin:8px 0">No saved memories in this workspace.</div>';
+
+    const rules = data.learning_rules || [];
+    el("memRulesList").innerHTML = rules.length ? rules.map((r) => `
+      <div class="history-row">
+        <div class="history-meta">
+          <div class="history-obj">${esc(r.rule_scope)}: ${esc(r.target_predicate || r.target_selector_text || r.target_entity_id)}</div>
+        </div>
+        <button class="danger" onclick="deleteRule('${esc(r.rule_id)}')">Remove</button>
+      </div>
+    `).join("") : '<div style="font-size:11px;color:var(--muted)">No learning rules set.</div>';
+
+    const receipts = (state.snapshot && state.snapshot.memory_status && state.snapshot.memory_status.receipts) || [];
+    el("memReceiptsList").innerHTML = receipts.length ? receipts.map((r) =>
+      `<div>[${esc(r.control_kind || "capture")}] ${esc(r.status)} ${esc(r.reply_text || "")}</div>`
+    ).join("") : '<div style="color:var(--muted)">No receipts recorded yet.</div>';
+  } catch (err) {
+    el("memStatusNote").textContent = "Memory error: " + err.message;
+  }
+}
+
+async function saveMemSettings() {
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson("/api/memory/settings", "PATCH", {
+      workspace_id: ws,
+      memory_enabled: el("chkMemEnabled").checked,
+      capture_enabled: el("chkCapEnabled").checked,
+      retrieval_enabled: el("chkRetEnabled").checked,
+      include_personal_scope: el("chkPersonalScope").checked,
+    });
+    el("memStatusNote").textContent = (out.receipt && out.receipt.reply_text) || "Settings saved.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "Settings error: " + err.message;
+  }
+}
+
+window.revealMem = async (mid) => {
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson(`/api/memory/${encodeURIComponent(mid)}/reveal`, "POST", { workspace_id: ws });
+    const node = el("val_" + mid);
+    if (node) node.textContent = out.value;
+    el("memStatusNote").textContent = out.audit || "Contact revealed.";
+  } catch (err) {
+    el("memStatusNote").textContent = "Reveal failed: " + err.message;
+  }
+};
+
+window.editMem = async (mid, rev, currentVal) => {
+  const nextVal = prompt("Enter updated value:", currentVal || "");
+  if (nextVal === null) return;
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson(`/api/memory/${encodeURIComponent(mid)}`, "PATCH", {
+      workspace_id: ws,
+      expected_revision: rev,
+      value_text: nextVal,
+    });
+    el("memStatusNote").textContent = out.reply_text || "Updated.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "Edit failed: " + err.message;
+    loadMemoryPanel();
+  }
+};
+
+window.forgetMem = async (mid) => {
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson(`/api/memory/${encodeURIComponent(mid)}?workspace_id=${encodeURIComponent(ws)}`, "DELETE");
+    el("memStatusNote").textContent = out.reply_text || "Forgotten.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "Forget failed: " + err.message;
+  }
+};
+
+window.deleteRule = async (rid) => {
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson(`/api/memory/rules/${encodeURIComponent(rid)}?workspace_id=${encodeURIComponent(ws)}`, "DELETE");
+    el("memStatusNote").textContent = out.reply_text || "Rule removed.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "Remove rule failed: " + err.message;
+  }
+};
+
+el("memoryBtn").onclick = () => {
+  el("memoryModal").classList.add("open");
+  loadMemoryPanel();
+};
+el("closeMemoryBtn").onclick = () => el("memoryModal").classList.remove("open");
+el("memoryModal").addEventListener("click", (e) => {
+  if (e.target === el("memoryModal")) el("memoryModal").classList.remove("open");
+});
+el("memRefreshBtn").onclick = loadMemoryPanel;
+el("memWorkspace").onchange = loadMemoryPanel;
+["chkMemEnabled", "chkCapEnabled", "chkRetEnabled", "chkPersonalScope"].forEach((id) => {
+  el(id).onchange = saveMemSettings;
+});
+el("memNoSaveBtn").onclick = async () => {
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson("/api/memory/no-save", "POST", { workspace_id: ws });
+    el("memStatusNote").textContent = out.reply_text || "Session marked no-save.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "No-save failed: " + err.message;
+  }
+};
+el("memForgetAllBtn").onclick = async () => {
+  if (!confirm("Forget ALL memories in this workspace?")) return;
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson("/api/memory/forget", "POST", { workspace_id: ws, scope_kind: "full_scope", explicit_broad_confirm: true });
+    el("memStatusNote").textContent = out.reply_text || "Workspace cleared.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "Forget workspace failed: " + err.message;
+  }
+};
+el("memAddRuleBtn").onclick = async () => {
+  const txt = (el("memRuleInput").value || "").trim();
+  if (!txt) return;
+  const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";
+  try {
+    const out = await apiJson("/api/memory/rules", "POST", { workspace_id: ws, rule_scope: "topic", target_selector_text: txt });
+    el("memRuleInput").value = "";
+    el("memStatusNote").textContent = out.reply_text || "Rule added.";
+    loadMemoryPanel();
+  } catch (err) {
+    el("memStatusNote").textContent = "Add rule failed: " + err.message;
+  }
+};
+el("tempChatBtn").onclick = async () => {
+  const cur = !!(state.snapshot && state.snapshot.memory_status && state.snapshot.memory_status.temporary_session);
+  try {
+    const out = await apiJson("/api/memory/no-save", "POST", { temporary_session: !cur });
+    state.snapshot = out.snapshot;
+    renderHeader();
+  } catch (err) {
+    alert("Failed toggling temporary chat: " + err.message);
+  }
+};
 
 el("historyBtn").onclick = openHistory;
 el("closeHistoryBtn").onclick = () => el("historyModal").classList.remove("open");

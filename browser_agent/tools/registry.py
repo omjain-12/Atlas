@@ -172,12 +172,28 @@ class BrowserToolRegistry:
                     risk_level=definition.risk_level,
                 )
             parameters = definition.parameter_model.model_validate(tool_call.arguments)
+            page_url = str(getattr(self.session.get_active_page(), "url", "") or "")
+            if definition.mutating and getattr(self.runtime, "memory_grant_recheck", None) is not None:
+                try:
+                    self.runtime.revalidate_memory_grant(
+                        operation=tool_call.tool_name,
+                        target_url=page_url,
+                    )
+                except Exception as exc:
+                    return self._error(
+                        ErrorType.POLICY_DENIAL,
+                        f"Memory grant denied or invalidated before tool execution: {exc}",
+                        duration_ms=(time.monotonic() - started) * 1000.0,
+                        mutating=definition.mutating,
+                        ends_batch=definition.ends_batch,
+                        interaction_method=definition.interaction_method,
+                        risk_level=definition.risk_level,
+                    )
             if (
                 definition.mutating
                 and tool_call.tool_name not in {"navigate", "go_back", "go_forward", "reload", "switch_tab", "scroll", "scroll_to_text", "scroll_to_element"}
                 and flag_enabled("ATLAS_RECONCILE_WRITES_ENABLED", True)
             ):
-                page_url = str(getattr(self.session.get_active_page(), "url", "") or "")
                 halted = getattr(self.runtime, "halted_objects", set()) or set()
                 ledger = getattr(self.runtime, "action_ledger", None)
                 blocked = ledger.is_object_blocked(object_key=page_url) if ledger else None

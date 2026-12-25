@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from capabilities.cancellation import RunCancelledError, bind_cancel_event
+from memory.retention import bind_retention_context, build_retention_context, should_suppress_trace_persistence
 
 from .agent_state import (
     AgentState,
@@ -11,10 +12,11 @@ from .agent_state import (
     Artifact,
     HumanDecision,
     HumanDecisionAction,
+    HumanInterventionKind,
+    HumanInterventionRequest,
     MainTaskResult,
     MessageIntent,
     OutcomeEvaluation,
-    TaskState,
     TaskStepStatus,
     UserMessage,
 )
@@ -22,6 +24,7 @@ from .execution import HumanHandler, MainExecutionController
 from .planner import MainPlanner
 from .task_interpreter import TaskInterpreter
 from .tracer import ensure_session_run_dir, record_event, trace_session
+from .worker_adapter import WorkerAdapter
 
 
 class MainAgent:
@@ -32,12 +35,48 @@ class MainAgent:
         browser_agent=None,
         desktop_agent=None,
         human_handler: Optional[HumanHandler] = None,
+        *,
+        memory_service: Any = None,
+        principal: Any = None,
+        diagnostic_mode: str = "minimized",
     ):
         self._browser_agent = browser_agent
         self._desktop_agent = desktop_agent
         self._human_handler = human_handler
-        self._state = AgentState()
+        self._memory_service = memory_service
+        if principal is None and memory_service is not None:
+            from memory.models import PrincipalScope
+
+            principal = PrincipalScope(
+                owner_id=memory_service.default_owner_id,
+                workspace_id=memory_service.default_workspace_id,
+            )
+        self._principal = principal
+        self._diagnostic_mode = diagnostic_mode
+        self._state = AgentState(
+            memory_service=memory_service,
+            memory_principal=principal,
+        )
         self._cancel_event = threading.Event()
+
+    def set_memory_principal(self, principal: Any) -> None:
+        self._principal = principal
+        self._state.memory_principal = principal
+        if principal is not None and getattr(principal, "temporary_session", False):
+            self._state.temporary_session = True
+            self._state.retention_mode = "temporary"
+
+    def set_memory_context(self, memory_service: Any, principal: Any = None) -> None:
+        """Bind or refresh both MemoryService and PrincipalScope for this agent."""
+        self._memory_service = memory_service
+        self._state.memory_service = memory_service
+        if principal is None and memory_service is not None:
+            principal = memory_service.default_principal()
+        if principal is not None:
+            self.set_memory_principal(principal)
+        else:
+            self._principal = None
+            self._state.memory_principal = None
 
     def cancel(self) -> None:
         """Signal cooperative cancellation to the active run and its workers."""
@@ -51,99 +90,346 @@ class MainAgent:
         with bind_cancel_event(self._cancel_event):
             return self._run_with_cancel(user_message)
 
+    def _resolve_retention_for_turn(self, user_message: str = "") -> Any:
+        if self._memory_service is None or self._principal is None:
+            if self._state.temporary_session:
+                return build_retention_context(
+                    retention_mode="temporary",
+                    diagnostic_mode="off",
+                    conversation_id=self._state.session_id,
+                    temporary_session=True,
+                )
+            return None
+        from memory.models import PrincipalScope
+
+        eff_principal = self._principal
+        if self._state.temporary_session and not getattr(self._principal, "temporary_session", False):
+            eff_principal = self._principal.model_copy(update={"temporary_session": True})
+        ctx = self._memory_service.resolve_ingress_retention(
+            eff_principal,
+            conversation_id=self._state.session_id,
+            user_message=user_message,
+            diagnostic_mode=self._diagnostic_mode,
+        )
+        if ctx.temporary_session:
+            self._state.temporary_session = True
+            self._state.retention_mode = "temporary"
+        elif ctx.retention_mode == "no_save":
+            self._state.retention_mode = "no_save"
+        else:
+            self._state.retention_mode = ctx.retention_mode
+        self._state.retention_context = ctx
+        return ctx
+
     def _run_with_cancel(self, user_message: str) -> MainTaskResult:
-        message = UserMessage(content=user_message)
-        self._state.chat_history.append(message)
+        retention_ctx = self._resolve_retention_for_turn(user_message)
+        with bind_retention_context(retention_ctx):
+            message = UserMessage(content=user_message)
+            self._state.chat_history.append(message)
 
-        run_dir = ensure_session_run_dir(self._state.session_id)
-        self._state.run_dir = str(run_dir)
+            suppress_disk = should_suppress_trace_persistence(retention_ctx)
+            run_dir = None if suppress_disk else ensure_session_run_dir(self._state.session_id)
+            self._state.run_dir = str(run_dir) if run_dir is not None else ""
 
-        with trace_session(self._state.session_id, run_dir=run_dir) as recorder:
-            if recorder.path is not None:
-                self._state.trace_path = str(recorder.path)
-            record_event("SESSION", "message_received", content=user_message)
+            with trace_session(self._state.session_id, run_dir=run_dir) as recorder:
+                if recorder.path is not None and not suppress_disk:
+                    self._state.trace_path = str(recorder.path)
+                else:
+                    self._state.trace_path = None
+                record_event("SESSION", "message_received", content=user_message)
 
-            if (
-                self._state.status == AgentStatus.WAITING_FOR_HUMAN
-                and self._state.pending_human_request is not None
-            ):
-                intent, decision = TaskInterpreter.interpret_human_reply(
-                    self._state, self._state.pending_human_request, user_message
-                )
-                message.intent = intent
-                record_event("SESSION", "intent_classified", intent=intent)
+                turn_receipts: list[dict] = []
+                control_proposal = None
+                if self._memory_service is not None and self._principal is not None:
+                    from memory.models import CaptureRequest, ChatMessageContext
 
-                if intent == MessageIntent.PROGRESS_QUERY:
-                    return self._build_progress_result()
-                if intent == MessageIntent.NEW_TASK:
-                    self._start_new_task(user_message)
-                elif decision is not None:
-                    MainExecutionController.apply_human_decision(self._state, decision)
-            else:
-                intent = TaskInterpreter.interpret(self._state, user_message)
-                message.intent = intent
-                record_event("SESSION", "intent_classified", intent=intent)
-
-                if intent == MessageIntent.PROGRESS_QUERY:
-                    return self._build_progress_result()
-                if intent == MessageIntent.CANCEL:
-                    self._state.status = AgentStatus.CANCELLED
-                    result = self._build_result()
-                    recorder.write_result(result)
-                    return result
-                if intent == MessageIntent.NEW_TASK:
-                    self._start_new_task(user_message)
-                elif intent == MessageIntent.MODIFICATION:
-                    self._reset_turn_budget()
-                    if self._state.plan:
-                        new_plan = MainPlanner.replan(self._state, f"User modified task: {user_message}")
-                        self._state.plan = new_plan if new_plan is not None else []
-                    self._state.status = AgentStatus.PLANNING
-                elif intent == MessageIntent.CONTINUATION:
-                    if self._state.status in {
-                        AgentStatus.COMPLETED,
-                        AgentStatus.FAILED,
-                        AgentStatus.CANCELLED,
-                    }:
-                        if user_message.strip() and user_message.strip() not in self._state.task.requirements:
-                            self._state.task.requirements.append(f"Follow-up: {user_message.strip()}")
-                        self._reset_turn_budget()
-                        self._state.plan = MainPlanner.plan_continuation(self._state, user_message)
-                        self._state.status = AgentStatus.DELEGATING if self._state.plan else AgentStatus.PLANNING
-                    elif self._state.status == AgentStatus.WAITING_FOR_HUMAN:
-                        self._state.status = AgentStatus.DELEGATING
-
-            if self._state.status not in {
-                AgentStatus.CANCELLED,
-                AgentStatus.COMPLETED,
-                AgentStatus.FAILED,
-            }:
-                record_event(
-                    "SESSION",
-                    "task_started",
-                    objective=self._state.task.objective,
-                    requirements=self._state.task.requirements,
-                    constraints=self._state.task.constraints,
-                    status=self._state.status,
-                )
-                try:
-                    MainExecutionController.run(
-                        self._state,
-                        browser_agent=self._browser_agent,
-                        desktop_agent=self._desktop_agent,
-                        human_handler=self._human_handler,
+                    recent_turns = [
+                        ChatMessageContext(role="user", content=m.content)
+                        for m in self._state.chat_history[-6:-1]
+                    ]
+                    ctrl_receipt, control_proposal = self._memory_service.interpret_turn_controls(
+                        self._principal,
+                        conversation_id=self._state.session_id,
+                        message_pos=len(self._state.chat_history),
+                        user_message=user_message,
+                        recent_turns=recent_turns,
                     )
-                except RunCancelledError:
-                    self._state.status = AgentStatus.CANCELLED
-                    for step in self._state.plan:
-                        if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
-                            step.status = TaskStepStatus.CANCELLED
-                            step.result_summary = step.result_summary or "Cancelled by user."
+                    if ctrl_receipt is not None:
+                        receipt_dump = ctrl_receipt.model_dump(mode="json")
+                        turn_receipts.append(receipt_dump)
+                        self._state.memory_receipts.append(receipt_dump)
+                        if ctrl_receipt.invalidate_dependent_steps or ctrl_receipt.control_kind in {
+                            "forget",
+                            "edit",
+                            "no_save",
+                            "temporary_session",
+                        }:
+                            self._memory_service.revoke_grants(
+                                owner_id=self._principal.owner_id,
+                                workspace_id=self._principal.workspace_id,
+                                task_id=self._state.session_id,
+                            )
+                            self._state.ephemeral_step_contexts.clear()
+                            self._state.ephemeral_memory_bundle = None
+                            self._state.compressed_summary_tainted = True
+                            self._state.plan_generation += 1
+                        if ctrl_receipt.temporary_session:
+                            self._state.temporary_session = True
+                            self._state.retention_mode = "temporary"
+                            retention_ctx = self._resolve_retention_for_turn(user_message)
+                        elif ctrl_receipt.no_save_active and self._state.retention_mode == "normal":
+                            self._state.retention_mode = "no_save"
 
-            result = self._build_result()
-            record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
-            recorder.write_result(result)
-            return result
+                        if ctrl_receipt.status == "clarification_required":
+                            pending_ctx: dict[str, Any] = {"control_kind": ctrl_receipt.control_kind}
+                            if ctrl_receipt.control_kind == "forget" and control_proposal and control_proposal.forget_requests:
+                                pending_ctx["forget_selector"] = control_proposal.forget_requests[0].model_dump(mode="json")
+                            self._state.pending_human_request = HumanInterventionRequest(
+                                step_id="memory_control",
+                                kind=HumanInterventionKind.INPUT_REQUIRED,
+                                reason="Memory control clarification required.",
+                                prompt=ctrl_receipt.reply_text,
+                                context=pending_ctx,
+                                options=["Confirm", "Cancel"],
+                            )
+                            self._state.human_intervention_reason = ctrl_receipt.reply_text
+                            self._state.status = AgentStatus.WAITING_FOR_HUMAN
+                            self._state.final_answer = ctrl_receipt.reply_text
+                            result = self._build_result()
+                            recorder.write_result(result)
+                            return result
+
+                        is_pure_control = (
+                            control_proposal is None or not control_proposal.has_task_component
+                        )
+                        if is_pure_control:
+                            if self._state.status not in {AgentStatus.WAITING_FOR_HUMAN}:
+                                self._state.status = AgentStatus.COMPLETED
+                                self._state.final_answer = ctrl_receipt.reply_text
+                                result = self._build_result()
+                                recorder.write_result(result)
+                                return result
+                            # If a control-only message arrived while paused, update answer cleanly.
+                            self._state.final_answer = ctrl_receipt.reply_text
+                            return self._build_result()
+
+                    # Capture explicit/automatic assertions when enabled and not suppressed.
+                    settings = self._memory_service.get_settings(self._principal)
+                    if (
+                        settings.memory_enabled
+                        and not self._state.temporary_session
+                        and self._state.retention_mode not in {"no_save", "temporary"}
+                        and (control_proposal is not None or settings.capture_enabled)
+                    ):
+                        cap_receipt = self._memory_service.capture(
+                            CaptureRequest(
+                                principal=self._principal,
+                                conversation_id=self._state.session_id,
+                                message_pos=len(self._state.chat_history),
+                                source_text=user_message,
+                                retention_mode=self._state.retention_mode,  # type: ignore[arg-type]
+                                recent_turns=recent_turns,
+                                precomputed_proposal=control_proposal,
+                            )
+                        )
+                        cap_dump = cap_receipt.model_dump(mode="json")
+                        turn_receipts.append(cap_dump)
+                        self._state.memory_receipts.append(cap_dump)
+
+                        has_memory_payload = bool(
+                            control_proposal is not None
+                            and (
+                                control_proposal.proposed_assertions
+                                or control_proposal.proposed_notes
+                                or control_proposal.proposed_entities
+                            )
+                        )
+                        if control_proposal is not None and (
+                            "\nAttached files:\n" in user_message
+                            or WorkerAdapter.has_explicit_memory_save_intent(user_message)
+                        ):
+                            control_proposal.has_task_component = True
+                        if (
+                            control_proposal is not None
+                            and not control_proposal.has_task_component
+                            and has_memory_payload
+                            and self._state.status != AgentStatus.WAITING_FOR_HUMAN
+                        ):
+                            changed_ids = set(cap_receipt.saved_ids) | set(cap_receipt.updated_ids) | set(cap_receipt.corroborated_ids)
+                            if changed_ids:
+                                from memory.models import InspectRequest
+
+                                page = self._memory_service.inspect(InspectRequest(principal=self._principal, limit=50))
+                                saved_labels = [
+                                    f"{it.display_value} ({it.predicate or it.kind})"
+                                    for it in page.items
+                                    if it.memory_id in changed_ids
+                                ]
+                                summary_items = ", ".join(saved_labels) if saved_labels else f"{len(changed_ids)} item(s)"
+                                reply = f"Remembered in personal memory: {summary_items}."
+                                if cap_receipt.rejected_codes:
+                                    reply += f" (Skipped: {', '.join(cap_receipt.rejected_codes)}.)"
+                            elif cap_receipt.clarifications:
+                                reply = " ".join(cap_receipt.clarifications)
+                            elif cap_receipt.rejected_codes or cap_receipt.status in {"rejected", "unavailable"}:
+                                reasons = ", ".join(cap_receipt.rejected_codes) or cap_receipt.status
+                                reply = f"I could not save those details to memory ({reasons})."
+                            else:
+                                reply = "Noted — no new personal memory changes were needed."
+                            if not self._state.task.objective:
+                                self._state.task.objective = user_message
+                            self._state.status = AgentStatus.COMPLETED
+                            self._state.final_answer = reply
+                            result = self._build_result()
+                            record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
+                            recorder.write_result(result)
+                            return result
+
+                if (
+                    self._state.status == AgentStatus.WAITING_FOR_HUMAN
+                    and self._state.pending_human_request is not None
+                ):
+                    if (
+                        self._state.pending_human_request.step_id == "memory_control"
+                        and self._memory_service is not None
+                        and self._principal is not None
+                    ):
+                        low_reply = user_message.strip().lower()
+                        pending_ctx = self._state.pending_human_request.context or {}
+                        if any(tok in low_reply for tok in ("yes", "confirm", "approve", "do it", "go ahead", "proceed")):
+                            from memory.models import ControlRequest, ProposedForget
+
+                            raw_fs = pending_ctx.get("forget_selector")
+                            fs = ProposedForget.model_validate(raw_fs) if isinstance(raw_fs, dict) else ProposedForget(scope_kind="full_scope")
+                            fs.explicit_broad_confirm = True
+                            confirmed_rcpt = self._memory_service.process_controls(
+                                ControlRequest(
+                                    principal=self._principal,
+                                    conversation_id=self._state.session_id,
+                                    message_pos=len(self._state.chat_history),
+                                    control_kind="forget",
+                                    user_text=user_message,
+                                    forget_selector=fs,
+                                )
+                            )
+                            self._state.memory_receipts.append(confirmed_rcpt.model_dump(mode="json"))
+                            self._state.pending_human_request = None
+                            self._state.human_intervention_reason = None
+                            self._state.ephemeral_memory_bundle = None
+                            self._state.ephemeral_step_contexts.clear()
+                            self._state.compressed_summary_tainted = True
+                            self._state.status = AgentStatus.COMPLETED
+                            self._state.final_answer = confirmed_rcpt.reply_text
+                            result = self._build_result()
+                            recorder.write_result(result)
+                            return result
+                        if any(tok in low_reply for tok in ("no", "cancel", "deny", "stop", "abort")):
+                            self._state.pending_human_request = None
+                            self._state.human_intervention_reason = None
+                            self._state.status = AgentStatus.CANCELLED
+                            self._state.final_answer = "Cancelled memory deletion."
+                            result = self._build_result()
+                            recorder.write_result(result)
+                            return result
+
+                    intent, decision = TaskInterpreter.interpret_human_reply(
+                        self._state, self._state.pending_human_request, user_message
+                    )
+                    message.intent = intent
+                    record_event("SESSION", "intent_classified", intent=intent)
+
+                    if intent == MessageIntent.PROGRESS_QUERY:
+                        return self._build_progress_result()
+                    if intent == MessageIntent.NEW_TASK:
+                        self._start_new_task(user_message)
+                        for r in turn_receipts:
+                            if r not in self._state.memory_receipts:
+                                self._state.memory_receipts.append(r)
+                    elif decision is not None:
+                        WorkerAdapter.refresh_memory_bundle(self._state, user_message)
+                        MainExecutionController.apply_human_decision(self._state, decision)
+                else:
+                    intent = TaskInterpreter.interpret(self._state, user_message)
+                    message.intent = intent
+                    record_event("SESSION", "intent_classified", intent=intent)
+
+                    if intent == MessageIntent.PROGRESS_QUERY:
+                        return self._build_progress_result()
+                    if intent == MessageIntent.CANCEL:
+                        self._state.status = AgentStatus.CANCELLED
+                        result = self._build_result()
+                        recorder.write_result(result)
+                        return result
+                    if intent == MessageIntent.NEW_TASK:
+                        self._start_new_task(user_message)
+                        for r in turn_receipts:
+                            if r not in self._state.memory_receipts:
+                                self._state.memory_receipts.append(r)
+                        WorkerAdapter.refresh_memory_bundle(
+                            self._state,
+                            user_message,
+                            target_predicates=list(getattr(control_proposal, "target_predicates", []) or []),
+                            explicit_entity_refs=list(getattr(control_proposal, "target_entity_names", []) or []),
+                        )
+                    elif intent == MessageIntent.MODIFICATION:
+                        WorkerAdapter.refresh_memory_bundle(
+                            self._state,
+                            user_message,
+                            target_predicates=list(getattr(control_proposal, "target_predicates", []) or []),
+                            explicit_entity_refs=list(getattr(control_proposal, "target_entity_names", []) or []),
+                        )
+                        self._reset_turn_budget()
+                        if self._state.plan:
+                            new_plan = MainPlanner.replan(self._state, f"User modified task: {user_message}")
+                            self._state.plan = new_plan if new_plan is not None else []
+                        self._state.status = (
+                            AgentStatus.WAITING_FOR_HUMAN
+                            if self._state.pending_human_request is not None
+                            else AgentStatus.PLANNING
+                        )
+                    elif intent == MessageIntent.CONTINUATION:
+                        WorkerAdapter.refresh_memory_bundle(self._state, user_message)
+                        if self._state.status in {
+                            AgentStatus.COMPLETED,
+                            AgentStatus.FAILED,
+                            AgentStatus.CANCELLED,
+                            AgentStatus.WAITING_FOR_HUMAN,
+                        }:
+                            self._activate_continuation(user_message)
+
+                if self._state.status not in {
+                    AgentStatus.CANCELLED,
+                    AgentStatus.COMPLETED,
+                    AgentStatus.FAILED,
+                }:
+                    if self._state.ephemeral_memory_bundle is None:
+                        WorkerAdapter.refresh_memory_bundle(self._state, self._state.task.objective)
+                    record_event(
+                        "SESSION",
+                        "task_started",
+                        objective=self._state.task.objective,
+                        requirements=self._state.task.requirements,
+                        constraints=self._state.task.constraints,
+                        status=self._state.status,
+                    )
+                    try:
+                        MainExecutionController.run(
+                            self._state,
+                            browser_agent=self._browser_agent,
+                            desktop_agent=self._desktop_agent,
+                            human_handler=self._human_handler,
+                        )
+                    except RunCancelledError:
+                        self._state.status = AgentStatus.CANCELLED
+                        for step in self._state.plan:
+                            if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
+                                step.status = TaskStepStatus.CANCELLED
+                                step.result_summary = step.result_summary or "Cancelled by user."
+
+                result = self._build_result()
+                record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
+                recorder.write_result(result)
+                return result
 
     def respond_to_human(self, decision: Union[HumanDecision, str, bool]) -> MainTaskResult:
         with bind_cancel_event(self._cancel_event):
@@ -164,31 +450,35 @@ class MainAgent:
         self._state.chat_history.append(
             UserMessage(content=decision.message or decision.action.value, intent=MessageIntent.HUMAN_RESPONSE)
         )
-        run_dir = ensure_session_run_dir(self._state.session_id)
-        self._state.run_dir = str(run_dir)
+        retention_ctx = self._resolve_retention_for_turn("")
+        with bind_retention_context(retention_ctx):
+            suppress_disk = should_suppress_trace_persistence(retention_ctx)
+            run_dir = None if suppress_disk else ensure_session_run_dir(self._state.session_id)
+            self._state.run_dir = str(run_dir) if run_dir is not None else ""
 
-        with trace_session(self._state.session_id, run_dir=run_dir) as recorder:
-            if recorder.path is not None:
-                self._state.trace_path = str(recorder.path)
-            MainExecutionController.apply_human_decision(self._state, decision)
-            if self._state.status not in {AgentStatus.CANCELLED, AgentStatus.COMPLETED, AgentStatus.FAILED}:
-                try:
-                    MainExecutionController.run(
-                        self._state,
-                        browser_agent=self._browser_agent,
-                        desktop_agent=self._desktop_agent,
-                        human_handler=self._human_handler,
-                    )
-                except RunCancelledError:
-                    self._state.status = AgentStatus.CANCELLED
-                    for step in self._state.plan:
-                        if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
-                            step.status = TaskStepStatus.CANCELLED
-                            step.result_summary = step.result_summary or "Cancelled by user."
-            result = self._build_result()
-            record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
-            recorder.write_result(result)
-            return result
+            with trace_session(self._state.session_id, run_dir=run_dir) as recorder:
+                if recorder.path is not None and not suppress_disk:
+                    self._state.trace_path = str(recorder.path)
+                WorkerAdapter.refresh_memory_bundle(self._state)
+                MainExecutionController.apply_human_decision(self._state, decision)
+                if self._state.status not in {AgentStatus.CANCELLED, AgentStatus.COMPLETED, AgentStatus.FAILED}:
+                    try:
+                        MainExecutionController.run(
+                            self._state,
+                            browser_agent=self._browser_agent,
+                            desktop_agent=self._desktop_agent,
+                            human_handler=self._human_handler,
+                        )
+                    except RunCancelledError:
+                        self._state.status = AgentStatus.CANCELLED
+                        for step in self._state.plan:
+                            if step.status in {TaskStepStatus.PENDING, TaskStepStatus.RUNNING}:
+                                step.status = TaskStepStatus.CANCELLED
+                                step.result_summary = step.result_summary or "Cancelled by user."
+                result = self._build_result()
+                record_event("RESULT", "task_finished", status=result.status, summary=result.summary, result=result)
+                recorder.write_result(result)
+                return result
 
     def get_state(self) -> AgentState:
         return self._state
@@ -201,19 +491,23 @@ class MainAgent:
         self._state.replan_count = 0
         self._state.errors = []
 
-    def _start_new_task(self, objective: str) -> None:
-        session_id = self._state.session_id
-        chat_history = self._state.chat_history
-        run_dir = self._state.run_dir
-        trace_path = self._state.trace_path
+    def _activate_continuation(self, user_message: str) -> None:
+        text = user_message.strip()
+        if text and text not in self._state.task.requirements:
+            self._state.task.requirements.append(f"Follow-up: {text}")
+        self._reset_turn_budget()
+        self._state.plan = MainPlanner.plan_continuation(self._state, user_message)
+        if self._state.pending_human_request is not None:
+            self._state.status = AgentStatus.WAITING_FOR_HUMAN
+        elif self._state.plan and any(s.status == TaskStepStatus.PENDING for s in self._state.plan):
+            self._state.status = AgentStatus.PLANNING
+        else:
+            if not self._state.errors:
+                self._state.errors.append("Continuation plan produced no executable steps.")
+            self._state.status = AgentStatus.FAILED
 
-        self._state = AgentState(
-            session_id=session_id,
-            chat_history=chat_history,
-            run_dir=run_dir,
-            trace_path=trace_path,
-        )
-        self._state.task = TaskState(objective=objective)
+    def _start_new_task(self, objective: str) -> None:
+        self._state.reset_for_new_task(objective)
 
     def _build_result(self) -> MainTaskResult:
         steps_completed = sum(1 for s in self._state.plan if s.status == TaskStepStatus.COMPLETED)
@@ -261,6 +555,7 @@ class MainAgent:
             steps_completed=steps_completed,
             steps_failed=steps_failed,
             steps_total=len(self._state.plan),
+            memory_receipts=list(self._state.memory_receipts),
         )
 
     def _build_progress_result(self) -> MainTaskResult:

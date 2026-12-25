@@ -256,9 +256,26 @@ class ToolRuntime:
         self.observed_urls: set[str] = set()
         self.execution_contract: Dict[str, Any] = {}
         self.halted_objects: set[str] = set()
+        self.memory_grant_id: Optional[str] = None
+        self.memory_grant_recheck: Optional[Any] = None
+        self.ephemeral_memory_context: Optional[Dict[str, Any]] = None
         if context:
             self.configure_inputs(context)
             if isinstance(context, dict):
+                if context.get("memory_grant_id"):
+                    self.memory_grant_id = str(context["memory_grant_id"])
+                if callable(context.get("memory_grant_recheck")):
+                    self.memory_grant_recheck = context["memory_grant_recheck"]
+                if isinstance(context.get("ephemeral_step_context"), dict):
+                    self.ephemeral_memory_context = dict(context["ephemeral_step_context"])
+                    raw_grants = self.ephemeral_memory_context.get("text_grants") or {}
+                    if isinstance(raw_grants, dict):
+                        for src_id, text_val in raw_grants.items():
+                            self.text_grants[str(src_id)] = {
+                                "text": str(text_val),
+                                "artifact_id": str(src_id),
+                                "ephemeral_memory": True,
+                            }
                 if isinstance(context.get("execution_contract"), dict):
                     self.execution_contract = dict(context["execution_contract"])
                 raw_recons = context.get("pending_reconciliations")
@@ -301,37 +318,46 @@ class ToolRuntime:
             self.artifacts.append(text)
 
     def trace_observation(self, observation) -> None:
+        try:
+            from memory.retention import scrub_diagnostic_payload, should_suppress_trace_persistence
+
+            if should_suppress_trace_persistence():
+                return
+        except Exception:
+            scrub_diagnostic_payload = lambda x, **kw: x
         path = self.directory / "observations.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        snapshot = {
-            "observation_id": observation.observation_id,
-            "timestamp": observation.timestamp.isoformat(),
-            "url": observation.url,
-            "title": observation.title,
-            "page_identity": observation.page_identity,
-            "active_tab_id": observation.active_tab_id,
-            "page_fingerprint": observation.page_fingerprint,
-            "page_capability": observation.page_capability.value,
-            "capability_confidence": observation.capability_confidence,
-            "capability_signals": observation.capability_signals,
-            "observation_confidence": observation.observation_confidence,
-            "total_interactive_elements": observation.total_interactive_elements,
-            "included_interactive_elements": observation.included_interactive_elements,
-            "observation_truncated": observation.observation_truncated,
-            "frames_count": len(observation.frames),
-            "editor_signals": observation.editor_signals.model_dump(mode="json"),
-            "focused_element": (
-                observation.focused_element.model_dump(mode="json")
-                if observation.focused_element
-                else None
-            ),
-            "browser_errors": observation.browser_errors[-5:],
-            "screenshot_id": (
-                observation.screenshot_ref.screenshot_id
-                if observation.screenshot_ref
-                else None
-            ),
-        }
+        snapshot = scrub_diagnostic_payload(
+            {
+                "observation_id": observation.observation_id,
+                "timestamp": observation.timestamp.isoformat(),
+                "url": observation.url,
+                "title": observation.title,
+                "page_identity": observation.page_identity,
+                "active_tab_id": observation.active_tab_id,
+                "page_fingerprint": observation.page_fingerprint,
+                "page_capability": observation.page_capability.value,
+                "capability_confidence": observation.capability_confidence,
+                "capability_signals": observation.capability_signals,
+                "observation_confidence": observation.observation_confidence,
+                "total_interactive_elements": observation.total_interactive_elements,
+                "included_interactive_elements": observation.included_interactive_elements,
+                "observation_truncated": observation.observation_truncated,
+                "frames_count": len(observation.frames),
+                "editor_signals": observation.editor_signals.model_dump(mode="json"),
+                "focused_element": (
+                    observation.focused_element.model_dump(mode="json")
+                    if observation.focused_element
+                    else None
+                ),
+                "browser_errors": observation.browser_errors[-5:],
+                "screenshot_id": (
+                    observation.screenshot_ref.screenshot_id
+                    if observation.screenshot_ref
+                    else None
+                ),
+            }
+        )
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(snapshot, ensure_ascii=False) + "\n")
         self._register_artifact(path)
@@ -345,39 +371,56 @@ class ToolRuntime:
         duration_ms: float = 0.0,
         evidence_ids: Optional[list[str]] = None,
     ) -> None:
+        try:
+            from memory.retention import scrub_diagnostic_payload, should_suppress_trace_persistence
+
+            if should_suppress_trace_persistence():
+                return
+        except Exception:
+            scrub_diagnostic_payload = lambda x, **kw: x
         path = self.directory / "actions.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         obs = self.observation
-        entry = {
-            "timestamp": time.time(),
-            "step": step_number,
-            "milestone_id": milestone_id,
-            "tool_name": tool_call.tool_name,
-            "arguments": tool_call.arguments,
-            "tab_id": obs.active_tab_id if obs else None,
-            "url": obs.url if obs else "",
-            "page_fingerprint": obs.page_fingerprint if obs else "",
-            "observation_id": obs.observation_id if obs else None,
-            "interaction_method": (
-                result.interaction_method.value if result.interaction_method else None
-            ),
-            "verification_level": (
-                result.verification_level.value if result.verification_level else None
-            ),
-            "evidence_ids": evidence_ids or [],
-            "duration_ms": round(duration_ms, 2),
-            "ends_batch": bool(result.metadata.get("ends_batch", False)),
-            "call": tool_call.model_dump(mode="json"),
-            "result": result.model_dump(mode="json"),
-        }
+        entry = scrub_diagnostic_payload(
+            {
+                "timestamp": time.time(),
+                "step": step_number,
+                "milestone_id": milestone_id,
+                "tool_name": tool_call.tool_name,
+                "arguments": tool_call.arguments,
+                "tab_id": obs.active_tab_id if obs else None,
+                "url": obs.url if obs else "",
+                "page_fingerprint": obs.page_fingerprint if obs else "",
+                "observation_id": obs.observation_id if obs else None,
+                "interaction_method": (
+                    result.interaction_method.value if result.interaction_method else None
+                ),
+                "verification_level": (
+                    result.verification_level.value if result.verification_level else None
+                ),
+                "evidence_ids": evidence_ids or [],
+                "duration_ms": round(duration_ms, 2),
+                "ends_batch": bool(result.metadata.get("ends_batch", False)),
+                "call": tool_call.model_dump(mode="json"),
+                "result": result.model_dump(mode="json"),
+            }
+        )
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
         self._register_artifact(path)
 
     def write_result(self, task_result) -> None:
+        try:
+            from memory.retention import scrub_diagnostic_payload, should_suppress_trace_persistence
+
+            if should_suppress_trace_persistence():
+                return
+        except Exception:
+            scrub_diagnostic_payload = lambda x, **kw: x
         path = self.directory / "result.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(task_result.model_dump_json(indent=2), encoding="utf-8")
+        payload = scrub_diagnostic_payload(task_result.model_dump(mode="json"))
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         self._register_artifact(path)
 
     def page_identity(self, page=None) -> str:
@@ -633,6 +676,17 @@ class ToolRuntime:
 
     def retain(self, data: Any) -> str:
         key = "content-" + uuid.uuid4().hex[:10]
+        try:
+            from memory.retention import get_retention_context, scrub_diagnostic_payload, should_suppress_trace_persistence
+
+            rctx = get_retention_context()
+            if should_suppress_trace_persistence(rctx):
+                self.evidence[key] = {"kind": "retained", "ephemeral": True}
+                return key
+            if rctx is not None and rctx.diagnostic_mode == "minimized":
+                data = scrub_diagnostic_payload(data, rctx)
+        except Exception:
+            pass
         self.retained_dir.mkdir(parents=True, exist_ok=True)
         path = self.retained_dir / f"{key}.json"
         path.write_text(
@@ -729,10 +783,31 @@ class ToolRuntime:
                 if isinstance(spec, dict):
                     self.upload_handles[str(handle_id)] = dict(spec)
 
+    def revalidate_memory_grant(
+        self,
+        *,
+        operation: str = "",
+        target_url: str = "",
+        target_account: Optional[str] = None,
+    ) -> Optional[Any]:
+        if callable(self.memory_grant_recheck):
+            return self.memory_grant_recheck(
+                operation=operation,
+                target_url=target_url,
+                target_account=target_account,
+            )
+        return None
+
     def resolve_text_grant(self, source_id: str) -> str:
         entry = self.text_grants.get(str(source_id or "").strip())
         if entry is None:
             raise ValueError(f"Unknown or unauthorized text source_id: {source_id}")
+        if entry.get("ephemeral_memory") or self.memory_grant_recheck is not None:
+            try:
+                page_url = str(getattr(self.session.get_active_page(), "url", "") or "")
+            except Exception:
+                page_url = ""
+            self.revalidate_memory_grant(operation="resolve_text_grant", target_url=page_url)
         return str(entry["text"])
 
     def resolve_upload_handle(
@@ -1010,9 +1085,18 @@ class ToolRuntime:
         is_jpeg = raw_bytes.startswith(b"\xff\xd8\xff")
         ext = "jpg" if is_jpeg else "png"
         mime = "image/jpeg" if is_jpeg else "image/png"
-        self.screenshots_dir.mkdir(parents=True, exist_ok=True)
-        path = self._safe_path(self.screenshots_dir, f"{shot_id}.{ext}")
-        path.write_bytes(raw_bytes)
+        try:
+            from memory.retention import should_suppress_screenshot_persistence
+
+            suppress_shot = should_suppress_screenshot_persistence()
+        except Exception:
+            suppress_shot = False
+        artifact_path_str = ""
+        if not suppress_shot:
+            self.screenshots_dir.mkdir(parents=True, exist_ok=True)
+            path = self._safe_path(self.screenshots_dir, f"{shot_id}.{ext}")
+            path.write_bytes(raw_bytes)
+            artifact_path_str = str(path)
 
         now = datetime.now(timezone.utc)
         page_id = self.page_identity(page)
@@ -1029,7 +1113,7 @@ class ToolRuntime:
             som_marks_count=som_count,
             captured_at=now,
             expires_at=now + timedelta(seconds=self.SCREENSHOT_TTL_SECONDS),
-            artifact_path=str(path),
+            artifact_path=artifact_path_str,
         )
         data_url = f"data:{mime};base64," + base64.b64encode(raw_bytes).decode()
         self.screenshots[shot_id] = {
@@ -1040,6 +1124,7 @@ class ToolRuntime:
             "dimensions": dimensions,
             "crop_region": None,
             "som_enabled": som_enabled,
+            "raw_bytes": raw_bytes,
             "data_url": data_url,
             "expires_monotonic": time.monotonic() + self.SCREENSHOT_TTL_SECONDS,
         }
@@ -1052,7 +1137,8 @@ class ToolRuntime:
             "width": int(dimensions["width"]),
             "height": int(dimensions["height"]),
         }
-        self._register_artifact(path)
+        if artifact_path_str:
+            self._register_artifact(Path(artifact_path_str))
         return shot_ref.model_dump(mode="json")
 
     def crop(
@@ -1086,13 +1172,15 @@ class ToolRuntime:
 
         crop_bytes: Optional[bytes] = None
         if parent_shot is not None:
-            parent_path = Path(parent_shot["ref"].artifact_path)
-            if parent_path.is_file():
+            raw_parent = parent_shot.get("raw_bytes")
+            parent_art = getattr(parent_shot["ref"], "artifact_path", "") or ""
+            parent_path = Path(parent_art) if parent_art else None
+            if raw_parent or (parent_path is not None and parent_path.is_file()):
                 try:
                     import io
                     from PIL import Image
 
-                    im = Image.open(parent_path)
+                    im = Image.open(io.BytesIO(raw_parent)) if raw_parent else Image.open(parent_path)
                     sx = im.width / max(float(vp_w), 1.0)
                     sy = im.height / max(float(vp_h), 1.0)
                     box = (
@@ -1126,9 +1214,18 @@ class ToolRuntime:
         is_jpeg = crop_bytes.startswith(b"\xff\xd8\xff")
         ext = "jpg" if is_jpeg else "png"
         mime = "image/jpeg" if is_jpeg else "image/png"
-        self.screenshots_dir.mkdir(parents=True, exist_ok=True)
-        path = self._safe_path(self.screenshots_dir, f"{shot_id}.{ext}")
-        path.write_bytes(crop_bytes)
+        try:
+            from memory.retention import should_suppress_screenshot_persistence
+
+            suppress_shot = should_suppress_screenshot_persistence()
+        except Exception:
+            suppress_shot = False
+        artifact_path_str = ""
+        if not suppress_shot:
+            self.screenshots_dir.mkdir(parents=True, exist_ok=True)
+            path = self._safe_path(self.screenshots_dir, f"{shot_id}.{ext}")
+            path.write_bytes(crop_bytes)
+            artifact_path_str = str(path)
 
         now = datetime.now(timezone.utc)
         page_id = self.page_identity(page)
@@ -1142,7 +1239,7 @@ class ToolRuntime:
             crop_region=crop_region,
             captured_at=now,
             expires_at=now + timedelta(seconds=self.SCREENSHOT_TTL_SECONDS),
-            artifact_path=str(path),
+            artifact_path=artifact_path_str,
         )
         data_url = f"data:{mime};base64," + base64.b64encode(crop_bytes).decode()
         self.screenshots[shot_id] = {
@@ -1153,6 +1250,7 @@ class ToolRuntime:
             "dimensions": current,
             "crop_region": crop_region,
             "som_enabled": False,
+            "raw_bytes": crop_bytes,
             "data_url": data_url,
             "expires_monotonic": time.monotonic() + self.SCREENSHOT_TTL_SECONDS,
         }

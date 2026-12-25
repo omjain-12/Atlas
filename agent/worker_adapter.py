@@ -10,9 +10,9 @@ from capabilities.action_ledger import ActionOutcomeLedger
 from capabilities.budget import compute_reserved_tail, remaining_seconds
 from capabilities.runtime_flags import flag_enabled
 
-from .agent_state import AgentState, AgentType, TaskStep, WorkerReport
-from .tracer import ensure_session_run_dir
-from .artifact_evidence import get_run_storage, paths_in_text
+from .agent_state import AgentState, AgentType, TaskStep, TaskStepStatus, WorkerReport
+from .tracer import ensure_session_run_dir, record_event
+from .artifact_evidence import extract_pdf_text, get_run_storage, paths_in_text
 from .data_contract import compact_browser_contract, persist_browser_contract
 from .run_storage import (
     MAX_INLINE_TEXT_BYTES,
@@ -38,6 +38,17 @@ def _enum_str(value: Any) -> Optional[str]:
     if hasattr(value, "value"):
         value = value.value
     return value if isinstance(value, str) else None
+
+
+def _origin_from_url(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    from urllib.parse import urlparse
+
+    parsed = urlparse(str(url).strip())
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
 def _is_plumbing_artifact(path_str: str) -> bool:
@@ -212,7 +223,162 @@ class WorkerAdapter:
         )
 
     @staticmethod
+    def refresh_memory_bundle(
+        state: AgentState,
+        query_text: Optional[str] = None,
+        *,
+        contact_intent: Optional[str] = None,
+        mode_hint: Optional[str] = None,
+        target_predicates: Optional[List[str]] = None,
+        explicit_entity_refs: Optional[List[str]] = None,
+    ) -> Optional[Any]:
+        """Refresh state's ephemeral memory bundle from MemoryService before planning or replanning."""
+        svc = getattr(state, "memory_service", None)
+        principal = getattr(state, "memory_principal", None)
+        if svc is None or principal is None:
+            return None
+        from memory.models import PrincipalScope, RetrievalRequest
+
+        eff_principal = principal
+        if state.temporary_session and not getattr(principal, "temporary_session", False):
+            eff_principal = principal.model_copy(update={"temporary_session": True})
+        topic = (query_text or state.task.objective or "").strip()
+        if contact_intent is None:
+            low = topic.lower()
+            if any(k in low for k in ("draft", "email", "mail", "message", "contact", "phone", "call", "boss", "send")):
+                contact_intent = "draft_handoff"
+            else:
+                contact_intent = "none"
+        bundle = svc.retrieve(
+            RetrievalRequest(
+                principal=eff_principal,
+                task_id=state.session_id,
+                purpose="planning",
+                topic_query=topic,
+                explicit_entity_refs=list(explicit_entity_refs or []),
+                target_predicates=list(target_predicates or []),
+                contact_access_intent=contact_intent,  # type: ignore[arg-type]
+                mode_hint=mode_hint,  # type: ignore[arg-type]
+            )
+        )
+        state.ephemeral_memory_bundle = bundle
+        state.memory_bundle_id = bundle.bundle_id
+        state.memory_generation = bundle.generation
+        state.memory_deletion_generation = bundle.deletion_generation
+        state.memory_dependencies = [f"{mid}:{rev}" for mid, rev in bundle.dependency_ids]
+        return bundle
+
+    @staticmethod
+    def prepare_step_memory_grant(step: TaskStep, state: AgentState) -> Optional[Any]:
+        """Issue and materialize a purpose-scoped non-persistent StepMemoryGrant when requested."""
+        svc = getattr(state, "memory_service", None)
+        principal = getattr(state, "memory_principal", None)
+        if (
+            svc is None
+            or principal is None
+            or not step.requested_memory_refs
+            or state.temporary_session
+            or state.retention_mode == "temporary"
+        ):
+            step.memory_grant_id = None
+            state.ephemeral_step_contexts.pop(step.id, None)
+            return None
+
+        from memory.models import ExecutionGrantScope, StepMemoryRequest
+
+        grant = svc.issue_grant(
+            StepMemoryRequest(
+                principal=principal,
+                task_id=state.session_id,
+                step_id=step.id,
+                plan_generation=state.plan_generation,
+                purpose=step.memory_purpose or "task_execution",
+                memory_refs=list(step.requested_memory_refs),
+                allowed_fields=list(step.allowed_memory_fields),
+                target_account=step.target_account,
+                target_origin=step.target_origin,
+            )
+        )
+        ephemeral = svc.resolve_grant(
+            grant.grant_id,
+            ExecutionGrantScope(
+                owner_id=principal.owner_id,
+                workspace_id=principal.workspace_id,
+                task_id=state.session_id,
+                step_id=step.id,
+                plan_generation=state.plan_generation,
+                current_account=step.target_account,
+                current_origin=step.target_origin,
+            ),
+        )
+        step.memory_grant_id = grant.grant_id
+        state.ephemeral_step_contexts[step.id] = ephemeral
+        if state.retention_context is not None and ephemeral.contact_values:
+            existing = list(getattr(state.retention_context, "ephemeral_sensitive_values", ()) or ())
+            for cv in ephemeral.contact_values:
+                val = str(cv.get("value") or "")
+                if val and len(val) >= 3 and val not in existing:
+                    existing.append(val)
+            state.retention_context.ephemeral_sensitive_values = tuple(existing)
+        return ephemeral
+
+    @staticmethod
+    def revalidate_step_memory_grant(
+        step: TaskStep,
+        state: AgentState,
+        *,
+        operation: str = "",
+        target_url: str = "",
+        target_origin: Optional[str] = None,
+        target_account: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Revalidate active step memory grant at dispatch or tool boundary."""
+        if not step.memory_grant_id:
+            return None
+        svc = getattr(state, "memory_service", None)
+        principal = getattr(state, "memory_principal", None)
+        if svc is None or principal is None:
+            raise ValueError("MemoryService unavailable for active memory grant verification.")
+        from memory.models import ExecutionGrantScope
+
+        origin = target_origin or _origin_from_url(target_url) or step.target_origin
+        return svc.resolve_grant(
+            step.memory_grant_id,
+            ExecutionGrantScope(
+                owner_id=principal.owner_id,
+                workspace_id=principal.workspace_id,
+                task_id=state.session_id,
+                step_id=step.id,
+                plan_generation=state.plan_generation,
+                current_account=target_account or step.target_account,
+                current_origin=origin,
+            ),
+        )
+
+    @staticmethod
+    def build_retrieved_memory_inputs_for_step(step: TaskStep, state: AgentState) -> str:
+        """Render attributed retrieved memory inputs strictly for authorized step synthesis."""
+        ephemeral = (state.ephemeral_step_contexts or {}).get(step.id)
+        if ephemeral is None:
+            return ""
+        lines: List[str] = []
+        for pref in getattr(ephemeral, "preferences", None) or []:
+            lines.append(
+                f"- [{pref.memory_id} rev={pref.revision} | {pref.source_class}] {pref.rendered_claim}"
+            )
+        for fact in getattr(ephemeral, "facts", None) or []:
+            lines.append(
+                f"- [{fact.memory_id} rev={fact.revision} | {fact.source_class} | {fact.lifecycle}] {fact.rendered_claim}"
+            )
+        for cv in getattr(ephemeral, "contact_values", None) or []:
+            lines.append(
+                f"- [{cv['memory_id']}] {cv.get('subject_name', '')} ({cv.get('predicate', '')}): {cv.get('value', '')}"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
     def release_step_grants(step: TaskStep, state: AgentState) -> None:
+        state.ephemeral_step_contexts.pop(step.id, None)
         storage = get_run_storage(state)
         if storage is not None:
             storage.release_grants(step.id)
@@ -369,6 +535,49 @@ class WorkerAdapter:
             }
             if upload_handles:
                 task_context["upload_handles"] = upload_handles
+        ephemeral_mem = (state.ephemeral_step_contexts or {}).get(step.id)
+        if ephemeral_mem is not None and step.memory_grant_id:
+            task_context["memory_grant_id"] = step.memory_grant_id
+            text_grants = dict(task_context.get("text_grants") or {})
+            for cv in getattr(ephemeral_mem, "contact_values", None) or []:
+                src_key = f"mem:{cv['memory_id']}"
+                text_grants[src_key] = {
+                    "text": cv["value"],
+                    "display_name": f"{cv.get('subject_name', '')} {cv.get('predicate', '')}".strip(),
+                    "grant_id": step.memory_grant_id,
+                    "ephemeral_memory": True,
+                }
+            step_mem_payload = ephemeral_mem.model_dump(mode="json")
+            if text_grants:
+                step_mem_payload["text_grants"] = {
+                    f"mem:{cv['memory_id']}": cv["value"]
+                    for cv in (getattr(ephemeral_mem, "contact_values", None) or [])
+                }
+            task_context["ephemeral_step_context"] = step_mem_payload
+            task_context["memory_grant_recheck"] = (
+                lambda *, operation="", target_url="", target_origin=None, target_account=None, _step=step, _state=state: (
+                    WorkerAdapter.revalidate_step_memory_grant(
+                        _step,
+                        _state,
+                        operation=operation,
+                        target_url=target_url,
+                        target_origin=target_origin,
+                        target_account=target_account,
+                    )
+                )
+            )
+            mem_lines: List[str] = [
+                f"EPHEMERAL AUTHORIZED MEMORY GRANT ({step.memory_grant_id}) for purpose '{ephemeral_mem.purpose}':"
+            ]
+            for fact in (ephemeral_mem.preferences or []) + (ephemeral_mem.facts or []):
+                mem_lines.append(f"  - [{fact.memory_id} rev={fact.revision}] {fact.rendered_claim}")
+            for cv in ephemeral_mem.contact_values or []:
+                mem_lines.append(
+                    f"  - [{cv['memory_id']}] {cv.get('subject_name', '')} {cv.get('predicate', '')} -> {cv.get('value', '')} "
+                    f"(source_id='mem:{cv['memory_id']}')"
+                )
+            instructions.append("\n".join(mem_lines))
+
         candidate_kwargs: Dict[str, Any] = {
             "instructions": instructions,
             "constraints": constraints,
@@ -748,3 +957,209 @@ class WorkerAdapter:
             return {"reason": pending_status_reason, "prompt": pending_status_reason, "context": {}}
 
         return {}
+
+    _MEMORY_SAVE_NEGATED_RE = re.compile(
+        r"\b(?:don['’]?t|do not|never|avoid)\s+(?:remember|save|store|keep)\b",
+        re.IGNORECASE,
+    )
+    _MEMORY_SAVE_EXPLICIT_RE = re.compile(
+        r"(?:"
+        r"\b(?:save|store|keep|put|add|record)\b.{0,60}\b(?:in|to|into)\s+(?:your|the|my|atlas['’]?s?)?\s*memor(?:y|ies)\b"
+        r"|\b(?:extract|read|pull|get|take)\b.{0,90}\b(?:and|then)\s+(?:remember|memorize|save|store)\b.{0,45}\b(?:in|to|into)?\s*(?:your|the|my)?\s*memor(?:y|ies)?\b"
+        r"|\b(?:remember|memorize)\b.{0,50}\b(?:from|about\s+me|what\s+you\s+(?:find|read|extract|learned))\b"
+        r")",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _ATTACHED_FILES_BLOCK_RE = re.compile(r"\n+Attached files:\s*\n(?:- .*(?:\n|$))+", re.IGNORECASE)
+
+    @staticmethod
+    def _strip_attached_files_block(text: str) -> str:
+        return WorkerAdapter._ATTACHED_FILES_BLOCK_RE.sub("", text or "").strip()
+
+    @staticmethod
+    def has_explicit_memory_save_intent(objective: str) -> bool:
+        """True only when user explicitly requested saving/remembering extracted info into memory."""
+        clean = WorkerAdapter._strip_attached_files_block(objective)
+        if not clean or WorkerAdapter._MEMORY_SAVE_NEGATED_RE.search(clean):
+            return False
+        return bool(WorkerAdapter._MEMORY_SAVE_EXPLICIT_RE.search(clean))
+
+    @staticmethod
+    def _collect_task_extraction_text(state: AgentState) -> str:
+        parts: List[str] = []
+        seen: set[str] = set()
+
+        def _add_block(label: str, body: str) -> None:
+            cleaned = (body or "").strip()
+            if not cleaned:
+                return
+            sig = cleaned[:300]
+            if sig in seen:
+                return
+            seen.add(sig)
+            parts.append(f"[{label}]\n{cleaned}")
+
+        # Attached document text gives verbatim substrings for quote_span faithfulness.
+        attached_section_match = re.search(
+            r"\n+Attached files:\s*\n((?:- .*(?:\n|$))+)", state.task.objective or "", re.IGNORECASE
+        )
+        if attached_section_match:
+            for line in attached_section_match.group(1).splitlines():
+                raw_path = line.lstrip("- ").strip()
+                if not raw_path:
+                    continue
+                p = Path(raw_path)
+                if not p.is_file():
+                    continue
+                ext = p.suffix.lower()
+                try:
+                    if ext == ".pdf":
+                        txt = extract_pdf_text(p, max_chars=9000)
+                        _add_block(f"Attached document: {p.name}", txt)
+                    elif ext in {".txt", ".md", ".csv", ".json", ".log"} and p.stat().st_size <= 262144:
+                        txt = p.read_text(encoding="utf-8", errors="replace")[:9000]
+                        _add_block(f"Attached document: {p.name}", txt)
+                except OSError:
+                    continue
+
+        for step in state.plan:
+            if step.status != TaskStepStatus.COMPLETED:
+                continue
+            if step.answer:
+                _add_block(f"Extracted summary ({step.id})", step.answer[:5000])
+            if step.worker_report and step.worker_report.deliverable_contents:
+                for name, content in step.worker_report.deliverable_contents.items():
+                    if name in _PLUMBING_FILENAMES or name == "browser_result.json":
+                        continue
+                    _add_block(f"Deliverable {name} ({step.id})", str(content)[:4000])
+            if step.result_summary and step.result_summary not in (step.answer or ""):
+                _add_block(f"Step summary ({step.id})", step.result_summary[:1500])
+
+        combined = "\n\n".join(parts).strip()
+        return combined[:14000]
+
+    @staticmethod
+    def commit_explicit_task_memory_if_requested(state: AgentState) -> Optional[Dict[str, Any]]:
+        """Commit extracted task/document facts when explicitly requested by the user."""
+        if not WorkerAdapter.has_explicit_memory_save_intent(state.task.objective):
+            return None
+
+        svc = getattr(state, "memory_service", None)
+        principal = getattr(state, "memory_principal", None)
+        if svc is None or principal is None:
+            return {
+                "requested": True,
+                "status": "unavailable",
+                "saved_count": 0,
+                "updated_count": 0,
+                "corroborated_count": 0,
+                "total_committed": 0,
+                "rejected_codes": ["memory_service_unavailable"],
+            }
+        if (
+            state.temporary_session
+            or state.retention_mode in {"no_save", "temporary"}
+            or getattr(principal, "is_guest", False)
+        ):
+            return {
+                "requested": True,
+                "status": "skipped",
+                "saved_count": 0,
+                "updated_count": 0,
+                "corroborated_count": 0,
+                "total_committed": 0,
+                "rejected_codes": ["no_save_or_temporary_active"],
+            }
+
+        completed = [s for s in state.plan if s.status == TaskStepStatus.COMPLETED]
+        if not completed:
+            return None
+
+        clean_obj = WorkerAdapter._strip_attached_files_block(state.task.objective)
+        ledger = state.shared_workspace.setdefault("_memory_task_capture_ledger", {})
+        turn_key = f"{len(state.chat_history)}:{clean_obj[:120]}"
+        if isinstance(ledger, dict) and turn_key in ledger:
+            return ledger[turn_key]
+
+        source_text = WorkerAdapter._collect_task_extraction_text(state)
+        if not source_text:
+            return {
+                "requested": True,
+                "status": "noop",
+                "saved_count": 0,
+                "updated_count": 0,
+                "corroborated_count": 0,
+                "total_committed": 0,
+                "rejected_codes": ["no_extracted_content"],
+            }
+
+        from memory.models import CaptureRequest, ChatMessageContext, InspectRequest
+
+        turn_num = len(state.chat_history)
+        hint_turn = ChatMessageContext(
+            role="user",
+            content=(
+                f"{clean_obj}\n"
+                "[Instruction: Extract factual details about the user ('self') and capture them cleanly. "
+                "Use canonical predicates (person.name, employment.organization, employment.role, employment.state, "
+                "location.residence_city, location.birth_city, contact.email, contact.phone) and put other useful "
+                "education/skills/experience/project details into proposed_notes (subject_ref='self', capture_mode='explicit') "
+                "without embedding raw email/phone strings inside proposed_notes.]"
+            ),
+        )
+        receipt = svc.capture(
+            CaptureRequest(
+                principal=principal,
+                operation_id=f"docsave_op_{state.session_id}_{turn_num}",
+                source_event_id=f"docsave_evt_{state.session_id}_{turn_num}",
+                conversation_id=state.session_id,
+                message_pos=-1,
+                source_text=source_text,
+                recent_turns=[hint_turn],
+                source_time=svc.clock(),
+                retention_mode=state.retention_mode if state.retention_mode in {"normal", "no_save", "temporary"} else "normal",
+            )
+        )
+        receipt_dict = receipt.model_dump(mode="json") if hasattr(receipt, "model_dump") else {}
+        if receipt_dict and receipt_dict not in state.memory_receipts:
+            state.memory_receipts.append(receipt_dict)
+
+        committed_ids = set(
+            list(receipt.saved_ids) + list(receipt.updated_ids) + list(receipt.corroborated_ids)
+        )
+        saved_items: List[str] = []
+        if committed_ids:
+            try:
+                page = svc.inspect(InspectRequest(principal=principal, limit=60))
+                for it in page.items:
+                    if it.memory_id in committed_ids:
+                        saved_items.append(
+                            f"{it.subject_name} {it.predicate or 'note'}: {it.display_value}"
+                        )
+            except Exception:
+                pass
+
+        info: Dict[str, Any] = {
+            "requested": True,
+            "status": receipt.status,
+            "saved_count": len(receipt.saved_ids),
+            "updated_count": len(receipt.updated_ids),
+            "corroborated_count": len(receipt.corroborated_ids),
+            "total_committed": len(committed_ids),
+            "saved_items": saved_items[:25],
+            "rejected_codes": list(receipt.rejected_codes[:8]),
+            "clarifications": list(receipt.clarifications[:5]),
+        }
+        if isinstance(ledger, dict):
+            ledger[turn_key] = info
+
+        record_event(
+            "MEMORY",
+            "task_output_captured",
+            status=receipt.status,
+            saved_count=len(receipt.saved_ids),
+            updated_count=len(receipt.updated_ids),
+            corroborated_count=len(receipt.corroborated_ids),
+            rejected_codes=receipt.rejected_codes[:5],
+        )
+        return info

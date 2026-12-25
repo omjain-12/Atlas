@@ -14,7 +14,20 @@ from .references import describe_window
 class ObservationTools:
     def get_screenshot(self, target: str = "full", analyze: bool = False) -> str:
         """Capture a PNG path. Set analyze=true to request visual interpretation."""
-        path = os.path.join(tempfile.gettempdir(), f"desktop_{uuid.uuid4().hex}.png")
+        try:
+            from memory.retention import (
+                register_ephemeral_temp_file,
+                should_suppress_screenshot_persistence,
+            )
+
+            suppress = should_suppress_screenshot_persistence()
+        except Exception:
+            suppress = False
+            register_ephemeral_temp_file = None
+        prefix = "desktop_ephemeral_" if suppress else "desktop_"
+        path = os.path.join(tempfile.gettempdir(), f"{prefix}{uuid.uuid4().hex}.png")
+        if suppress and register_ephemeral_temp_file is not None:
+            register_ephemeral_temp_file(path)
         try:
             if target == "full":
                 pyautogui.screenshot(path)

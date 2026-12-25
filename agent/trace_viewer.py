@@ -670,15 +670,30 @@ def build_html(
     tokens: Optional[Dict[str, Any]] = None,
     title: Optional[str] = None,
 ) -> str:
-    payload = {
-        "run_id": run_id,
-        "objective": objective,
-        "result": result or {},
-        "steps": steps or [],
-        "events": events,
-        "retained": retained or {},
-        "tokens": tokens or {},
-    }
+    try:
+        from memory.retention import scrub_diagnostic_payload
+
+        payload = scrub_diagnostic_payload(
+            {
+                "run_id": run_id,
+                "objective": objective,
+                "result": result or {},
+                "steps": steps or [],
+                "events": events,
+                "retained": retained or {},
+                "tokens": tokens or {},
+            }
+        )
+    except Exception:
+        payload = {
+            "run_id": run_id,
+            "objective": objective,
+            "result": result or {},
+            "steps": steps or [],
+            "events": events,
+            "retained": retained or {},
+            "tokens": tokens or {},
+        }
     encoded_payload = json.dumps(payload, ensure_ascii=False, default=str).replace("</", "<\\/")
     page_title = html.escape(title or f"Atlas Unified Trace — {run_id or 'session'}")
 
@@ -1426,7 +1441,14 @@ renderRetained();
 """
 
 
-def write_html(source_path: str | Path, output_path: Optional[str | Path] = None) -> Path:
+def write_html(source_path: str | Path, output_path: Optional[str | Path] = None) -> Optional[Path]:
+    try:
+        from memory.retention import should_suppress_trace_persistence
+
+        if should_suppress_trace_persistence():
+            return None
+    except Exception:
+        pass
     run_dir, _ = _resolve_source_dir(source_path)
     unified = load_unified_run(source_path)
     html_text = build_html(

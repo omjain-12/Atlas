@@ -154,20 +154,28 @@ class LLMEngine:
             )
             parsed = cls.parse_response(raw, finish_reason=finish_reason)
             if parsed.type == LLMResponseType.PARSE_ERROR:
-                logger.error("Unable to parse LLM response: {}", raw)
+                from memory.retention import get_retention_context, scrub_sensitive_text
+
+                rctx = get_retention_context()
+                if rctx is not None and (rctx.content_suppressed or rctx.diagnostic_mode == "minimized"):
+                    logger.error("Unable to parse LLM response: <omitted_by_retention>")
+                else:
+                    logger.error("Unable to parse LLM response: {}", scrub_sensitive_text(str(raw), rctx))
             return parsed
         except Exception as exc:
-            logger.exception("LLM decision failed: {}", exc)
+            from memory.retention import scrub_sensitive_text
+
+            logger.error("LLM decision failed: {}", scrub_sensitive_text(str(exc)))
             _record_event(
                 "LLM",
                 "decision_failed",
                 error_type=type(exc).__name__,
-                error=str(exc),
+                error=scrub_sensitive_text(str(exc)),
             )
             return LLMResponse(
                 type=LLMResponseType.PARSE_ERROR,
-                raw=str(exc),
-                parse_error=str(exc),
+                raw=scrub_sensitive_text(str(exc)),
+                parse_error=scrub_sensitive_text(str(exc)),
                 truncated=False,
             )
 
@@ -549,10 +557,10 @@ class LLMEngine:
                             "Model {} failed; retrying in {:.2f}s: {}",
                             model,
                             delay,
-                            exc,
+                            type(exc).__name__,
                         )
                         time.sleep(delay)
                     else:
-                        logger.warning("Model {} exhausted retries: {}", model, exc)
+                        logger.warning("Model {} exhausted retries: {}", model, type(exc).__name__)
 
         raise last_error or RuntimeError("All configured browser models failed.")

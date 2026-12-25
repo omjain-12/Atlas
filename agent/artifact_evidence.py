@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any, Dict, Iterable
 
@@ -154,6 +155,113 @@ def file_evidence(raw_path: str, *, preview_chars: int = 2500) -> Dict[str, Any]
         return result
 
 
+_PDF_BT_BLOCK_RE = re.compile(rb"BT\b(.*?)\bET", re.DOTALL)
+_PDF_STRING_TOKEN_RE = re.compile(rb"\((?:\\.|[^\\()])*\)")
+
+
+def _decode_pdf_literal_token(token: bytes) -> str:
+    body = token[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == 92 and i + 1 < len(body):  # backslash
+            nxt = body[i + 1]
+            escape_map = {110: 10, 114: 13, 116: 9, 98: 8, 102: 12, 40: 40, 41: 41, 92: 92}
+            if nxt in escape_map:
+                out.append(escape_map[nxt])
+                i += 2
+                continue
+            if 48 <= nxt <= 55:
+                oct_digits = body[i + 1 : i + 4]
+                m = re.match(rb"[0-7]{1,3}", oct_digits)
+                if m:
+                    out.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                    continue
+        out.append(ch)
+        i += 1
+    return out.decode("latin-1", errors="replace")
+
+
+def _fallback_extract_pdf_text(path: Path) -> str:
+    """Minimal stdlib PDF text extractor for uncompressed/FlateDecode literal text streams."""
+    raw = path.read_bytes()
+    if not raw.startswith(b"%PDF-"):
+        return ""
+    chunks: list[str] = []
+    stream_segments = [raw]
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.DOTALL):
+        payload = m.group(1)
+        try:
+            stream_segments.append(zlib.decompress(payload))
+        except Exception:
+            pass
+    for seg in stream_segments:
+        for blk in _PDF_BT_BLOCK_RE.findall(seg):
+            tokens = [_decode_pdf_literal_token(t) for t in _PDF_STRING_TOKEN_RE.findall(blk)]
+            joined = "".join(tokens).strip()
+            if joined:
+                chunks.append(joined)
+    return "\n".join(chunks).strip()
+
+
+def extract_pdf_text(path: Path, *, max_chars: int = 0) -> str:
+    """Extract UTF-8 text from a local PDF using pypdf, PyMuPDF, pdftotext, or stdlib fallback."""
+    resolved = Path(path)
+    if not resolved.is_file():
+        return ""
+
+    text = ""
+    try:
+        import pypdf  # type: ignore
+
+        reader = pypdf.PdfReader(str(resolved))
+        text = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
+    except ImportError:
+        pass
+    except Exception:
+        text = ""
+
+    if not text:
+        try:
+            import fitz  # type: ignore
+
+            with fitz.open(str(resolved)) as doc:
+                text = "\n".join(doc[i].get_text() for i in range(doc.page_count)).strip()
+        except ImportError:
+            pass
+        except Exception:
+            text = ""
+
+    if not text:
+        pdftotext_bin = shutil.which("pdftotext")
+        if pdftotext_bin:
+            try:
+                proc = subprocess.run(
+                    [pdftotext_bin, "-layout", "-enc", "UTF-8", str(resolved), "-"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    text = proc.stdout.strip()
+            except Exception:
+                pass
+
+    if not text:
+        try:
+            text = _fallback_extract_pdf_text(resolved)
+        except Exception:
+            text = ""
+
+    if max_chars > 0:
+        return text[:max_chars]
+    return text
+
+
 def _inspect_pdf(path: Path, result: Dict[str, Any], *, preview_chars: int = 2500) -> None:
     try:
         import pypdf  # type: ignore
@@ -187,6 +295,11 @@ def _inspect_pdf(path: Path, result: Dict[str, Any], *, preview_chars: int = 250
             result["mojibake_detected"] = True
         return
     except ImportError:
+        preview = extract_pdf_text(path, max_chars=preview_chars)
+        if preview:
+            result["content_preview"] = preview
+            if any(m in preview for m in _MOJIBAKE_MARKERS):
+                result["mojibake_detected"] = True
         result["valid_format"] = True
     except Exception as exc:
         result["valid_format"] = False

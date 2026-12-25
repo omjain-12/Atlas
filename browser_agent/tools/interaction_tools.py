@@ -369,6 +369,12 @@ class InteractionTools:
         source_id: Optional[str] = None,
     ):
         """Fill a known input/editable target (from literal text or authorized source_id); read back to verify."""
+        page_url = ""
+        try:
+            page_url = str(getattr(self.runtime.session.get_active_page(), "url", "") or "")
+        except Exception:
+            page_url = ""
+        self.runtime.revalidate_memory_grant(operation="input", target_url=page_url)
         if source_id:
             text = self.runtime.resolve_text_grant(source_id)
         handle = self.runtime.target(element_ref, observation_id)
@@ -421,10 +427,19 @@ class InteractionTools:
         if actual != expected:
             raise RuntimeError("Input was sent but the field value did not match.")
         self.runtime.mark_protected_tab()
+        redact_evidence_value = is_password
+        try:
+            from memory.retention import get_retention_context
+
+            rctx = get_retention_context()
+            if rctx is not None and (rctx.content_suppressed or rctx.diagnostic_mode == "minimized"):
+                redact_evidence_value = True
+        except Exception:
+            pass
         evidence_payload = {
             "url": self.runtime.session.get_active_page().url,
             "characters": len(actual),
-            "value": "[REDACTED]" if is_password else actual,
+            "value": "[REDACTED]" if redact_evidence_value else actual,
             "element_ref": element_ref,
         }
         if source_id:
@@ -444,11 +459,15 @@ class InteractionTools:
     @action(ends_batch=True, interaction_method=InteractionMethod.KEYBOARD)
     def insert_text(self, text: str = "", source_id: Optional[str] = None):
         """Insert exact text (directly or from authorized source_id) into the focused editor without using clipboard."""
+        page = self.runtime.session.get_active_page()
+        self.runtime.revalidate_memory_grant(
+            operation="insert_text",
+            target_url=str(getattr(page, "url", "") or ""),
+        )
         if source_id:
             text = self.runtime.resolve_text_grant(source_id)
         if not text or len(text) > 50000:
             raise ValueError("Text must contain 1–50000 characters.")
-        page = self.runtime.session.get_active_page()
         adapter = AdapterRegistry.match(page)
 
         if adapter is not None:

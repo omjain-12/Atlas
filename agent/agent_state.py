@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from pydantic import BaseModel, Field
@@ -147,6 +147,12 @@ class TaskStep(BaseModel):
     attempt_dir: Optional[str] = None
     consumed_grants: List[str] = Field(default_factory=list)
     produced_artifact_ids: List[str] = Field(default_factory=list)
+    requested_memory_refs: List[Tuple[str, int]] = Field(default_factory=list)
+    memory_purpose: str = ""
+    allowed_memory_fields: List[str] = Field(default_factory=list)
+    target_account: Optional[str] = None
+    target_origin: Optional[str] = None
+    memory_grant_id: Optional[str] = None
 
 
 class UserMessage(BaseModel):
@@ -196,6 +202,7 @@ class MainTaskResult(BaseModel):
     steps_completed: int = 0
     steps_failed: int = 0
     steps_total: int = 0
+    memory_receipts: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class AgentState(BaseModel):
@@ -216,6 +223,20 @@ class AgentState(BaseModel):
 
     completed_steps_log: List[str] = Field(default_factory=list)
     compressed_summary: str = ""
+    compressed_summary_tainted: bool = False
+
+    memory_bundle_id: Optional[str] = None
+    memory_generation: int = 0
+    memory_deletion_generation: int = 0
+    memory_dependencies: List[str] = Field(default_factory=list)
+    memory_receipts: List[Dict[str, Any]] = Field(default_factory=list)
+    temporary_session: bool = False
+    retention_mode: str = "normal"
+    ephemeral_memory_bundle: Any = Field(default=None, exclude=True)
+    ephemeral_step_contexts: Dict[str, Any] = Field(default_factory=dict, exclude=True)
+    memory_service: Any = Field(default=None, exclude=True)
+    memory_principal: Any = Field(default=None, exclude=True)
+    retention_context: Any = Field(default=None, exclude=True)
 
     gui_locked_by: Optional[str] = None
     browser_locked_by: Optional[str] = None
@@ -244,6 +265,23 @@ class AgentState(BaseModel):
     errors: List[str] = Field(default_factory=list)
     run_dir: str = ""
     trace_path: Optional[str] = None
+
+    def reset_for_new_task(self, objective: str) -> None:
+        """Reset per-task state in-place while preserving session identity and logs."""
+        fresh = AgentState(
+            session_id=self.session_id,
+            chat_history=self.chat_history,
+            run_dir=self.run_dir,
+            trace_path=self.trace_path,
+            temporary_session=self.temporary_session,
+            retention_mode="temporary" if self.temporary_session else "normal",
+            memory_service=self.memory_service,
+            memory_principal=self.memory_principal,
+            retention_context=self.retention_context,
+        )
+        fresh.task = TaskState(objective=objective)
+        for name in type(self).model_fields:
+            setattr(self, name, getattr(fresh, name))
 
     def active_elapsed_seconds(self) -> float:
         """Elapsed execution time excluding paused WAITING_FOR_HUMAN intervals."""

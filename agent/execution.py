@@ -8,9 +8,16 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from capabilities.action_ledger import ActionOutcomeLedger, ActionOutcomeStatus
-from capabilities.budget import bind_budget, compute_reserved_tail, extend_active_deadline
+from capabilities.budget import (
+    bind_budget,
+    compute_reserved_tail,
+    extend_active_deadline,
+    get_budget,
+    remaining_seconds,
+)
 from capabilities.cancellation import RunCancelledError, is_cancelled
 from capabilities.runtime_flags import flag_enabled, int_flag
+from memory.retention import bind_retention_context, should_suppress_trace_persistence
 
 from .agent_state import (
     AgentState,
@@ -23,6 +30,7 @@ from .agent_state import (
     MessageIntent,
     TaskStep,
     TaskStepStatus,
+    UserMessage,
     WorkerReport,
 )
 from .artifact_evidence import authorize_objective_sources, register_artifacts
@@ -50,22 +58,26 @@ class MainExecutionController:
         desktop_agent=None,
         human_handler: Optional[HumanHandler] = None,
     ) -> None:
-        if not state.run_dir:
+        suppress_disk = should_suppress_trace_persistence(getattr(state, "retention_context", None))
+        if suppress_disk:
+            run_dir = None
+        elif not state.run_dir:
             run_dir = ensure_session_run_dir(state.session_id)
             state.run_dir = str(run_dir)
         else:
             run_dir = Path(state.run_dir)
             run_dir.mkdir(parents=True, exist_ok=True)
 
-        use_own_trace = state.trace_path is None
+        use_own_trace = state.trace_path is None and not suppress_disk
         cm = trace_session(state.session_id, run_dir=run_dir) if use_own_trace else nullcontext(None)
+        ret_cm = bind_retention_context(getattr(state, "retention_context", None))
         remaining_active = max(1.0, float(state.max_time_seconds) - state.active_elapsed_seconds())
         reserved_tail = (
             compute_reserved_tail(float(state.max_time_seconds))
             if flag_enabled("ATLAS_EXEC_CONTRACT_ENABLED", True)
             else 0.0
         )
-        with cm as recorder, bind_budget(
+        with ret_cm, cm as recorder, bind_budget(
             time.monotonic() + remaining_active,
             reserved_tail_seconds=reserved_tail,
         ):
@@ -257,9 +269,73 @@ class MainExecutionController:
                             step.description, state.artifact_registry
                         )
                         WorkerAdapter.prepare_step_grants(step, state, dispatch_attempt)
+                        try:
+                            WorkerAdapter.prepare_step_memory_grant(step, state)
+                            WorkerAdapter.revalidate_step_memory_grant(
+                                step,
+                                state,
+                                operation="dispatch",
+                                target_account=step.target_account,
+                                target_origin=step.target_origin,
+                            )
+                        except Exception as grant_exc:
+                            MainExecutionController._release_locks(step, state)
+                            WorkerAdapter.release_step_grants(step, state)
+                            step.status = TaskStepStatus.FAILED
+                            step.retry_count += 1
+                            step.result_summary = f"Memory grant validation failed before dispatch: {grant_exc}"
+                            step.worker_report = WorkerReport(
+                                status="FAILED",
+                                objective_achieved=False,
+                                summary=step.result_summary,
+                                errors=[str(grant_exc)],
+                                retriable=False,
+                            )
+                            record_event(
+                                "SCHEDULER",
+                                "step_memory_grant_denied",
+                                step_id=step.id,
+                                error=str(grant_exc),
+                            )
+                            WorkerAdapter.refresh_memory_bundle(state)
+                            state.status = AgentStatus.ERROR_RECOVERY
+                            note_orchestration_step()
+                            break
                         prepared_kwargs = MainExecutionController._prepare_worker_kwargs(
                             step, description, browser_agent, desktop_agent, state
                         )
+                        # Final immediate check right before worker submission (zero TOCTOU gap).
+                        try:
+                            WorkerAdapter.revalidate_step_memory_grant(
+                                step,
+                                state,
+                                operation="pre_submit",
+                                target_account=step.target_account,
+                                target_origin=step.target_origin,
+                            )
+                        except Exception as grant_exc:
+                            MainExecutionController._release_locks(step, state)
+                            WorkerAdapter.release_step_grants(step, state)
+                            step.status = TaskStepStatus.FAILED
+                            step.retry_count += 1
+                            step.result_summary = f"Memory grant revoked immediately before submit: {grant_exc}"
+                            step.worker_report = WorkerReport(
+                                status="FAILED",
+                                objective_achieved=False,
+                                summary=step.result_summary,
+                                errors=[str(grant_exc)],
+                                retriable=False,
+                            )
+                            record_event(
+                                "SCHEDULER",
+                                "step_memory_grant_denied",
+                                step_id=step.id,
+                                error=str(grant_exc),
+                            )
+                            WorkerAdapter.refresh_memory_bundle(state)
+                            state.status = AgentStatus.ERROR_RECOVERY
+                            note_orchestration_step()
+                            break
                         record_event(
                             "SCHEDULER",
                             "step_dispatched",
@@ -326,36 +402,69 @@ class MainExecutionController:
                             with state_lock:
                                 MainExecutionController._release_locks(step, state)
                                 report = fut.result()
+                                grant_invalid_exc = None
+                                if step.memory_grant_id and getattr(state, "memory_service", None) is not None:
+                                    try:
+                                        WorkerAdapter.revalidate_step_memory_grant(
+                                            step,
+                                            state,
+                                            operation="post_worker",
+                                            target_account=step.target_account,
+                                            target_origin=step.target_origin,
+                                        )
+                                    except Exception as exc:
+                                        grant_invalid_exc = exc
                                 if (
                                     dispatch_generation != state.plan_generation
                                     or step.plan_generation != dispatch_generation
                                     or step.attempt_id != dispatch_attempt
                                     or step not in state.plan
+                                    or grant_invalid_exc is not None
                                 ):
-                                    register_artifacts(
-                                        state,
-                                        step,
-                                        report.artifacts,
-                                        execution_status=report.status,
-                                        is_active_attempt=False,
-                                        attempt=dispatch_attempt,
-                                        plan_generation=dispatch_generation,
-                                    )
+                                    if grant_invalid_exc is None:
+                                        register_artifacts(
+                                            state,
+                                            step,
+                                            report.artifacts,
+                                            execution_status=report.status,
+                                            is_active_attempt=False,
+                                            attempt=dispatch_attempt,
+                                            plan_generation=dispatch_generation,
+                                        )
                                     WorkerAdapter.release_step_grants(step, state)
                                     state.obsolete_reports.append({
                                         "step_id": step.id,
                                         "plan_generation": dispatch_generation,
                                         "attempt_id": dispatch_attempt,
                                         "status": report.status,
-                                        "summary": report.summary,
+                                        "summary": (
+                                            "Invalidated by memory control/revocation."
+                                            if grant_invalid_exc is not None
+                                            else report.summary
+                                        ),
                                     })
                                     record_event(
                                         "WORKER",
-                                        "worker_report_obsolete",
+                                        "worker_report_invalidated"
+                                        if grant_invalid_exc is not None
+                                        else "worker_report_obsolete",
                                         step_id=step.id,
                                         plan_generation=dispatch_generation,
                                         attempt_id=dispatch_attempt,
                                     )
+                                    if grant_invalid_exc is not None:
+                                        step.status = TaskStepStatus.FAILED
+                                        step.retry_count += 1
+                                        step.result_summary = "Step invalidated by memory update or deletion."
+                                        step.worker_report = WorkerReport(
+                                            status="FAILED",
+                                            objective_achieved=False,
+                                            summary=step.result_summary,
+                                            errors=[str(grant_invalid_exc)],
+                                            retriable=False,
+                                        )
+                                        WorkerAdapter.refresh_memory_bundle(state)
+                                        state.status = AgentStatus.ERROR_RECOVERY
                                     continue
                                 MainExecutionController._evaluate_result(step, report, state)
                             if state.status != AgentStatus.DELEGATING:
@@ -412,7 +521,6 @@ class MainExecutionController:
                         AgentStatus.COMPLETED,
                         AgentStatus.FAILED,
                         AgentStatus.CANCELLED,
-                        AgentStatus.WAITING_FOR_HUMAN,
                     }:
                         break
 
@@ -709,12 +817,17 @@ class MainExecutionController:
 
     @staticmethod
     def _execute_main_step(step: TaskStep, description: str, state: AgentState) -> WorkerReport:
+        if step.memory_grant_id:
+            WorkerAdapter.revalidate_step_memory_grant(step, state, operation="main_step")
         upstream_data = WorkerAdapter._build_upstream_handoff(step, state)
-        if upstream_data.startswith("INSUFFICIENT_UPSTREAM_DATA:"):
+        retrieved_memory_inputs = WorkerAdapter.build_retrieved_memory_inputs_for_step(step, state)
+        if upstream_data.startswith("INSUFFICIENT_UPSTREAM_DATA:") and not retrieved_memory_inputs:
             return WorkerReport(status="FAILED", objective_achieved=False,
                                 summary="MAIN step needs a scoped upstream extraction.",
                                 errors=[upstream_data.split("\n", 1)[0]], retriable=False)
-        prompt = MainContextManager.build_synthesis_prompt(state, step, upstream_data)
+        prompt = MainContextManager.build_synthesis_prompt(
+            state, step, upstream_data, retrieved_memory_inputs=retrieved_memory_inputs
+        )
         response = MainLLMEngine.decide(
             prompt,
             MainLLMResponseType.SYNTHESIS,
@@ -1127,7 +1240,10 @@ class MainExecutionController:
 
         if needs_replanning:
             new_plan = MainPlanner.replan(state, replan_reason)
-            if new_plan is not None:
+            if state.pending_human_request is not None:
+                state.plan = new_plan if new_plan is not None else state.plan
+                state.status = AgentStatus.WAITING_FOR_HUMAN
+            elif new_plan is not None:
                 state.plan = new_plan
                 state.status = AgentStatus.PLANNING
             else:
@@ -1203,7 +1319,12 @@ class MainExecutionController:
             for s in failed_steps
         )
         reason = "Failed steps: " + "; ".join(f"{s.id}: {s.result_summary}" for s in failed_steps)
+        WorkerAdapter.refresh_memory_bundle(state)
         new_plan = MainPlanner.replan(state, reason, diagnostics=diagnostics)
+        if state.pending_human_request is not None:
+            state.plan = new_plan if new_plan is not None else state.plan
+            state.status = AgentStatus.WAITING_FOR_HUMAN
+            return
         if new_plan is not None:
             state.plan = new_plan
             state.status = AgentStatus.PLANNING
@@ -1222,43 +1343,7 @@ class MainExecutionController:
         record_event("HITL", "recovery_escalation", request=state.pending_human_request)
 
     @staticmethod
-    def _resolve_human_inline(state: AgentState, human_handler: HumanHandler) -> bool:
-        request = state.pending_human_request
-        if request is None:
-            state.status = AgentStatus.DELEGATING
-            return True
-
-        raw_reply = human_handler(request)
-        if is_cancelled():
-            MainExecutionController._mark_cancelled(state)
-            return False
-        if isinstance(raw_reply, HumanDecision):
-            decision = raw_reply
-        elif isinstance(raw_reply, bool):
-            decision = HumanDecision(
-                approved=raw_reply,
-                action=HumanDecisionAction.APPROVE if raw_reply else HumanDecisionAction.DENY,
-                message="Approved by user" if raw_reply else "Denied by user",
-            )
-        else:
-            reply_text = str(raw_reply or "").strip()
-            intent, parsed_decision = TaskInterpreter.interpret_human_reply(state, request, reply_text)
-            if intent == MessageIntent.CANCEL:
-                decision = parsed_decision or HumanDecision(
-                    approved=False,
-                    action=HumanDecisionAction.CANCEL,
-                    message=reply_text,
-                )
-            else:
-                if parsed_decision is None:
-                    return False
-                decision = parsed_decision
-
-        MainExecutionController.apply_human_decision(state, decision)
-        return True
-
-    @staticmethod
-    def apply_human_decision(state: AgentState, decision: HumanDecision) -> None:
+    def _settle_human_wait(state: AgentState) -> None:
         if state.human_wait_started_at is not None:
             waited = max(
                 0.0,
@@ -1267,6 +1352,170 @@ class MainExecutionController:
             state.human_wait_seconds += waited
             state.human_wait_started_at = None
             extend_active_deadline(waited)
+
+    @staticmethod
+    def _grant_recovery_headroom(state: AgentState, min_seconds: float = 120.0) -> None:
+        rem_state = float(state.max_time_seconds) - state.active_elapsed_seconds()
+        if rem_state < min_seconds:
+            grant = min_seconds - max(0.0, rem_state)
+            state.max_time_seconds = int(state.max_time_seconds + round(grant))
+            extend_active_deadline(grant)
+            return
+        rem_ctx = remaining_seconds()
+        if rem_ctx is not None and rem_ctx < min_seconds:
+            extend_active_deadline(min_seconds - max(0.0, rem_ctx))
+
+    @staticmethod
+    def _interpret_reply_with_budget(
+        state: AgentState,
+        request: HumanInterventionRequest,
+        reply_text: str,
+    ) -> tuple[MessageIntent, Optional[HumanDecision]]:
+        MainExecutionController._settle_human_wait(state)
+        rem = remaining_seconds()
+        if rem is not None and rem < 15.0:
+            with bind_budget(time.monotonic() + 20.0, reserved_tail_seconds=0.0):
+                return TaskInterpreter.interpret_human_reply(state, request, reply_text)
+        return TaskInterpreter.interpret_human_reply(state, request, reply_text)
+
+    @staticmethod
+    def _resolve_human_inline(state: AgentState, human_handler: HumanHandler) -> bool:
+        for attempt in range(5):
+            request = state.pending_human_request
+            if request is None:
+                state.status = AgentStatus.DELEGATING
+                return True
+            if state.human_wait_started_at is None:
+                state.human_wait_started_at = datetime.now(timezone.utc)
+
+            raw_reply = human_handler(request)
+            MainExecutionController._settle_human_wait(state)
+            if is_cancelled():
+                MainExecutionController._mark_cancelled(state)
+                return False
+            if isinstance(raw_reply, HumanDecision):
+                MainExecutionController.apply_human_decision(state, raw_reply)
+                return True
+            if isinstance(raw_reply, bool):
+                decision = HumanDecision(
+                    approved=raw_reply,
+                    action=HumanDecisionAction.APPROVE if raw_reply else HumanDecisionAction.DENY,
+                    message="Approved by user" if raw_reply else "Denied by user",
+                )
+                MainExecutionController.apply_human_decision(state, decision)
+                return True
+
+            reply_text = str(raw_reply or "").strip()
+            if (
+                reply_text
+                and getattr(state, "memory_service", None) is not None
+                and getattr(state, "memory_principal", None) is not None
+            ):
+                from memory.models import CaptureRequest, ChatMessageContext
+
+                recent_turns = [
+                    ChatMessageContext(role="user", content=m.content)
+                    for m in state.chat_history[-5:]
+                ]
+                ctrl_rcpt, mem_prop = state.memory_service.interpret_turn_controls(
+                    state.memory_principal,
+                    conversation_id=state.session_id,
+                    message_pos=len(state.chat_history) + 1,
+                    user_message=reply_text,
+                    recent_turns=recent_turns,
+                )
+                if ctrl_rcpt is not None:
+                    state.memory_receipts.append(ctrl_rcpt.model_dump(mode="json"))
+                    if ctrl_rcpt.invalidate_dependent_steps or ctrl_rcpt.control_kind in {
+                        "forget",
+                        "edit",
+                        "no_save",
+                        "temporary_session",
+                    }:
+                        state.memory_service.revoke_grants(
+                            owner_id=state.memory_principal.owner_id,
+                            workspace_id=state.memory_principal.workspace_id,
+                            task_id=state.session_id,
+                        )
+                        state.ephemeral_step_contexts.clear()
+                        state.ephemeral_memory_bundle = None
+                        state.compressed_summary_tainted = True
+                        state.plan_generation += 1
+                settings = state.memory_service.get_settings(state.memory_principal)
+                if (
+                    ctrl_rcpt is None
+                    and settings.memory_enabled
+                    and not state.temporary_session
+                    and state.retention_mode not in {"no_save", "temporary"}
+                    and (mem_prop is not None or settings.capture_enabled)
+                ):
+                    cap_rcpt = state.memory_service.capture(
+                        CaptureRequest(
+                            principal=state.memory_principal,
+                            conversation_id=state.session_id,
+                            message_pos=len(state.chat_history) + 1,
+                            source_text=reply_text,
+                            retention_mode=state.retention_mode,  # type: ignore[arg-type]
+                            recent_turns=recent_turns,
+                            precomputed_proposal=mem_prop,
+                        )
+                    )
+                    state.memory_receipts.append(cap_rcpt.model_dump(mode="json"))
+                WorkerAdapter.refresh_memory_bundle(state, reply_text)
+
+            intent, parsed_decision = MainExecutionController._interpret_reply_with_budget(
+                state, request, reply_text
+            )
+            if intent == MessageIntent.NEW_TASK and reply_text:
+                state.chat_history.append(UserMessage(content=reply_text, intent=MessageIntent.NEW_TASK))
+                state.reset_for_new_task(reply_text)
+                state.status = AgentStatus.PLANNING
+                snap = get_budget()
+                if snap is not None:
+                    snap.deadline_monotonic = time.monotonic() + float(state.max_time_seconds)
+                record_event("SESSION", "intent_classified", intent=intent)
+                record_event(
+                    "SESSION",
+                    "task_started",
+                    objective=state.task.objective,
+                    requirements=state.task.requirements,
+                    constraints=state.task.constraints,
+                    status=state.status,
+                )
+                return True
+            if intent == MessageIntent.CANCEL:
+                decision = parsed_decision or HumanDecision(
+                    approved=False,
+                    action=HumanDecisionAction.CANCEL,
+                    message=reply_text,
+                )
+                MainExecutionController.apply_human_decision(state, decision)
+                return True
+            if parsed_decision is not None:
+                MainExecutionController.apply_human_decision(state, parsed_decision)
+                return True
+
+            record_event(
+                "HITL",
+                "hitl_reprompted",
+                attempt=attempt + 1,
+                intent=intent.value,
+                reply=reply_text,
+            )
+            if attempt == 0:
+                state.pending_human_request = request.model_copy(
+                    update={
+                        "prompt": (
+                            f"{request.prompt}\n"
+                            "(Please approve, deny, cancel, or provide the requested details.)"
+                        )
+                    }
+                )
+        return False
+
+    @staticmethod
+    def apply_human_decision(state: AgentState, decision: HumanDecision) -> None:
+        MainExecutionController._settle_human_wait(state)
 
         request = state.pending_human_request
         state.human_history.append(
@@ -1298,7 +1547,10 @@ class MainExecutionController:
             if state.plan:
                 new_plan = MainPlanner.replan(state, f"User clarified an unresolved choice: {decision.message}")
                 state.plan = new_plan if new_plan is not None else state.plan
-                state.status = AgentStatus.DELEGATING if new_plan is not None else AgentStatus.FAILED
+                if state.pending_human_request is not None:
+                    state.status = AgentStatus.WAITING_FOR_HUMAN
+                else:
+                    state.status = AgentStatus.PLANNING if new_plan is not None else AgentStatus.FAILED
             else:
                 state.status = AgentStatus.PLANNING
             return
@@ -1310,6 +1562,8 @@ class MainExecutionController:
         )
 
         if decision.action in {HumanDecisionAction.APPROVE, HumanDecisionAction.PROVIDE_INPUT}:
+            if request is not None and request.kind == HumanInterventionKind.RECOVERY:
+                MainExecutionController._grant_recovery_headroom(state)
             if target_step is not None:
                 target_step.human_approvals.append(
                     {
@@ -1340,7 +1594,10 @@ class MainExecutionController:
                 state,
                 f"User denied step {target_step.id if target_step else ''}: {decision.message}",
             )
-            if new_plan:
+            if state.pending_human_request is not None:
+                state.plan = new_plan if new_plan is not None else state.plan
+                state.status = AgentStatus.WAITING_FOR_HUMAN
+            elif new_plan:
                 state.plan = new_plan
                 state.status = AgentStatus.PLANNING
             elif any(s.status == TaskStepStatus.COMPLETED for s in state.plan):
@@ -1350,12 +1607,17 @@ class MainExecutionController:
             return
 
         if decision.action == HumanDecisionAction.MODIFY:
+            if request is not None and request.kind == HumanInterventionKind.RECOVERY:
+                MainExecutionController._grant_recovery_headroom(state)
             if target_step is not None and target_step.status == TaskStepStatus.WAITING_FOR_HUMAN:
                 target_step.status = TaskStepStatus.PENDING
             if decision.message:
                 state.task.constraints.append(f"User adjustment: {decision.message}")
             new_plan = MainPlanner.replan(state, f"User modified instructions: {decision.message}")
-            if new_plan:
+            if state.pending_human_request is not None:
+                state.plan = new_plan if new_plan is not None else state.plan
+                state.status = AgentStatus.WAITING_FOR_HUMAN
+            elif new_plan:
                 state.plan = new_plan
                 state.status = AgentStatus.PLANNING
             else:
@@ -1364,6 +1626,8 @@ class MainExecutionController:
     @staticmethod
     def _maybe_compress(state: AgentState) -> None:
         if len(state.completed_steps_log) <= 5:
+            return
+        if state.temporary_session or state.retention_mode in {"no_save", "temporary"}:
             return
         prompt = MainContextManager.build_compression_prompt(state.completed_steps_log)
         response = MainLLMEngine.decide(
@@ -1375,6 +1639,7 @@ class MainExecutionController:
         if not response.is_error() and response.data:
             summary = str(response.data.get("summary") or "").strip()
             if summary:
+                state.compressed_summary_tainted = False
                 state.compressed_summary = (
                     f"{state.compressed_summary} {summary}".strip()
                     if state.compressed_summary

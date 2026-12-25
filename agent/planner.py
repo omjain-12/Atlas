@@ -146,7 +146,120 @@ class MainPlanner:
                     break
 
     @staticmethod
+    def _request_clarification(state: AgentState, reason: str, question: str) -> None:
+        state.pending_human_request = HumanInterventionRequest(
+            source_agent=AgentType.MAIN,
+            kind=HumanInterventionKind.INPUT_REQUIRED,
+            reason=reason,
+            prompt=question,
+            options=["Provide Input", "Cancel"],
+        )
+        state.human_intervention_reason = question
+        record_event("PLANNING", "clarification_requested", question=question)
+
+    @staticmethod
+    def _needs_pre_parse_clarification(state: AgentState, data: Dict[str, Any]) -> bool:
+        if not data.get("needs_clarification"):
+            return False
+        question = str(data.get("clarification_question") or "Please provide additional details to proceed.")
+        MainPlanner._request_clarification(state, "Clarification required before planning.", question)
+        return True
+
+    @staticmethod
+    def _needs_missing_details_clarification(state: AgentState, steps: List[TaskStep]) -> bool:
+        missing_step = next(
+            (s for s in steps if s.contract and s.contract.mutating_operations and s.contract.missing_essential_details),
+            None,
+        )
+        if missing_step is None or missing_step.contract is None:
+            return False
+        details = ", ".join(missing_step.contract.missing_essential_details)
+        question = f"Before performing '{missing_step.description}', please provide the missing details: {details}."
+        MainPlanner._request_clarification(
+            state,
+            "Missing essential parameters before consequential write.",
+            question,
+        )
+        return True
+
+    @staticmethod
+    def _attach_memory_refs_from_bundle(steps: List[TaskStep], state: AgentState) -> None:
+        bundle = getattr(state, "ephemeral_memory_bundle", None)
+        if bundle is None:
+            for step in steps:
+                step.requested_memory_refs = []
+            return
+        valid_refs = set(getattr(bundle, "dependency_ids", None) or [])
+        ref_predicates: Dict[Tuple[str, int], str] = {}
+        for pref in getattr(bundle, "preferences", None) or []:
+            ref_predicates[(pref.memory_id, pref.revision)] = pref.predicate or ""
+        for fact in getattr(bundle, "facts", None) or []:
+            ref_predicates[(fact.memory_id, fact.revision)] = fact.predicate or ""
+        for cref in getattr(bundle, "permitted_contact_refs", None) or []:
+            ref_predicates[(cref.memory_id, cref.revision)] = cref.predicate or ""
+        for rp in getattr(bundle, "relation_paths", None) or []:
+            for ref in rp.memory_refs:
+                ref_predicates.setdefault(ref, rp.predicate or "")
+        for step in steps:
+            if not step.requested_memory_refs:
+                continue
+            filtered = [ref for ref in step.requested_memory_refs if ref in valid_refs]
+            step.requested_memory_refs = filtered
+            if filtered and not step.memory_purpose:
+                low = step.description.lower()
+                if any(tok in low for tok in ("draft", "email", "message", "compose", "reply", "mail")):
+                    step.memory_purpose = "draft_email"
+                else:
+                    step.memory_purpose = "task_execution"
+            if filtered and not step.allowed_memory_fields:
+                is_contact_purpose = any(
+                    kw in (step.memory_purpose or "").lower()
+                    for kw in ("draft", "email", "compose", "contact", "message", "lookup", "address", "call")
+                )
+                derived: List[str] = []
+                for ref in filtered:
+                    pred = ref_predicates.get(ref, "")
+                    if not pred:
+                        continue
+                    if pred.startswith("contact.") and not is_contact_purpose:
+                        continue
+                    if pred not in derived:
+                        derived.append(pred)
+                step.allowed_memory_fields = derived
+
+    @staticmethod
+    def _check_memory_clarifications(state: AgentState) -> bool:
+        bundle = getattr(state, "ephemeral_memory_bundle", None)
+        if bundle is None:
+            return False
+        conflicts = getattr(bundle, "conflicts", None) or []
+        if conflicts:
+            desc = "; ".join(c.description for c in conflicts[:2])
+            MainPlanner._request_clarification(
+                state,
+                "Conflicting memory values detected.",
+                f"I found conflicting saved information ({desc}). Which one should I use?",
+            )
+            return True
+        missing = getattr(bundle, "missing_information", None) or []
+        ambig = [
+            m
+            for m in missing
+            if re.search(r"\b(?:multiple|ambiguous)\b", m, re.IGNORECASE)
+        ]
+        if ambig:
+            MainPlanner._request_clarification(
+                state,
+                "Ambiguous memory match.",
+                f"{ambig[0]} Please specify which person or contact you mean.",
+            )
+            return True
+        return False
+
+    @staticmethod
     def create_plan(state: AgentState) -> List[TaskStep]:
+        if MainPlanner._check_memory_clarifications(state):
+            return []
         prompt = MainContextManager.build_planning_prompt(state)
         response = MainLLMEngine.decide(
             prompt,
@@ -161,17 +274,7 @@ class MainPlanner:
             record_event("PLANNING", "plan_failed", error=err)
             return []
 
-        if response.data.get("needs_clarification"):
-            question = str(response.data.get("clarification_question") or "Please provide additional details to proceed.")
-            state.pending_human_request = HumanInterventionRequest(
-                source_agent=AgentType.MAIN,
-                kind=HumanInterventionKind.INPUT_REQUIRED,
-                reason="Clarification required before planning.",
-                prompt=question,
-                options=["Provide Input", "Cancel"],
-            )
-            state.human_intervention_reason = question
-            record_event("PLANNING", "clarification_requested", question=question)
+        if MainPlanner._needs_pre_parse_clarification(state, response.data):
             return []
 
         validation_errors: List[str] = []
@@ -183,22 +286,8 @@ class MainPlanner:
             record_event("PLANNING", "plan_rejected", errors=list(dict.fromkeys(validation_errors)))
             return []
         MainPlanner._attach_contracts(steps, state, response.data.get("steps"))
-        missing_step = next(
-            (s for s in steps if s.contract and s.contract.mutating_operations and s.contract.missing_essential_details),
-            None,
-        )
-        if missing_step is not None and missing_step.contract is not None:
-            details = ", ".join(missing_step.contract.missing_essential_details)
-            question = f"Before performing '{missing_step.description}', please provide the missing details: {details}."
-            state.pending_human_request = HumanInterventionRequest(
-                source_agent=AgentType.MAIN,
-                kind=HumanInterventionKind.INPUT_REQUIRED,
-                reason="Missing essential parameters before consequential write.",
-                prompt=question,
-                options=["Provide Input", "Cancel"],
-            )
-            state.human_intervention_reason = question
-            record_event("PLANNING", "clarification_requested", question=question)
+        MainPlanner._attach_memory_refs_from_bundle(steps, state)
+        if MainPlanner._needs_missing_details_clarification(state, steps):
             return []
         record_event("PLANNING", "plan_created", steps=steps)
         return steps
@@ -209,6 +298,8 @@ class MainPlanner:
             step for step in state.plan
             if step.status in {TaskStepStatus.COMPLETED, TaskStepStatus.SKIPPED}
         ]
+        if MainPlanner._check_memory_clarifications(state):
+            return preserved
         prompt = MainContextManager.build_continuation_planning_prompt(state, follow_up)
         response = MainLLMEngine.decide(
             prompt,
@@ -219,6 +310,10 @@ class MainPlanner:
         if response.is_error() or not response.data:
             err = response.reason or response.raw or "Continuation planning failed."
             state.errors.append(err)
+            record_event("PLANNING", "plan_failed", error=err)
+            return preserved
+
+        if MainPlanner._needs_pre_parse_clarification(state, response.data):
             return preserved
 
         validation_errors: List[str] = []
@@ -230,9 +325,14 @@ class MainPlanner:
         )
         validation_errors.extend(MainPlanner.validate_plan(preserved + new_steps))
         if validation_errors:
-            record_event("PLANNING", "continuation_rejected", errors=list(dict.fromkeys(validation_errors)))
-            return []
+            uniq_errors = list(dict.fromkeys(validation_errors))
+            state.errors.append("Invalid continuation plan: " + "; ".join(uniq_errors))
+            record_event("PLANNING", "continuation_rejected", errors=uniq_errors)
+            return preserved
         MainPlanner._attach_contracts(new_steps, state, response.data.get("steps"))
+        MainPlanner._attach_memory_refs_from_bundle(new_steps, state)
+        if MainPlanner._needs_missing_details_clarification(state, new_steps):
+            return preserved
         record_event("PLANNING", "continuation_planned", new_steps=new_steps)
         return preserved + new_steps
 
@@ -258,6 +358,9 @@ class MainPlanner:
             record_event("PLANNING", "replan_failed", reason=reason, error=response.reason)
             return None
 
+        if MainPlanner._needs_pre_parse_clarification(state, response.data):
+            return preserved
+
         validation_errors: List[str] = []
         new_steps = MainPlanner._parse_steps(
             response.data,
@@ -273,6 +376,9 @@ class MainPlanner:
             return None
         MainPlanner._inherit_operation_keys(new_steps, state.plan)
         MainPlanner._attach_contracts(new_steps, state, response.data.get("steps"))
+        MainPlanner._attach_memory_refs_from_bundle(new_steps, state)
+        if MainPlanner._needs_missing_details_clarification(state, new_steps):
+            return preserved
         record_event("PLANNING", "replanned", reason=reason, new_steps=new_steps)
         return preserved + new_steps
 
@@ -411,6 +517,20 @@ class MainPlanner:
             if agent_type == AgentType.MAIN:
                 requires_gui = False
 
+            raw_refs = raw.get("requested_memory_refs") or []
+            parsed_refs: List[Tuple[str, int]] = []
+            if isinstance(raw_refs, list):
+                for item in raw_refs:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        try:
+                            parsed_refs.append((str(item[0]), int(item[1])))
+                        except (TypeError, ValueError):
+                            pass
+            allowed_fields = [
+                str(f).strip()
+                for f in (raw.get("allowed_memory_fields") or [])
+                if str(f).strip()
+            ]
             step = TaskStep(
                 id=step_id,
                 description=desc,
@@ -423,6 +543,11 @@ class MainPlanner:
                 requires_human_approval=MainPlanner._parse_bool(raw.get("requires_human_approval"), False),
                 approval_prompt=raw.get("approval_prompt") or None,
                 operation_key=str(raw.get("operation_key") or f"{agent_type.value}:{desc.casefold()}").strip(),
+                requested_memory_refs=parsed_refs,
+                memory_purpose=str(raw.get("memory_purpose") or "").strip(),
+                allowed_memory_fields=allowed_fields,
+                target_account=(str(raw.get("target_account")).strip() if raw.get("target_account") else None),
+                target_origin=(str(raw.get("target_origin")).strip() if raw.get("target_origin") else None),
             )
             staged.append((step, MainPlanner._parse_dependencies(raw)))
 

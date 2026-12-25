@@ -11,6 +11,7 @@ from .context import MainContextManager
 from .llm import MainLLMEngine, MainLLMResponseType
 from .planner import MainPlanner
 from .tracer import record_event
+from .worker_adapter import WorkerAdapter
 
 _TEXT_VERIFY_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".log"}
 
@@ -53,7 +54,12 @@ class MainVerifier:
             step_summaries.append(entry)
 
         verified_files = MainVerifier._verify_files_on_disk(state)
+        task_mem_info = WorkerAdapter.commit_explicit_task_memory_if_requested(state)
+        if task_mem_info is not None:
+            verified_files["__memory_persistence__"] = task_mem_info
         contract_errors = semantic_contract_errors(state)
+        contract_errors.extend(MainVerifier._verify_memory_contract(state))
+        contract_errors = list(dict.fromkeys(contract_errors))
         if proportional:
             for alias, info in verified_files.items():
                 if not isinstance(info, dict):
@@ -106,7 +112,10 @@ class MainVerifier:
         record_event("VERIFICATION", "objective_rejected", reason=reason, unmet=unmet)
 
         new_plan = MainPlanner.replan(state, reason)
-        if new_plan is not None:
+        if state.pending_human_request is not None:
+            state.plan = new_plan if new_plan is not None else state.plan
+            state.status = AgentStatus.WAITING_FOR_HUMAN
+        elif new_plan is not None:
             state.plan = new_plan
             state.status = AgentStatus.PLANNING
         else:
@@ -194,6 +203,55 @@ class MainVerifier:
             except OSError as exc:
                 results[alias] = {"path": raw_path, "exists": False, "error": str(exc)}
         return results
+
+    @staticmethod
+    def _verify_memory_contract(state: AgentState) -> List[str]:
+        errors: List[str] = []
+        svc = getattr(state, "memory_service", None)
+        principal = getattr(state, "memory_principal", None)
+        obj_low = (state.task.objective or "").casefold()
+        draft_only = (
+            "draft" in obj_low
+            and any(
+                cue in obj_low
+                for cue in ("don't send", "do not send", "without sending", "only save as draft", "draft only")
+            )
+        )
+
+        if svc is not None and principal is not None:
+            from .worker_adapter import WorkerAdapter
+
+            for step in state.plan:
+                if step.status == TaskStepStatus.COMPLETED and step.memory_grant_id:
+                    try:
+                        WorkerAdapter.revalidate_step_memory_grant(step, state)
+                    except Exception as exc:
+                        errors.append(
+                            f"Memory grant verification failed for step {step.id} ({step.memory_grant_id}): {exc}"
+                        )
+
+        if draft_only:
+            for step in state.plan:
+                if step.status != TaskStepStatus.COMPLETED:
+                    continue
+                rep = step.worker_report
+                if rep is None:
+                    continue
+                haystack = " ".join(
+                    [
+                        rep.summary or "",
+                        rep.answer or "",
+                        *[str(e) for e in (rep.evidence or [])],
+                    ]
+                ).casefold()
+                if any(
+                    bad in haystack
+                    for bad in ("message sent", "email sent", "successfully sent email", "clicked send")
+                ):
+                    errors.append(
+                        f"Draft-only safety violation in step {step.id}: worker reported sending instead of saving draft only."
+                    )
+        return errors
 
     @staticmethod
     def _fallback_answer(state: AgentState) -> str:

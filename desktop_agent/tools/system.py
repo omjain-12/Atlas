@@ -47,6 +47,8 @@ def bind_desktop_attempt_context(context: Optional[Dict[str, Any]]) -> Iterator[
             sha = grant.get("pinned_sha256")
             if staged and sha:
                 payload["expected_hashes"][os.path.realpath(str(staged))] = str(sha)
+        if callable(context.get("memory_grant_recheck")):
+            payload["memory_grant_recheck"] = context["memory_grant_recheck"]
 
     token = _DESKTOP_ATTEMPT_CTX.set(payload)
     try:
@@ -101,9 +103,16 @@ def is_read_only_powershell(command: str) -> bool:
 
 class SystemTools:
     # These must pass through a security/policy layer before execution
+    @staticmethod
+    def _check_memory_grant(operation: str) -> None:
+        ctx = _DESKTOP_ATTEMPT_CTX.get()
+        if isinstance(ctx, dict) and callable(ctx.get("memory_grant_recheck")):
+            ctx["memory_grant_recheck"](operation=operation)
+
     def run_powershell(self, command: str) -> ToolResult:
         """Run a PowerShell command and return stdout, stderr, exit code, and status."""
         try:
+            self._check_memory_grant("run_powershell")
             cancel_event = get_cancel_event()
             utf8_prefix = (
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -276,7 +285,7 @@ class SystemTools:
             raise ValueError("Cannot modify read-only staged inputs directory.")
 
     def read_file(self, path: str, offset: int = 0, limit: int = -1) -> str:
-        """Read UTF-8 text from a zero-based character offset. Limit -1 reads to EOF."""
+        """Read UTF-8 text (or extracted PDF text for .pdf files) from a zero-based character offset."""
         try:
             if offset < 0 or limit < -1:
                 raise ValueError("Invalid offset or limit")
@@ -286,6 +295,18 @@ class SystemTools:
                 expected_sha = ctx["expected_hashes"].get(os.path.realpath(resolved_path))
                 if expected_sha and _sha256_file(Path(resolved_path)) != expected_sha:
                     raise ValueError("Staged input file hash mismatch.")
+            target = Path(resolved_path)
+            if target.suffix.lower() == ".pdf":
+                from agent.artifact_evidence import extract_pdf_text
+
+                with target.open("rb") as fb:
+                    header = fb.read(5)
+                if header != b"%PDF-":
+                    return "Error reading file: Invalid PDF header."
+                text = extract_pdf_text(target)
+                if not text:
+                    return "Extracted PDF contains no embedded text (0 characters; may be scanned/image-only)."
+                return text[offset:] if limit == -1 else text[offset : offset + limit]
             with open(resolved_path, "r", encoding="utf-8") as f:
                 if offset:
                     f.read(offset)
@@ -296,6 +317,7 @@ class SystemTools:
     def write_file(self, path: str, content: str, append: bool = False) -> bool:
         """Write UTF-8 text, creating/replacing the file or appending when append=True."""
         try:
+            self._check_memory_grant("write_file")
             resolved_path = Path(self._resolve_user_path(path))
             self._ensure_writable_target(resolved_path)
             resolved_path.parent.mkdir(parents=True, exist_ok=True)

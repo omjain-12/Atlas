@@ -35,26 +35,51 @@ _active_worker_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
 )
 _live_lock = threading.Lock()
 _live_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+_live_display_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
 _thread_worker_contexts: Dict[int, Dict[str, Any]] = {}
 
 
-def add_live_listener(callback: Callable[[str, Dict[str, Any]], None]) -> None:
+def add_live_listener(
+    callback: Callable[[str, Dict[str, Any]], None],
+    *,
+    live_display: bool = False,
+) -> None:
     with _live_lock:
         if callback not in _live_listeners:
             _live_listeners.append(callback)
+        if live_display and callback not in _live_display_listeners:
+            _live_display_listeners.append(callback)
 
 
 def remove_live_listener(callback: Callable[[str, Dict[str, Any]], None]) -> None:
     with _live_lock:
-        _live_listeners[:] = [fn for fn in _live_listeners if fn is not callback]
+        _live_listeners[:] = [fn for fn in _live_listeners if fn != callback]
+        _live_display_listeners[:] = [fn for fn in _live_display_listeners if fn != callback]
 
 
-def _notify_live_listeners(source: str, record: Dict[str, Any]) -> None:
+def _notify_live_listeners(
+    source: str,
+    record: Dict[str, Any],
+    live_record_builder: Optional[Callable[[], Dict[str, Any]]] = None,
+) -> None:
     with _live_lock:
         listeners = list(_live_listeners)
-    for fn in listeners:
+        live_display_set = list(_live_display_listeners)
+    if not listeners:
+        return
+    live_record: Optional[Dict[str, Any]] = None
+    if live_record_builder is not None and live_display_set:
         try:
-            fn(source, record)
+            from memory.retention import should_build_live_display_record
+
+            if should_build_live_display_record():
+                live_record = live_record_builder()
+        except Exception:
+            live_record = None
+    for fn in listeners:
+        payload = live_record if (live_record is not None and fn in live_display_set) else record
+        try:
+            fn(source, payload)
         except Exception:
             pass
 
@@ -108,24 +133,33 @@ def _is_secret_key(key: Optional[str]) -> bool:
     return lower in _SECRET_EXACT or any(marker in lower for marker in _SECRET_SUBSTRINGS)
 
 
-def _safe_value(value: Any, key: Optional[str] = None) -> Any:
+def _safe_value(value: Any, key: Optional[str] = None, *, live_display: bool = False) -> Any:
     if _is_secret_key(key):
         return "<redacted>"
+
+    def _scrub(obj: Any) -> Any:
+        try:
+            from memory.retention import scrub_diagnostic_payload
+
+            return scrub_diagnostic_payload(obj, key=key, live_display=live_display)
+        except Exception:
+            return obj
+
     if value is None or isinstance(value, (str, int, float, bool)):
-        return value
+        return _scrub(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, Enum):
-        return _safe_value(value.value, key)
+        return _safe_value(value.value, key, live_display=live_display)
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
-        return {str(k): _safe_value(v, str(k)) for k, v in value.items()}
+        return _scrub({str(k): _safe_value(v, str(k), live_display=live_display) for k, v in value.items()})
     if isinstance(value, (list, tuple, set)):
-        return [_safe_value(item) for item in value]
+        return [_safe_value(item, live_display=live_display) for item in value]
     if hasattr(value, "model_dump"):
-        return _safe_value(value.model_dump(), key)
-    return repr(value)
+        return _scrub(_safe_value(value.model_dump(), key, live_display=live_display))
+    return _scrub(repr(value))
 
 
 class MainTraceRecorder:
@@ -136,12 +170,18 @@ class MainTraceRecorder:
         self.sequence = 0
         self._lock = threading.Lock()
         self.enabled = _is_enabled()
+        try:
+            from memory.retention import should_suppress_trace_persistence
+
+            self.persist_enabled = self.enabled and not should_suppress_trace_persistence()
+        except Exception:
+            self.persist_enabled = self.enabled
         self.directory = run_dir or (DEFAULT_RUNS_ROOT / session_id)
         self.path: Optional[Path] = None
         self.html_path: Optional[Path] = None
         self._file = None
 
-        if not self.enabled:
+        if not self.persist_enabled:
             return
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -151,6 +191,7 @@ class MainTraceRecorder:
                     self.sequence = sum(1 for line in existing if line.strip())
             self._file = self.path.open("a", encoding="utf-8")
         except OSError:
+            self.persist_enabled = False
             self.enabled = False
 
     def __enter__(self) -> "MainTraceRecorder":
@@ -162,7 +203,7 @@ class MainTraceRecorder:
         self.close()
 
     def emit(self, phase: str, event: str, **data: Any) -> None:
-        if not self.enabled or self._file is None:
+        if not self.enabled:
             return
         record: Dict[str, Any] = {
             "schema_version": 1,
@@ -175,24 +216,42 @@ class MainTraceRecorder:
         }
         worker_ctx = get_worker_context()
         if worker_ctx is not None:
-            record["worker_context"] = worker_ctx
+            record["worker_context"] = _safe_value(worker_ctx)
         with self._lock:
             self.sequence += 1
             record["sequence"] = self.sequence
-            try:
-                self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
-                self._file.flush()
-            except (OSError, TypeError, ValueError):
-                pass
-        _notify_live_listeners("MAIN", record)
+            if self.persist_enabled and self._file is not None:
+                try:
+                    self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    self._file.flush()
+                except (OSError, TypeError, ValueError):
+                    pass
+        def _build_live_record() -> Dict[str, Any]:
+            live_rec: Dict[str, Any] = {
+                "schema_version": 1,
+                "session_id": self.session_id,
+                "sequence": record["sequence"],
+                "timestamp": record["timestamp"],
+                "phase": phase,
+                "event": event,
+                "data": _safe_value(data, live_display=True),
+            }
+            if worker_ctx is not None:
+                live_rec["worker_context"] = _safe_value(worker_ctx, live_display=True)
+            return live_rec
+
+        _notify_live_listeners("MAIN", record, _build_live_record)
 
     def write_result(self, result: Any) -> Optional[Path]:
-        if not self.enabled:
+        if not self.enabled or not getattr(self, "persist_enabled", True):
             return None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             out_path = self.directory / "result.json"
-            payload = result.model_dump_json(indent=2) if hasattr(result, "model_dump_json") else json.dumps(result, indent=2)
+            if hasattr(result, "model_dump"):
+                payload = json.dumps(_safe_value(result.model_dump(mode="json")), indent=2, ensure_ascii=False)
+            else:
+                payload = json.dumps(_safe_value(result), indent=2, ensure_ascii=False)
             turn_files = sorted(self.directory.glob("turn-*-result.json"))
             turn_path = self.directory / f"turn-{len(turn_files) + 1:04d}-result.json"
             temp_turn = turn_path.with_suffix(".tmp")
@@ -213,7 +272,7 @@ class MainTraceRecorder:
                 except OSError:
                     pass
                 self._file = None
-        if self.enabled and self.path is not None:
+        if self.enabled and getattr(self, "persist_enabled", True) and self.path is not None:
             try:
                 from .trace_viewer import write_html
 
