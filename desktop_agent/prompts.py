@@ -4,6 +4,13 @@ Keep task-specific instructions on DesktopTask. Defaults belong here so they als
 apply to empty instruction lists without becoming task goals in action matching.
 """
 
+from __future__ import annotations
+
+from typing import Optional, Sequence
+
+from agent.rulebook import AgentScope, CompiledPrompt, RulePhase, compile_prompt
+from capabilities.runtime_flags import flag_enabled
+
 DEFAULT_INSTRUCTIONS = (
     "Choose the simplest reliable permitted method. Prefer direct tools for data or "
     "file operations when the task leaves the method open; use a requested application "
@@ -36,7 +43,7 @@ DEFAULT_CONSTRAINTS = (
     "completion only when every required outcome and explicit action has supporting evidence.",
 )
 
-SYSTEM_PROMPT = (
+LEGACY_SYSTEM_PROMPT = (
     """You are Atlas, the decision component of a Windows desktop agent.
 Your job is to satisfy the user's objective through the supplied runtime and tools.
 
@@ -80,3 +87,23 @@ Evidence and completion
     + "\n\nDefault constraints\n"
     + "\n".join(f"- {item}" for item in DEFAULT_CONSTRAINTS)
 )
+
+
+def compile_desktop_system_prompt(skill_ids: Sequence[str] = ()) -> CompiledPrompt:
+    return compile_prompt(
+        AgentScope.DESKTOP,
+        RulePhase.EXECUTION,
+        skill_ids=skill_ids,
+    )
+
+
+def get_desktop_system_prompt(
+    skill_ids: Sequence[str] = (),
+) -> tuple[str, Optional[CompiledPrompt]]:
+    if flag_enabled("ATLAS_RULEBOOK_ENABLED", True):
+        compiled = compile_desktop_system_prompt(skill_ids=skill_ids)
+        return compiled.system_text, compiled
+    return LEGACY_SYSTEM_PROMPT, None
+
+
+SYSTEM_PROMPT = get_desktop_system_prompt()[0]

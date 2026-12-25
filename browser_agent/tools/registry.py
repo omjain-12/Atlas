@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import json
 import time
@@ -136,17 +137,21 @@ class BrowserToolRegistry:
     def describe(self):
         return [
             definition.describe(name)
-            for name, definition in self.definitions.items()
+            for name, definition in sorted(self.definitions.items(), key=lambda kv: kv[0])
             if self._allowed(definition)
         ]
 
     def describe_compact(self, include_all: bool = True) -> str:
         lines = [
             definition.describe_compact(name)
-            for name, definition in self.definitions.items()
+            for name, definition in sorted(self.definitions.items(), key=lambda kv: kv[0])
             if include_all or self._allowed(definition)
         ]
         return "\n".join(lines)
+
+    def tools_schema_hash(self, include_all: bool = True) -> str:
+        compact = self.describe_compact(include_all=include_all)
+        return hashlib.sha256(compact.encode("utf-8")).hexdigest()[:16] if compact else ""
 
     def bind(self, observation) -> None:
         self.runtime.bind(observation)

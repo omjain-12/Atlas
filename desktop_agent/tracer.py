@@ -80,6 +80,8 @@ _TOKEN_USAGE_KEYS = {
     "completion_tokens",
     "total_tokens",
     "cached_tokens",
+    "cached_tokens_known",
+    "cache_write_tokens",
     "reasoning_tokens",
 }
 

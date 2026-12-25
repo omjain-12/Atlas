@@ -112,8 +112,22 @@ class BrowserTaskManager:
             )
             if attempt_dir and hasattr(session_manager, "set_step_downloads_dir"):
                 session_manager.set_step_downloads_dir(registry.runtime.downloads_dir)
+            raw_tools_spec = (
+                registry.describe_compact(include_all=True)
+                if hasattr(registry, "describe_compact")
+                else ""
+            )
+            tools_spec = raw_tools_spec if isinstance(raw_tools_spec, str) else ""
+            raw_tools_hash = (
+                registry.tools_schema_hash(include_all=True)
+                if hasattr(registry, "tools_schema_hash")
+                else ""
+            )
+            tools_hash = raw_tools_hash if isinstance(raw_tools_hash, str) else ""
             message_manager = MessageManager(
-                task, tools_spec=registry.describe_compact(include_all=True)
+                task,
+                tools_spec=tools_spec,
+                tool_schema_hash=tools_hash,
             )
             with trace_run(
                 task.task_id,

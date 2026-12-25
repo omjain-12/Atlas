@@ -1,4 +1,5 @@
 from typing import List, Optional, Any
+import hashlib
 import inspect
 import json
 import os
@@ -195,7 +196,7 @@ After verification rejects completion, address its feedback before retrying.
             return "No tools available."
 
         lines = []
-        for name, func in registry.tools.items():
+        for name, func in sorted(registry.tools.items(), key=lambda kv: kv[0]):
             doc = (inspect.getdoc(func) or "No description provided.").splitlines()[0]
             signature = inspect.signature(func)
             args = []
@@ -227,6 +228,11 @@ After verification rejects completion, address its feedback before retrying.
             lines.append(f"- {name}({signature_text}) [{policy}] — {doc}")
 
         return "\n\n".join(lines)
+
+    @staticmethod
+    def tools_schema_hash(registry) -> str:
+        formatted = ContextManager.format_tools(registry)
+        return hashlib.sha256(formatted.encode("utf-8")).hexdigest()[:16] if formatted else ""
 
     @staticmethod
     def format_trajectory(trajectory: Optional[LocalTrajectory]) -> str:

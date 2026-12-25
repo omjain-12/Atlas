@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from enum import Enum
@@ -11,8 +12,10 @@ from dotenv import load_dotenv
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from agent.rulebook import CompiledPrompt, compiled_trace_metadata, extract_usage_telemetry
 from capabilities.budget import clamp_timeout, remaining_seconds
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
+from capabilities.runtime_flags import flag_enabled
 
 from .models import AgentOutput, ToolCall
 
@@ -99,6 +102,26 @@ class LLMResponse(BaseModel):
 
 
 class LLMEngine:
+    _thread_state = threading.local()
+
+    @classmethod
+    def set_pending_compiled(
+        cls,
+        compiled: Optional[CompiledPrompt],
+        *,
+        llm_phase: str = "execution",
+    ) -> None:
+        cls._thread_state.pending_compiled = compiled
+        cls._thread_state.pending_phase = llm_phase
+
+    @classmethod
+    def _consume_pending_compiled(cls) -> tuple[Optional[CompiledPrompt], str]:
+        compiled = getattr(cls._thread_state, "pending_compiled", None)
+        llm_phase = getattr(cls._thread_state, "pending_phase", None) or "execution"
+        cls._thread_state.pending_compiled = None
+        cls._thread_state.pending_phase = None
+        return compiled, llm_phase
+
     @classmethod
     def locate_visual_target(
         cls,
@@ -324,33 +347,7 @@ class LLMEngine:
     def _extract_usage(usage_obj: Any) -> Dict[str, Any]:
         if usage_obj is None:
             return {}
-        prompt_details = getattr(usage_obj, "prompt_tokens_details", None)
-        completion_details = getattr(usage_obj, "completion_tokens_details", None)
-        raw_usage = None
-        if hasattr(usage_obj, "model_dump"):
-            try:
-                raw_usage = usage_obj.model_dump()
-            except Exception:
-                raw_usage = None
-        elif isinstance(usage_obj, dict):
-            raw_usage = dict(usage_obj)
-            prompt_details = raw_usage.get("prompt_tokens_details")
-            completion_details = raw_usage.get("completion_tokens_details")
-
-        def _get_int(obj: Any, key: str) -> int:
-            if obj is None:
-                return 0
-            val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
-            return int(val or 0)
-
-        return {
-            "prompt_tokens": _get_int(usage_obj, "prompt_tokens"),
-            "completion_tokens": _get_int(usage_obj, "completion_tokens"),
-            "total_tokens": _get_int(usage_obj, "total_tokens"),
-            "cached_tokens": _get_int(prompt_details, "cached_tokens"),
-            "reasoning_tokens": _get_int(completion_details, "reasoning_tokens"),
-            "raw_usage": raw_usage,
-        }
+        return extract_usage_telemetry(usage_obj)
 
     @staticmethod
     def _measure_messages(
@@ -423,6 +420,7 @@ class LLMEngine:
         model_name: Optional[str] = None,
         max_tokens: Optional[int] = None,
     ) -> Tuple[str, Optional[str]]:
+        compiled, llm_phase = cls._consume_pending_compiled()
         model_name = model_name or os.environ.get(
             "EXECUTION_MODELS_FULL", "openai/qwen.qwen3-235b-a22b-2507"
         )
@@ -435,6 +433,13 @@ class LLMEngine:
             if isinstance(messages, str)
             else messages
         )
+        if compiled is not None and (
+            not request_messages
+            or request_messages[0].get("role") != "system"
+            or request_messages[0].get("content") != compiled.system_text
+        ):
+            compiled = None
+
         mod = _trace_mod()
         clean_messages, attached_images = (
             mod.sanitize_messages_for_trace(request_messages)
@@ -442,6 +447,17 @@ class LLMEngine:
             else (request_messages, [])
         )
         msg_stats = cls._measure_messages(request_messages, attached_images)
+        base_url = os.environ.get("BASE_URL")
+        provider_name = "openai" if (not base_url or "api.openai.com" in base_url.lower()) else "openai_compatible"
+        trace_meta = compiled_trace_metadata(
+            compiled,
+            dynamic_chars=max(0, msg_stats["prompt_chars"] - msg_stats["system_chars"]),
+            system_chars=msg_stats["system_chars"],
+            provider=provider_name,
+            cache_capability_state="automatic_or_unknown",
+            rulebook_enabled=flag_enabled("ATLAS_RULEBOOK_ENABLED", True),
+            system_prompt_override=(compiled is None and msg_stats["system_chars"] > 0),
+        )
         resolved_max_tokens = (
             max_tokens if max_tokens is not None else _default_max_tokens()
         )
@@ -476,6 +492,8 @@ class LLMEngine:
                     _record_event(
                         "LLM",
                         "request_started",
+                        agent="browser",
+                        llm_phase=llm_phase,
                         model=model,
                         attempt=attempt + 1,
                         messages=clean_messages,
@@ -485,6 +503,7 @@ class LLMEngine:
                         response_format=kwargs["response_format"],
                         timeout_seconds=request_timeout,
                         **msg_stats,
+                        **trace_meta,
                     )
                     logger.debug(
                         "Calling browser model={} attempt={} messages={} prompt_chars={}",
@@ -512,6 +531,8 @@ class LLMEngine:
                     _record_event(
                         "LLM",
                         "response_received",
+                        agent="browser",
+                        llm_phase=llm_phase,
                         model=model,
                         response_model=getattr(response, "model", None),
                         response_id=getattr(response, "id", None),
@@ -524,6 +545,8 @@ class LLMEngine:
                         reasoning_content=reasoning_content or None,
                         reasoning_chars=len(reasoning_content),
                         usage=usage,
+                        rulebook_version=(compiled.rulebook_version if compiled else None),
+                        rulebook_hash=(compiled.rulebook_hash if compiled else None),
                     )
                     return (content or "{}"), finish_reason
                 except RunCancelledError:
@@ -533,6 +556,8 @@ class LLMEngine:
                     _record_event(
                         "LLM",
                         "response_failed",
+                        agent="browser",
+                        llm_phase=llm_phase,
                         model=model,
                         attempt=attempt + 1,
                         duration_ms=round((time.monotonic() - started) * 1000.0, 2),
@@ -541,6 +566,8 @@ class LLMEngine:
                         message_count=msg_stats["message_count"],
                         error_type=type(exc).__name__,
                         error=str(exc),
+                        rulebook_version=(compiled.rulebook_version if compiled else None),
+                        rulebook_hash=(compiled.rulebook_hash if compiled else None),
                     )
                     if isinstance(
                         exc, (litellm.BadRequestError, litellm.AuthenticationError)

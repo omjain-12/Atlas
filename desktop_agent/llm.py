@@ -9,10 +9,14 @@ from enum import Enum
 from pydantic import BaseModel, Field, ValidationError
 from openai import OpenAI
 from dotenv import load_dotenv
+from agent.rulebook import compiled_trace_metadata, extract_usage_telemetry
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
+from capabilities.runtime_flags import flag_enabled
 from .models import ToolCall, ExecutionError, ErrorType
 from .tracer import record_event
-from .prompts import SYSTEM_PROMPT
+from .prompts import SYSTEM_PROMPT, get_desktop_system_prompt
+
+_INITIAL_SYSTEM_PROMPT = SYSTEM_PROMPT
 
 
 load_dotenv()
@@ -230,24 +234,10 @@ class LLMEngine:
             )
 
     @staticmethod
-    def _extract_usage(response: Any) -> tuple[Dict[str, int], Optional[Dict[str, Any]]]:
-        usage_obj = getattr(response, "usage", None)
-        prompt_details = getattr(usage_obj, "prompt_tokens_details", None) if usage_obj else None
-        completion_details = getattr(usage_obj, "completion_tokens_details", None) if usage_obj else None
-        raw_usage = None
-        if usage_obj is not None and hasattr(usage_obj, "model_dump"):
-            try:
-                raw_usage = usage_obj.model_dump()
-            except Exception:
-                raw_usage = None
-        usage = {
-            "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
-            "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
-            "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
-            "cached_tokens": int(getattr(prompt_details, "cached_tokens", 0) or 0),
-            "reasoning_tokens": int(getattr(completion_details, "reasoning_tokens", 0) or 0),
-        }
-        return usage, raw_usage
+    def _extract_usage(response: Any) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        telemetry = extract_usage_telemetry(getattr(response, "usage", None))
+        raw_usage = telemetry.pop("raw_usage", None)
+        return telemetry, raw_usage
 
     @classmethod
     def call(
@@ -294,20 +284,46 @@ class LLMEngine:
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
             ]
 
+        if SYSTEM_PROMPT != _INITIAL_SYSTEM_PROMPT:
+            sys_content = SYSTEM_PROMPT
+            compiled = None
+            rb_enabled = flag_enabled("ATLAS_RULEBOOK_ENABLED", True)
+            is_override = True
+        else:
+            sys_content, compiled = get_desktop_system_prompt()
+            rb_enabled = flag_enabled("ATLAS_RULEBOOK_ENABLED", True)
+            is_override = False
+
+        base_url = os.environ.get("BASE_URL")
+        provider_name = "openai" if (not base_url or "api.openai.com" in base_url.lower()) else "openai_compatible"
+        trace_meta = compiled_trace_metadata(
+            compiled,
+            dynamic_chars=len(prompt),
+            system_chars=len(sys_content),
+            provider=provider_name,
+            cache_capability_state="automatic_or_unknown",
+            rulebook_enabled=rb_enabled,
+            system_prompt_override=is_override,
+        )
+
         started = time.monotonic()
         record_event(
-            "LLM", "request_started", model=model_name, system_prompt=SYSTEM_PROMPT,
+            "LLM", "request_started",
+            agent="desktop",
+            llm_phase="execution",
+            model=model_name, system_prompt=sys_content,
             prompt=prompt, image_path=image_path,
             max_tokens=resolved_max_tokens,
-            system_chars=len(SYSTEM_PROMPT),
+            system_chars=len(sys_content),
             prompt_chars=len(prompt),
-            total_prompt_chars=len(SYSTEM_PROMPT) + len(prompt),
+            total_prompt_chars=len(sys_content) + len(prompt),
+            **trace_meta,
         )
         try:
             request = {
                 "model": model_name,
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": sys_content},
                     {"role": "user", "content": content},
                 ],
                 "temperature": 0.0,
@@ -354,6 +370,8 @@ class LLMEngine:
             record_event(
                 "LLM",
                 "response_received",
+                agent="desktop",
+                llm_phase="execution",
                 model=model_name,
                 response_model=getattr(response, "model", None),
                 response_id=getattr(response, "id", None),
@@ -366,6 +384,8 @@ class LLMEngine:
                 raw_chars=len(raw) if isinstance(raw, str) else 0,
                 reasoning_content=reasoning_content or None,
                 reasoning_chars=len(reasoning_content),
+                rulebook_version=(compiled.rulebook_version if compiled else None),
+                rulebook_hash=(compiled.rulebook_hash if compiled else None),
             )
             return raw, finish_reason
         except RunCancelledError:
@@ -374,10 +394,14 @@ class LLMEngine:
             record_event(
                 "LLM",
                 "response_failed",
+                agent="desktop",
+                llm_phase="execution",
                 model=model_name,
                 duration_ms=round((time.monotonic() - started) * 1000.0, 2),
                 error_type=type(error).__name__,
                 error=str(error),
+                rulebook_version=(compiled.rulebook_version if compiled else None),
+                rulebook_hash=(compiled.rulebook_hash if compiled else None),
             )
             raise
 

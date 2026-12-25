@@ -101,9 +101,10 @@ def compile_prompt(
     active_rulebook = rulebook if rulebook is not None else get_rulebook()
 
     normalized_skills = tuple(dict.fromkeys(str(s).strip() for s in skill_ids if str(s).strip()))
-    canonical_tools = tools_spec.strip()
+    canonical_tools = tools_spec.strip() if isinstance(tools_spec, str) else ""
+    raw_tool_hash = tool_schema_hash.strip() if isinstance(tool_schema_hash, str) else ""
     computed_tool_hash = (
-        tool_schema_hash.strip()
+        raw_tool_hash
         or (hashlib.sha256(canonical_tools.encode("utf-8")).hexdigest()[:16] if canonical_tools else "")
     )
 

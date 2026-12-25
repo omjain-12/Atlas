@@ -18,7 +18,13 @@ class ContextManager:
         messages: MessageManager,
     ) -> List[Dict[str, Any]]:
         if registry and not getattr(messages, "tools_spec", "") and hasattr(registry, "describe_compact"):
-            messages.tools_spec = registry.describe_compact(include_all=True)
+            raw_spec = registry.describe_compact(include_all=True)
+            if isinstance(raw_spec, str):
+                messages.tools_spec = raw_spec
+            if hasattr(registry, "tools_schema_hash") and not getattr(messages, "tool_schema_hash", ""):
+                raw_hash = registry.tools_schema_hash(include_all=True)
+                if isinstance(raw_hash, str):
+                    messages.tool_schema_hash = raw_hash
         current_state = ContextManager.build_state_prompt(state, registry)
         result = messages.build(current_state)
         if registry.runtime.pending_image:
