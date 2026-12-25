@@ -225,7 +225,7 @@ class ConversationModel:
             raise ValueError("ATLAS_CONVERSATION_MODEL is not configured.")
         self.model_name = model_name
         client = self._get_client()
-        timeout_sec = max(0.05, float(os.environ.get("ATLAS_CONVERSATION_TIMEOUT_MS", "1500")) / 1000.0)
+        timeout_sec = max(0.05, float(os.environ.get("ATLAS_CONVERSATION_TIMEOUT_MS", "8000")) / 1000.0)
         max_tokens = max(64, int(os.environ.get("ATLAS_CONVERSATION_MAX_TOKENS", "512")))
 
         def invoke() -> Any:
