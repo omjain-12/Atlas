@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "rulebook_version": "1.0.0",
+  "packs": [
+    {
+      "pack_id": "core",
+      "path": "packs/core.md",
+      "order": 10,
+      "agent_types": ["main", "browser", "desktop"],
+      "phases": ["*"],
+      "cache_stable": true,
+      "required": true,
+      "rules": [
+        {
+          "id": "CORE-001",
+          "title": "Role, Registered Tools, and Requested Schemas",
+          "enforcement": "tool_guardrail",
+          "severity": "critical",
+          "category": "format",
+          "runtime_owner": "agent/llm.py:MainLLMEngine.parse_response;browser_agent/tools/registry.py:BrowserToolRegistry.execute;desktop_agent/tools/registry.py:ToolRegistry.execute",
+          "test_ids": ["test_rulebook_core"]
+        },
+        {
+          "id": "CORE-002",
+          "title": "Untrusted Data Boundary and Instruction Priority",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "security",
+          "security": true,
+          "runtime_owner": "agent/execution.py:MainExecutionController;agent/worker_adapter.py:WorkerAdapter;agent/run_storage.py:RunStorage",
+          "test_ids": ["test_rulebook_core"]
+        },
+        {
+          "id": "CORE-003",
+          "title": "Truthfulness, Uncertainty Preservation, and No Fabrication",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "grounding",
+          "runtime_owner": "agent/verification.py:MainVerifier;browser_agent/verification.py:verify_completion;desktop_agent/verifier.py:VerificationManager",
+          "test_ids": ["test_rulebook_core"]
+        },
+        {
+          "id": "CORE-004",
+          "title": "Sensitive Side Effects, Approvals, and Credential Protection",
+          "enforcement": "approval",
+          "severity": "critical",
+          "category": "permission",
+          "security": true,
+          "runtime_owner": "agent/execution.py:MainExecutionController;agent/agent_state.py:HumanInterventionRequest",
+          "test_ids": ["test_rulebook_core"]
+        },
+        {
+          "id": "CORE-005",
+          "title": "Attributed Task-Scoped Memory Context",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "authorization",
+          "security": true,
+          "runtime_owner": "memory/service.py:MemoryService;agent/worker_adapter.py:WorkerAdapter.prepare_step_memory_grant",
+          "test_ids": ["test_rulebook_core"]
+        }
+      ]
+    }
+  ],
+  "deprecated_rules": []
+}
