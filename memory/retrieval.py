@@ -20,6 +20,7 @@ from .graph import (
 )
 from .longterm.indexing import render_memory_text, sanitize_fts_query
 from .longterm.store import SQLiteMemoryStore, row_to_memory
+from .longterm.vector import SQLiteVectorSearchProvider, VectorHit
 from .models import (
     ConflictNote,
     ContactRef,
@@ -30,7 +31,9 @@ from .models import (
     RelationPath,
     RetrievalRequest,
     RetrievedFact,
+    SemanticCandidate,
 )
+from .embeddings import EmbedderProtocol
 from .policy import mask_contact_value
 from .registry import canonical_predicate
 from .resolution import parse_source_timestamp
@@ -79,6 +82,8 @@ def retrieve_memory_bundle(
     *,
     cache: Optional[BundleCache] = None,
     metrics: Optional[MemoryMetrics] = None,
+    semantic_embedder: Optional[EmbedderProtocol] = None,
+    semantic_search_enabled: bool = False,
 ) -> MemoryContextBundle:
     """Execute bounded selective retrieval and return an attributed MemoryContextBundle."""
     t0 = time.perf_counter()
@@ -144,6 +149,25 @@ def retrieve_memory_bundle(
 
     plan = build_effective_query_plan(req, settings, readable_workspaces=eff_workspaces)
     mode = plan.effective_mode
+    semantic_requested = plan.semantic_mode in {"shadow", "hybrid"}
+    semantic_hits: List[VectorHit] = []
+    semantic_candidates: List[SemanticCandidate] = []
+    semantic_unavailable = False
+    if semantic_requested:
+        if not semantic_search_enabled or semantic_embedder is None:
+            semantic_unavailable = True
+        elif mode != "contact" and plan.semantic_query.strip():
+            try:
+                semantic_hits = SQLiteVectorSearchProvider(
+                    store, semantic_embedder.profile_id
+                ).search_scoped(
+                    owner_id=principal.owner_id,
+                    workspace_ids=eff_workspaces,
+                    query_vector=semantic_embedder.encode_query(plan.semantic_query),
+                    limit=30,
+                )
+            except (RuntimeError, ValueError):
+                semantic_unavailable = True
     if mode == "disabled":
         if metrics:
             metrics.routes_used["disabled"] = metrics.routes_used.get("disabled", 0) + 1
@@ -176,7 +200,9 @@ def retrieve_memory_bundle(
                 query_plan=plan,
             )
 
-    if cache is not None and mode != "inspect":
+    if semantic_unavailable:
+        semantic_candidates = []
+    if cache is not None and mode != "inspect" and not semantic_requested:
         cached = cache.get(
             req,
             scope_state.mutation_generation,
@@ -192,7 +218,7 @@ def retrieve_memory_bundle(
             if metrics:
                 metrics.cache_hits += 1
             return cached
-    if cache is not None and metrics:
+    if cache is not None and metrics and not semantic_requested:
         metrics.cache_misses += 1
 
     if mode == "inspect":
@@ -732,6 +758,43 @@ def retrieve_memory_bundle(
                                         (50, sm, sr["rendered_text"], _source_class_for_memory(con, sm))
                                     )
 
+        if semantic_hits and not semantic_unavailable:
+            hit_by_ws: Dict[Tuple[str, str], VectorHit] = {}
+            for hit in semantic_hits:
+                if hit.workspace_id in eff_workspaces:
+                    hit_by_ws[(hit.workspace_id, hit.memory_id)] = hit
+            for (ws, memory_id), hit in hit_by_ws.items():
+                row = con.execute(
+                    """
+                    SELECT m.*, se.rendered_text
+                    FROM memories m JOIN search_entries se
+                      ON se.owner_id = m.owner_id AND se.workspace_id = m.workspace_id
+                     AND se.memory_id = m.memory_id AND se.source_revision = m.revision
+                    WHERE m.owner_id = ? AND m.workspace_id = ? AND m.memory_id = ?
+                      AND m.index_policy = 'normal' AND m.use_scope != 'response_default'
+                      AND m.lifecycle IN ('current', 'historical')
+                      AND (m.expires_at IS NULL OR m.expires_at > ?);
+                    """,
+                    (principal.owner_id, ws, memory_id, now_iso),
+                ).fetchone()
+                if row is None:
+                    continue
+                mem = row_to_memory(row)
+                semantic_candidates.append(
+                    SemanticCandidate(
+                        memory_id=mem.memory_id,
+                        revision=mem.revision,
+                        workspace_id=ws,
+                        score=hit.score,
+                        profile_id=hit.profile_id,
+                    )
+                )
+                if plan.semantic_mode == "hybrid" and mem.memory_id not in seen_mem_ids:
+                    seen_mem_ids.add(mem.memory_id)
+                    facts_pool.append(
+                        (int(60 + max(0.0, hit.score) * 20), mem, row["rendered_text"], _source_class_for_memory(con, mem))
+                    )
+
     if mode == "contact" and not contact_refs and not conflicts and not missing_info:
         missing_info.append("No unambiguous contact record found for the requested recipient.")
 
@@ -745,6 +808,8 @@ def retrieve_memory_bundle(
         and not missing_info
     ):
         missing_info.append("no_matching_memory")
+    if semantic_unavailable and semantic_requested:
+        missing_info.append("semantic_unavailable_fell_back_to_lexical")
 
     final_ambiguous_slots = sorted(agg_ambiguous_slots)
     final_missing_slots = [s for s in dict.fromkeys(agg_missing_slots) if s not in agg_resolved_slots]
@@ -870,10 +935,13 @@ def retrieve_memory_bundle(
         resolved_slots=agg_resolved_slots,
         missing_slots=final_missing_slots,
         query_plan=plan,
+        semantic_candidates=semantic_candidates,
+        semantic_injected=bool(plan.semantic_mode == "hybrid" and semantic_candidates),
     )
 
     if (
         cache is not None
+        and not semantic_requested
         and not conflicts
         and not missing_info
         and not traversal_incomplete

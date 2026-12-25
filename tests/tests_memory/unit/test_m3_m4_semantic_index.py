@@ -16,6 +16,7 @@ from memory import (
     MemorySettingsUpdate,
     PrincipalScope,
     ProposedNote,
+    RetrievalRequest,
     semantic_shadow_search,
 )
 from memory.longterm.vector import SQLiteVectorSearchProvider, pack_vector
@@ -118,6 +119,61 @@ def test_active_profile_auto_enqueues_after_canonical_capture(tmp_path: Path) ->
         assert job is not None and job["profile_id"] == embedder.profile_id
         assert job["dep_signature"]
         assert worker.process_batch(limit=2)["attached"] == 1
+    finally:
+        svc.store.close()
+
+
+def test_semantic_shadow_and_hybrid_modes_are_explicit_and_scoped(tmp_path: Path) -> None:
+    svc, principal = _service(tmp_path)
+    try:
+        embedder = HashEmbedder(dimensions=16)
+        svc.configure_semantic_index(
+            embedder, activate=True, enable_search=True, workspace_id="work"
+        )
+        receipt = _save_note(svc, principal, "The user enjoys distributed systems", 1)
+        assert svc.run_semantic_index_batch(limit=4)["attached"] == 1
+        shadow = svc.retrieve(
+            RetrievalRequest(
+                principal=principal,
+                topic_query="a phrase with no lexical overlap",
+                semantic_query="distributed systems",
+                semantic_mode="shadow",
+            )
+        )
+        assert shadow.semantic_candidates
+        assert shadow.semantic_injected is False
+        assert receipt.saved_ids[0] not in {fact.memory_id for fact in shadow.facts}
+        hybrid = svc.retrieve(
+            RetrievalRequest(
+                principal=principal,
+                topic_query="a phrase with no lexical overlap",
+                semantic_query="distributed systems",
+                semantic_mode="hybrid",
+            )
+        )
+        assert hybrid.semantic_injected is True
+        assert receipt.saved_ids[0] in {fact.memory_id for fact in hybrid.facts}
+    finally:
+        svc.store.close()
+
+
+def test_semantic_request_falls_back_when_activation_is_disabled(tmp_path: Path) -> None:
+    svc, principal = _service(tmp_path)
+    try:
+        embedder = HashEmbedder(dimensions=16)
+        svc.configure_semantic_index(embedder, activate=True, workspace_id="work")
+        _save_note(svc, principal, "Semantic indexing exists but is not active", 1)
+        result = svc.retrieve(
+            RetrievalRequest(
+                principal=principal,
+                topic_query="unrelated lexical query",
+                semantic_query="semantic indexing",
+                semantic_mode="hybrid",
+            )
+        )
+        assert result.semantic_candidates == []
+        assert result.semantic_injected is False
+        assert "semantic_unavailable_fell_back_to_lexical" in result.missing_information
     finally:
         svc.store.close()
 

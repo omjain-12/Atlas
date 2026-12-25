@@ -15,6 +15,7 @@ from ..embeddings import normalize_vector
 class VectorHit:
     memory_id: str
     source_revision: int
+    workspace_id: str
     score: float
     profile_id: str
 
@@ -162,7 +163,7 @@ class SQLiteVectorSearchProvider:
         with self.store.read_connection() as con:
             rows = con.execute(
                 f"""
-                SELECT sv.memory_id, sv.source_revision, sv.profile_id, sv.dimensions,
+                SELECT sv.workspace_id, sv.memory_id, sv.source_revision, sv.profile_id, sv.dimensions,
                        sv.vector_blob, sv.content_hash, sv.search_generation,
                        se.source_revision AS indexed_revision, se.rendered_text,
                        ms.search_generation AS current_generation
@@ -194,7 +195,12 @@ class SQLiteVectorSearchProvider:
                     continue
                 score = sum(a * b for a, b in zip(query, vector))
                 if math.isfinite(score):
-                    hits.append(VectorHit(str(row["memory_id"]), int(row["source_revision"]), float(score), self.profile_id))
+                    hits.append(
+                        VectorHit(
+                            str(row["memory_id"]), int(row["source_revision"]),
+                            str(row["workspace_id"]), float(score), self.profile_id,
+                        )
+                    )
         hits.sort(key=lambda item: (-item.score, item.memory_id))
         return hits[:limit]
 

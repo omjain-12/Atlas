@@ -16,6 +16,7 @@ from .controls import (
     manage_learning_rule,
     reveal_contact_value,
 )
+from .embeddings import EmbedderProtocol
 from .extraction import (
     AtlasMemoryLLM,
     MemoryLLMProtocol,
@@ -23,6 +24,7 @@ from .extraction import (
     deterministic_parse_controls_and_explicit_saves,
 )
 from .grants import GrantManager
+from .index_worker import EmbeddingIndexWorker
 from .longterm.store import SQLiteMemoryStore
 from .models import (
     CaptureRequest,
@@ -107,6 +109,8 @@ class MemoryService:
         clock: Callable[[], str] = utc_now_iso,
         journal_mode: str = "WAL",
         max_auto_history_per_slot: int = 3,
+        semantic_embedder: Optional[EmbedderProtocol] = None,
+        semantic_search_enabled: bool = False,
     ) -> None:
         self.clock = clock
         self.default_owner_id = owner_id or resolve_local_owner_id()
@@ -129,6 +133,11 @@ class MemoryService:
         self.grants = GrantManager(self.store, metrics=self.metrics)
         self._lock = threading.RLock()
         self._on_invalidate_callbacks: List[Callable[[str, str, Optional[str], List[str]], None]] = []
+        self.semantic_embedder = semantic_embedder
+        self.semantic_search_enabled = bool(semantic_search_enabled and semantic_embedder is not None)
+        self.semantic_worker = (
+            EmbeddingIndexWorker(self.store, semantic_embedder) if semantic_embedder is not None else None
+        )
 
     def default_principal(
         self,
@@ -524,7 +533,12 @@ class MemoryService:
     def retrieve(self, request: RetrievalRequest) -> MemoryContextBundle:
         try:
             return retrieve_memory_bundle(
-                self.store, request, cache=self.bundle_cache, metrics=self.metrics
+                self.store,
+                request,
+                cache=self.bundle_cache,
+                metrics=self.metrics,
+                semantic_embedder=self.semantic_embedder,
+                semantic_search_enabled=self.semantic_search_enabled,
             )
         except MemoryUnavailableError:
             return MemoryContextBundle(
@@ -536,6 +550,29 @@ class MemoryService:
                 unavailable=True,
                 missing_information=["memory_db_unavailable"],
             )
+
+    def configure_semantic_index(
+        self,
+        embedder: EmbedderProtocol,
+        *,
+        activate: bool = False,
+        enable_search: bool = False,
+        workspace_id: Optional[str] = None,
+    ) -> None:
+        self.semantic_embedder = embedder
+        self.semantic_worker = EmbeddingIndexWorker(self.store, embedder)
+        self.semantic_worker.ensure_profile()
+        self.semantic_search_enabled = bool(enable_search)
+        if activate:
+            ws = workspace_id or self.default_workspace_id
+            self.store.set_active_embedding_profile(
+                self.default_owner_id, ws, embedder.profile_id
+            )
+
+    def run_semantic_index_batch(self, *, limit: int = 8) -> Dict[str, int]:
+        if self.semantic_worker is None:
+            return {"claimed": 0, "processed": 0, "attached": 0, "failed": 0}
+        return self.semantic_worker.process_batch(limit=limit)
 
     def inspect(self, request: InspectRequest) -> MemoryPage:
         return inspect_memories(self.store, request)

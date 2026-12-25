@@ -64,6 +64,7 @@ RetrievalMode = Literal[
     "inspect",
     "search",
 ]
+SemanticMode = Literal["disabled", "shadow", "hybrid"]
 RetentionMode = Literal["normal", "no_save", "temporary"]
 DiagnosticMode = Literal["minimized", "off", "verbose_ephemeral"]
 PolicyAssessment = Literal[
@@ -691,6 +692,7 @@ class MemoryQueryPlan(BaseModel):
     raw_user_query: str = ""
     lexical_query: Optional[str] = None
     semantic_query: str = ""
+    semantic_mode: SemanticMode = "disabled"
     target_entities: List[str] = Field(default_factory=list)
     target_predicates: List[str] = Field(default_factory=list)
     required_slots: List[RequiredSlot] = Field(default_factory=list)
@@ -719,6 +721,7 @@ class RetrievalRequest(BaseModel):
     raw_user_query: Optional[str] = None
     lexical_query: Optional[str] = None
     semantic_query: Optional[str] = None
+    semantic_mode: SemanticMode = "disabled"
     required_slots: List[Union[RequiredSlot, str]] = Field(default_factory=list)
     allowed_context_kinds: List[ContextKind] = Field(
         default_factory=lambda: ["real_world", "general_reference"]
@@ -788,6 +791,14 @@ class ConflictNote(BaseModel):
     candidate_memory_ids: List[str] = Field(default_factory=list)
 
 
+class SemanticCandidate(BaseModel):
+    memory_id: str
+    revision: int
+    workspace_id: str
+    score: float
+    profile_id: str
+
+
 class MemoryContextBundle(BaseModel):
     bundle_id: str = Field(default_factory=lambda: new_id("bnd"))
     owner_id: str
@@ -813,6 +824,8 @@ class MemoryContextBundle(BaseModel):
     resolved_slots: Dict[str, Any] = Field(default_factory=dict)
     missing_slots: List[str] = Field(default_factory=list)
     query_plan: Optional[MemoryQueryPlan] = None
+    semantic_candidates: List[SemanticCandidate] = Field(default_factory=list)
+    semantic_injected: bool = False
 
 
 class StepMemoryRequest(BaseModel):
