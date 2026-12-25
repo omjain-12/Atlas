@@ -1,0 +1,400 @@
+"""Shared turn runtime for conversation, memory and MainAgent execution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+import re
+import time
+from typing import Any, Optional
+
+from memory.extraction import deterministic_parse_controls_and_explicit_saves
+from memory.models import (
+    CaptureRequest,
+    ChatMessageContext,
+    MemoryContextBundle,
+    MemoryTurnRequest,
+    PrincipalScope,
+    RetrievalRequest,
+)
+from memory.query_planning import build_memory_query_plan, infer_memory_intent
+
+from .agent_state import AgentStatus, MainTaskResult, OutcomeEvaluation, TokenUsage, UserMessage
+from .conversation import ConversationModel, MemoryOnlyConversation, render_memory_bundle
+
+
+_ACTION_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|launch|close|send|write|create|edit|delete|download|upload|browse|search\s+(?:the\s+)?web|book|schedule|run|execute|click|navigate|find)\b",
+    re.IGNORECASE,
+)
+
+
+def _conversation_config(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(1, value)
+
+
+@dataclass
+class RuntimeUsage:
+    model_calls: int = 0
+    memory_calls: int = 0
+    tokens: int = 0
+
+
+@dataclass
+class RuntimeMetrics:
+    direct_handlers: int = 0
+    conversation_model_calls: int = 0
+    memory_tool_calls: int = 0
+    main_agent_entries: int = 0
+    responses: int = 0
+    clarifications: int = 0
+    handoffs: int = 0
+    latency_ms: list[float] = field(default_factory=list)
+
+    @property
+    def p50_latency_ms(self) -> float:
+        return _percentile(self.latency_ms, 0.50)
+
+    @property
+    def p95_latency_ms(self) -> float:
+        return _percentile(self.latency_ms, 0.95)
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))
+    return float(ordered[index])
+
+
+class AtlasRuntime:
+    """Single ingress boundary shared by both Atlas frontends."""
+
+    def __init__(self, main_agent: Any, *, memory_service: Any = None, conversation_model: Any = None) -> None:
+        self.main_agent = main_agent
+        self.memory_service = memory_service or getattr(main_agent, "_memory_service", None)
+        self._conversation_model = conversation_model
+        self.last_route = "direct"
+        self.last_usage = RuntimeUsage()
+        self.metrics = RuntimeMetrics()
+
+    @property
+    def principal(self) -> Optional[PrincipalScope]:
+        principal = getattr(self.main_agent, "_principal", None)
+        if principal is not None:
+            return principal
+        if self.memory_service is None:
+            return None
+        return self.memory_service.default_principal()
+
+    def _recent_turns(self) -> list[ChatMessageContext]:
+        state = self.main_agent.get_state() if hasattr(self.main_agent, "get_state") else None
+        history = list(getattr(state, "chat_history", []) or []) if state is not None else []
+        return [ChatMessageContext(role="user", content=str(item.content)[:1200]) for item in history[-4:]]
+
+    def _result(self, text: str, *, route: str = "direct", waiting: bool = False) -> MainTaskResult:
+        state = self.main_agent.get_state()
+        state.status = AgentStatus.WAITING_FOR_HUMAN if waiting else AgentStatus.COMPLETED
+        state.final_answer = text
+        self.last_route = route
+        return MainTaskResult(
+            session_id=state.session_id,
+            status=state.status,
+            summary=text,
+            answer=text,
+            objective=state.task.objective,
+            outcome=OutcomeEvaluation(objective_achieved=not waiting, evidence=[]),
+            errors=list(state.errors),
+            trace_path=state.trace_path,
+            token_usage=state.token_usage.model_copy() if hasattr(state.token_usage, "model_copy") else TokenUsage(),
+            memory_receipts=list(state.memory_receipts),
+        )
+
+    def _memory_enabled(self, principal: Optional[PrincipalScope]) -> bool:
+        if self.memory_service is None or principal is None:
+            return False
+        try:
+            settings = self.memory_service.get_settings(principal)
+            return bool(settings.memory_enabled and settings.retrieval_enabled)
+        except Exception:
+            return False
+
+    def _direct_memory_answer(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> Optional[str]:
+        if not self._memory_enabled(principal) or principal is None:
+            return None
+        intent = infer_memory_intent(text)
+        if (
+            not intent.is_memory_question
+            or intent.is_inspect_request
+            or intent.mode_hint not in {"exact", "contact"}
+            or not intent.target_predicates
+        ):
+            return None
+        plan = build_memory_query_plan(
+            MemoryTurnRequest(
+                principal=principal,
+                task_id=getattr(self.main_agent.get_state(), "session_id", ""),
+                turn_id=turn_id,
+                raw_user_text=text,
+                requested_purpose="conversation",
+                retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+            )
+        )
+        bundle = self.memory_service.retrieve(
+            RetrievalRequest(
+                principal=principal,
+                task_id=plan.task_id,
+                turn_id=plan.turn_id,
+                purpose="conversation",
+                explicit_entity_refs=list(plan.target_entities),
+                target_predicates=list(plan.target_predicates),
+                topic_query=plan.raw_user_query,
+                raw_user_query=plan.raw_user_query,
+                lexical_query=plan.lexical_query,
+                semantic_query=plan.semantic_query,
+                semantic_mode=getattr(self.memory_service, "semantic_default_mode", "disabled"),
+                required_slots=list(plan.required_slots),
+                allowed_context_kinds=list(plan.allowed_context_kinds),
+                contact_access_intent=plan.contact_access_intent,
+                include_history=plan.history_requested,
+                temporal_filter=plan.temporal_filter,
+                token_budget=plan.token_budget,
+                mode_hint=plan.mode_hint,
+                query_plan=plan,
+            )
+        )
+        if bundle.unavailable or bundle.conflicts or bundle.missing_slots:
+            return None
+        records = [*bundle.preferences, *bundle.facts]
+        if len(records) != 1:
+            return None
+        record = records[0]
+        return f"{record.rendered_claim} (memory reference {record.memory_id}@{record.revision})"
+
+    def _apply_control(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> Optional[MainTaskResult]:
+        if self.memory_service is None or principal is None:
+            return None
+        proposal = deterministic_parse_controls_and_explicit_saves(text)
+        if proposal is None or (
+            proposal.control_kind == "none"
+            and not (proposal.proposed_assertions or proposal.proposed_notes or proposal.proposed_entities)
+        ):
+            return None
+        receipt, service_proposal = self.memory_service.interpret_turn_controls(
+            principal,
+            conversation_id=self.main_agent.get_state().session_id,
+            message_pos=int(turn_id or 1),
+            user_message=text,
+            recent_turns=self._recent_turns(),
+        )
+        proposal = service_proposal or proposal
+        if receipt is None:
+            if proposal is not None and (
+                proposal.proposed_assertions or proposal.proposed_notes or proposal.proposed_entities
+            ):
+                receipt = self.memory_service.capture(
+                    CaptureRequest(
+                        principal=principal,
+                        conversation_id=self.main_agent.get_state().session_id,
+                        message_pos=int(turn_id or 1),
+                        source_text=text,
+                        retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+                        recent_turns=self._recent_turns(),
+                        precomputed_proposal=proposal,
+                    )
+                )
+                self.main_agent.get_state().memory_receipts.append(receipt.model_dump(mode="json"))
+                if not proposal.has_task_component:
+                    changed = len(
+                        set(receipt.saved_ids) | set(receipt.updated_ids) | set(receipt.corroborated_ids)
+                    )
+                    self._record_turn(text)
+                    if changed:
+                        return self._result(f"Saved to memory ({changed} item(s)).", route="direct")
+                    if receipt.clarifications:
+                        return self._result(" ".join(receipt.clarifications), route="direct", waiting=True)
+                    return self._result("No new memory was saved.", route="direct")
+        if receipt is None:
+            return None
+        self.main_agent.get_state().memory_receipts.append(receipt.model_dump(mode="json"))
+        if receipt.status == "clarification_required":
+            self._record_turn(text)
+            return self._result(receipt.reply_text, route="direct", waiting=True)
+        if not proposal.has_task_component:
+            self._record_turn(text)
+            return self._result(receipt.reply_text, route="direct")
+        return None
+
+    def _conversation(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> MainTaskResult:
+        model = self._conversation_model or ConversationModel()
+        if principal is None or self.memory_service is None or not self._memory_enabled(principal):
+            decision, tokens = model.decide(
+                text,
+                self._recent_turns(),
+                current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
+                retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+            )
+            self.last_usage = RuntimeUsage(model_calls=1, tokens=tokens)
+            if decision.disposition == "respond":
+                self._record_turn(text)
+                return self._result(decision.response_text or "", route="conversation")
+            if decision.disposition == "clarify":
+                self._record_turn(text)
+                return self._result(
+                    decision.clarification_question or "Could you clarify that?",
+                    route="conversation",
+                    waiting=True,
+                )
+            if decision.memory_request is not None:
+                self._record_turn(text)
+                return self._result(
+                    "Memory is not available in this session, so I cannot answer that from saved information.",
+                    route="conversation",
+                    waiting=True,
+                )
+            return self._run_main(text)
+        lane = MemoryOnlyConversation(
+            self.memory_service,
+            principal,
+            model,
+            max_memory_calls=_conversation_config("ATLAS_CONVERSATION_MAX_MEMORY_CALLS", 2),
+        )
+        decision, bundle, tokens = lane.decide(
+            text,
+            self._recent_turns(),
+            conversation_id=self.main_agent.get_state().session_id,
+            turn_id=turn_id,
+            current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
+            retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+        )
+        self.last_usage = RuntimeUsage(model_calls=1 + (1 if bundle is not None else 0), memory_calls=lane.memory_calls, tokens=tokens)
+        if bundle is not None:
+            state = self.main_agent.get_state()
+            state.ephemeral_memory_bundle = bundle
+            state.memory_bundle_id = bundle.bundle_id
+            state.memory_generation = bundle.generation
+            state.memory_deletion_generation = bundle.deletion_generation
+        if decision.disposition == "respond":
+            self._record_turn(text)
+            return self._result(decision.response_text or "", route="conversation")
+        if decision.disposition == "clarify":
+            self._record_turn(text)
+            return self._result(decision.clarification_question or "Could you clarify that?", route="conversation", waiting=True)
+        if bundle is not None and not self._within_handoff_budget(bundle):
+            self._record_turn(text)
+            return self._result(
+                "That request needs more memory context than this turn can safely hand off. Could you narrow it down?",
+                route="conversation",
+                waiting=True,
+            )
+        return self._run_main(text, bundle=bundle)
+
+    def _run_main(self, text: str, *, bundle: Optional[MemoryContextBundle] = None) -> MainTaskResult:
+        state = self.main_agent.get_state()
+        if bundle is not None:
+            state.ephemeral_memory_bundle = bundle
+            state.memory_bundle_id = bundle.bundle_id
+            state.memory_generation = bundle.generation
+            state.memory_deletion_generation = bundle.deletion_generation
+        self.last_route = "main"
+        return self.main_agent.run(text)
+
+    @staticmethod
+    def _within_handoff_budget(bundle: MemoryContextBundle) -> bool:
+        try:
+            max_bytes = max(1024, int(os.environ.get("ATLAS_HANDOFF_MAX_BYTES", "12000")))
+        except (TypeError, ValueError):
+            max_bytes = 12000
+        payload = json.dumps(render_memory_bundle(bundle), ensure_ascii=False).encode("utf-8")
+        return len(payload) <= max_bytes
+
+    def handle_turn(self, user_text: str) -> MainTaskResult:
+        started = time.perf_counter()
+        self.last_usage = RuntimeUsage()
+        text = (user_text or "").strip()
+        if not text:
+            self._record_metrics(started, "direct", direct=True, clarification=True)
+            return self._result("Please enter a request.", route="direct", waiting=True)
+        state = self.main_agent.get_state()
+        turn_id = self._next_turn_id(state)
+        principal = self.principal
+        control_result = self._apply_control(text, principal, turn_id=turn_id)
+        if control_result is not None:
+            self._record_metrics(started, self.last_route, direct=True, clarification=control_result.status == AgentStatus.WAITING_FOR_HUMAN)
+            return control_result
+        state_status = getattr(state.status, "value", state.status)
+        if state.plan and state_status not in {"COMPLETED", "FAILED", "CANCELLED", "IDLE"}:
+            result = self._run_main(text)
+            self._record_metrics(started, "main", handoff=True)
+            return result
+        try:
+            direct_memory = self._direct_memory_answer(text, principal, turn_id=turn_id)
+        except Exception:
+            direct_memory = None
+        if direct_memory is not None:
+            self.last_usage.memory_calls = 1
+            self._record_turn(text)
+            result = self._result(direct_memory, route="direct")
+            self._record_metrics(started, "direct", direct=True)
+            return result
+        if _ACTION_RE.search(text):
+            result = self._run_main(text)
+            self._record_metrics(started, "main", handoff=True)
+            return result
+        try:
+            result = self._conversation(text, principal, turn_id=turn_id)
+            route = self.last_route
+            self._record_metrics(
+                started,
+                route,
+                clarification=result.status == AgentStatus.WAITING_FOR_HUMAN,
+                handoff=route == "main",
+            )
+            return result
+        except Exception as exc:
+            if _ACTION_RE.search(text):
+                result = self._run_main(text)
+                self._record_metrics(started, "main", handoff=True)
+                return result
+            self._record_turn(text)
+            self._record_metrics(started, "conversation", clarification=True)
+            return self._result(f"I couldn't process that request: {exc}", route="conversation", waiting=True)
+
+    @staticmethod
+    def _next_turn_id(state: Any) -> str:
+        return str(max(len(getattr(state, "chat_history", []) or []), int(getattr(state, "next_message_pos", 0)) + 1))
+
+    def _record_turn(self, text: str) -> None:
+        state = self.main_agent.get_state()
+        state.chat_history.append(UserMessage(content=text))
+        state.allocate_message_pos()
+
+    def _record_metrics(
+        self,
+        started: float,
+        route: str,
+        *,
+        direct: bool = False,
+        clarification: bool = False,
+        handoff: bool = False,
+    ) -> None:
+        self.last_route = route
+        self.metrics.latency_ms.append((time.perf_counter() - started) * 1000.0)
+        self.metrics.conversation_model_calls += self.last_usage.model_calls
+        self.metrics.memory_tool_calls += self.last_usage.memory_calls
+        if direct:
+            self.metrics.direct_handlers += 1
+        if route == "main":
+            self.metrics.main_agent_entries += 1
+        if route == "conversation" and not clarification:
+            self.metrics.responses += 1
+        if clarification:
+            self.metrics.clarifications += 1
+        if handoff or route == "main":
+            self.metrics.handoffs += 1

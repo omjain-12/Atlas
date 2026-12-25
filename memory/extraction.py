@@ -19,7 +19,7 @@ from .models import (
     Qualifiers,
     ReconcileOutput,
 )
-from .registry import PREDICATE_REGISTRY
+from .registry import PREDICATE_REGISTRY, canonical_predicate
 from .resolution import ResolutionSnapshot
 
 _NO_SAVE_RE = re.compile(
@@ -56,6 +56,14 @@ _NEVER_REMEMBER_TOPIC_RE = re.compile(
 )
 _TASK_CUE_RE = re.compile(
     r"\b(?:draft|write|send|open|search|find|check|summarize|create|schedule|make|help|plan|email\s+to)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SAVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:remember|save|store|note)\s+(?:that\s+)?(.+?)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_ASSIGNMENT_RE = re.compile(
+    r"^(?:my\s+|i\s+)(?P<field>[a-z][a-z0-9 _-]{1,60}?)\s*(?:is|are|=)\s*(?P<value>.+)$",
     re.IGNORECASE,
 )
 
@@ -145,6 +153,29 @@ def deterministic_parse_controls_and_explicit_saves(user_message: str) -> Option
                 forget_requests=[ProposedForget(scope_kind="topic", target_description=cleaned_target or text)],
                 has_task_component=False,
             )
+
+    save_match = _EXPLICIT_SAVE_RE.match(text)
+    if save_match:
+        payload = save_match.group(1).strip(" .!?\t")
+        assignment = _EXPLICIT_ASSIGNMENT_RE.match(payload)
+        if assignment:
+            field = re.sub(r"\s+", "_", assignment.group("field").strip().lower())
+            predicate = canonical_predicate(field)
+            value = assignment.group("value").strip(" .!?\t")
+            if predicate in PREDICATE_REGISTRY and value:
+                return ExtractionProposal(
+                    proposed_assertions=[
+                        ProposedAssertion(
+                            subject_ref="self",
+                            predicate=predicate,
+                            value_text=value,
+                            capture_mode="explicit",
+                            retention_intent="keep",
+                            evidence_kind="self_report",
+                        )
+                    ]
+                )
+        # Leave unstructured save requests to the existing scoped extraction path.
 
     rule_match = _NEVER_REMEMBER_TOPIC_RE.search(text)
     if rule_match and not _TASK_CUE_RE.search(text):
