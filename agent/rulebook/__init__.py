@@ -2,6 +2,7 @@
 
 from .compiler import clear_compile_cache, compile_prompt
 from .loader import get_rulebook, load_rulebook_from_root, reload_rulebook, reset_rulebook_cache
+from .telemetry import compiled_trace_metadata, extract_usage_telemetry
 from .models import (
     AgentScope,
     CompiledPrompt,
@@ -46,6 +47,8 @@ __all__ = [
     "SkillsRegistry",
     "clear_compile_cache",
     "compile_prompt",
+    "compiled_trace_metadata",
+    "extract_usage_telemetry",
     "get_rulebook",
     "load_rulebook_from_root",
     "reload_rulebook",

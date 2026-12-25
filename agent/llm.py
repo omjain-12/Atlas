@@ -14,7 +14,17 @@ from pydantic import BaseModel, Field
 
 from capabilities.budget import clamp_timeout, remaining_seconds
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
+from capabilities.runtime_flags import flag_enabled
 
+from .rulebook import (
+    AgentScope,
+    CompiledPrompt,
+    RulebookError,
+    RulePhase,
+    compile_prompt,
+    compiled_trace_metadata,
+    extract_usage_telemetry,
+)
 from .tracer import record_event
 
 load_dotenv()
@@ -58,10 +68,21 @@ class MainLLMResponse(BaseModel):
     data: Optional[Dict[str, Any]] = None
     reason: Optional[str] = None
     model: Optional[str] = None
-    usage: Dict[str, int] = Field(default_factory=dict)
+    usage: Dict[str, Any] = Field(default_factory=dict)
 
     def is_error(self) -> bool:
         return self.type == MainLLMResponseType.PARSE_ERROR
+
+
+_RESPONSE_PHASE_MAP: Dict[MainLLMResponseType, RulePhase] = {
+    MainLLMResponseType.PLAN: RulePhase.PLANNING,
+    MainLLMResponseType.EVALUATION: RulePhase.EVALUATION,
+    MainLLMResponseType.VERIFICATION: RulePhase.VERIFICATION,
+    MainLLMResponseType.SYNTHESIS: RulePhase.SYNTHESIS,
+    MainLLMResponseType.TASK_INTERPRETATION: RulePhase.TASK_INTERPRETATION,
+    MainLLMResponseType.HUMAN_INTERPRETATION: RulePhase.HUMAN_INTERPRETATION,
+    MainLLMResponseType.COMPRESSION: RulePhase.COMPRESSION,
+}
 
 
 class MainLLMEngine:
@@ -121,6 +142,32 @@ class MainLLMEngine:
             return DEFAULT_MAX_TOKENS
 
     @classmethod
+    def _resolve_system_prompt(
+        cls,
+        *,
+        response_type: Optional[MainLLMResponseType] = None,
+        role: str = "execution",
+        system_prompt: Optional[str] = None,
+    ) -> tuple[str, Optional[CompiledPrompt], str, bool, bool]:
+        if response_type is not None and response_type in _RESPONSE_PHASE_MAP:
+            phase = _RESPONSE_PHASE_MAP[response_type]
+        elif role == "planning":
+            phase = RulePhase.PLANNING
+        elif role == "verification":
+            phase = RulePhase.VERIFICATION
+        else:
+            phase = RulePhase.EXECUTION
+
+        rb_enabled = flag_enabled("ATLAS_RULEBOOK_ENABLED", True)
+        if system_prompt is not None:
+            return system_prompt, None, phase.value, rb_enabled, True
+        if not rb_enabled:
+            return DEFAULT_SYSTEM_PROMPT, None, phase.value, False, False
+
+        compiled = compile_prompt(AgentScope.MAIN, phase)
+        return compiled.system_text, compiled, phase.value, True, False
+
+    @classmethod
     def decide(
         cls,
         prompt: str,
@@ -135,11 +182,28 @@ class MainLLMEngine:
             else "execution"
         )
         try:
-            raw, usage, model = cls._invoke_call(
-                prompt,
+            sys_content, compiled, phase_str, _, is_override = cls._resolve_system_prompt(
+                response_type=response_type,
                 role=resolved_role,
                 system_prompt=system_prompt,
             )
+            prev_compiled = getattr(cls._thread_state, "active_compiled", None)
+            prev_phase = getattr(cls._thread_state, "active_phase", None)
+            prev_override = getattr(cls._thread_state, "active_override", None)
+            cls._thread_state.active_compiled = compiled
+            cls._thread_state.active_phase = phase_str
+            cls._thread_state.active_override = is_override
+            try:
+                raw, usage, model = cls._invoke_call(
+                    prompt,
+                    role=resolved_role,
+                    system_prompt=sys_content,
+                )
+            finally:
+                cls._thread_state.active_compiled = prev_compiled
+                cls._thread_state.active_phase = prev_phase
+                cls._thread_state.active_override = prev_override
+
             parsed = cls.parse_response(raw, response_type)
             parsed.usage = usage
             parsed.model = model
@@ -147,13 +211,23 @@ class MainLLMEngine:
                 token_usage.prompt_tokens += usage.get("prompt_tokens", 0)
                 token_usage.completion_tokens += usage.get("completion_tokens", 0)
                 token_usage.total_tokens += usage.get("total_tokens", 0)
+                if hasattr(token_usage, "cached_tokens"):
+                    token_usage.cached_tokens += usage.get("cached_tokens", 0)
+                if hasattr(token_usage, "cached_tokens_known") and usage.get("cached_tokens_known"):
+                    token_usage.cached_tokens_known = True
+                if hasattr(token_usage, "cache_write_tokens") and usage.get("cache_write_tokens"):
+                    token_usage.cache_write_tokens += int(usage.get("cache_write_tokens") or 0)
             record_event(
                 "LLM",
                 "decision_parsed",
                 response_type=parsed.type,
+                llm_phase=phase_str,
                 model=model,
                 reason=parsed.reason,
                 usage=usage,
+                rulebook_version=(compiled.rulebook_version if compiled else None),
+                rulebook_hash=(compiled.rulebook_hash if compiled else None),
+                pack_ids=(list(compiled.pack_ids) if compiled else []),
             )
             return parsed
         except Exception as exc:
@@ -277,12 +351,44 @@ class MainLLMEngine:
         role: str = "execution",
         timeout: Optional[float] = None,
     ) -> str:
+        active_compiled = getattr(cls._thread_state, "active_compiled", None)
+        active_phase = getattr(cls._thread_state, "active_phase", None)
+        active_override = getattr(cls._thread_state, "active_override", None)
+
+        if active_compiled is not None and system_prompt == active_compiled.system_text:
+            sys_content = active_compiled.system_text
+            compiled = active_compiled
+            phase_str = active_phase or role
+            rb_enabled = True
+            is_override = False
+        elif system_prompt is not None and active_override is True:
+            sys_content = system_prompt
+            compiled = None
+            phase_str = active_phase or role
+            rb_enabled = flag_enabled("ATLAS_RULEBOOK_ENABLED", True)
+            is_override = True
+        else:
+            sys_content, compiled, phase_str, rb_enabled, is_override = cls._resolve_system_prompt(
+                role=role,
+                system_prompt=system_prompt,
+            )
+
         client = cls.get_client()
         models = cls._model_candidates(role)
         request_timeout = timeout or cls._timeout_seconds()
         hard_timeout = request_timeout + 15.0
         max_tokens = cls._max_tokens()
-        sys_content = system_prompt or DEFAULT_SYSTEM_PROMPT
+        base_url = os.environ.get("BASE_URL")
+        provider_name = "openai" if (not base_url or "api.openai.com" in base_url.lower()) else "openai_compatible"
+        trace_meta = compiled_trace_metadata(
+            compiled,
+            dynamic_chars=len(prompt),
+            system_chars=len(sys_content),
+            provider=provider_name,
+            cache_capability_state="automatic_or_unknown",
+            rulebook_enabled=rb_enabled,
+            system_prompt_override=is_override,
+        )
         last_error: Optional[Exception] = None
 
         for model_name in models:
@@ -297,6 +403,8 @@ class MainLLMEngine:
                 record_event(
                     "LLM",
                     "request_started",
+                    agent="main",
+                    llm_phase=phase_str,
                     role=role,
                     model=model_name,
                     attempt=attempt + 1,
@@ -309,6 +417,7 @@ class MainLLMEngine:
                     max_tokens=max_tokens,
                     response_format={"type": "json_object"},
                     timeout_seconds=bounded_timeout,
+                    **trace_meta,
                 )
                 try:
                     request = {
@@ -336,27 +445,16 @@ class MainLLMEngine:
                     choice = response.choices[0]
                     raw = (choice.message.content or "").strip()
                     reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
-                    usage_obj = getattr(response, "usage", None)
-                    prompt_details = getattr(usage_obj, "prompt_tokens_details", None) if usage_obj else None
-                    completion_details = getattr(usage_obj, "completion_tokens_details", None) if usage_obj else None
-                    raw_usage = None
-                    if usage_obj is not None and hasattr(usage_obj, "model_dump"):
-                        try:
-                            raw_usage = usage_obj.model_dump()
-                        except Exception:
-                            raw_usage = None
-                    usage = {
-                        "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
-                        "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
-                        "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
-                        "cached_tokens": int(getattr(prompt_details, "cached_tokens", 0) or 0),
-                        "reasoning_tokens": int(getattr(completion_details, "reasoning_tokens", 0) or 0),
-                    }
+                    telemetry = extract_usage_telemetry(getattr(response, "usage", None))
+                    raw_usage = telemetry.pop("raw_usage", None)
+                    usage = telemetry
                     cls._thread_state.last_usage = usage
                     cls._thread_state.last_model = model_name
                     record_event(
                         "LLM",
                         "response_received",
+                        agent="main",
+                        llm_phase=phase_str,
                         role=role,
                         model=model_name,
                         response_model=getattr(response, "model", None),
@@ -371,6 +469,8 @@ class MainLLMEngine:
                         raw_chars=len(raw),
                         reasoning_content=reasoning_content or None,
                         reasoning_chars=len(reasoning_content),
+                        rulebook_version=(compiled.rulebook_version if compiled else None),
+                        rulebook_hash=(compiled.rulebook_hash if compiled else None),
                     )
                     return raw
                 except RunCancelledError:
@@ -380,6 +480,8 @@ class MainLLMEngine:
                     record_event(
                         "LLM",
                         "response_failed",
+                        agent="main",
+                        llm_phase=phase_str,
                         role=role,
                         model=model_name,
                         attempt=attempt + 1,
@@ -390,6 +492,8 @@ class MainLLMEngine:
                         total_prompt_chars=len(sys_content) + len(prompt),
                         error_type=type(exc).__name__,
                         error=str(exc),
+                        rulebook_version=(compiled.rulebook_version if compiled else None),
+                        rulebook_hash=(compiled.rulebook_hash if compiled else None),
                     )
                     if isinstance(exc, (BadRequestError, AuthenticationError)):
                         break

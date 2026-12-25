@@ -1,6 +1,8 @@
 import json
 from typing import Any, Dict, List
 
+from capabilities.runtime_flags import flag_enabled
+
 from .agent_state import (
     AgentState,
     HumanInterventionRequest,
@@ -58,6 +60,7 @@ class MainContextManager:
         completed_context = MainContextManager._format_completed_context(state)
         artifact_context = MainContextManager._format_artifact_registry(state)
         memory_context = MainContextManager._format_memory_bundle(state)
+        capability_block = "" if flag_enabled("ATLAS_RULEBOOK_ENABLED", True) else f"\n{_CAPABILITY_GUIDE}\n"
 
         return f"""You are the Main Orchestrator planning a multi-agent execution DAG.
 
@@ -76,9 +79,7 @@ class MainContextManager:
 # Available Artifacts
 {artifact_context}
 {memory_context}
-
-{_CAPABILITY_GUIDE}
-
+{capability_block}
 Output strictly JSON matching ONE of:
 1. Executable DAG plan:
 {{
@@ -120,6 +121,7 @@ Output strictly JSON matching ONE of:
             if state.human_history
             else "None"
         )
+        capability_block = "" if flag_enabled("ATLAS_RULEBOOK_ENABLED", True) else f"\n{_CAPABILITY_GUIDE}\n"
 
         return f"""You are extending an existing task with follow-up steps requested by the user.
 
@@ -145,9 +147,7 @@ Constraints: {MainContextManager._format_list(state.task.constraints)}
 
 # Human Decisions So Far
 {human_notes}
-
-{_CAPABILITY_GUIDE}
-
+{capability_block}
 Generate ONLY the new follow-up steps needed. Do NOT reuse any Existing Step IDs; use fresh IDs and put any required step IDs under "dependencies" (not "depends_on").
 Output strictly JSON matching ONE of:
 1. Executable follow-up steps:
@@ -175,6 +175,7 @@ Output strictly JSON matching ONE of:
             if state.human_history
             else "None"
         )
+        capability_block = "" if flag_enabled("ATLAS_RULEBOOK_ENABLED", True) else f"\n{_CAPABILITY_GUIDE}\n"
 
         return f"""You are revising the remaining execution plan after an issue occurred.
 
@@ -201,9 +202,7 @@ Constraints: {MainContextManager._format_list(state.task.constraints)}
 # Replanning Reason & Failure Diagnostics
 Reason: {reason}
 {diagnostics}
-
-{_CAPABILITY_GUIDE}
-
+{capability_block}
 Generate a revised DAG for ONLY the remaining uncompleted work. Do NOT repeat or reuse any Preserved Step IDs; use fresh IDs and put required upstream IDs under "dependencies" (not "depends_on").
 Preserve all completed outputs and artifact paths. If the remaining issue is missing proof, prefer one focused verification step using the exact registered paths instead of recreating completed work or splitting one atomic operation into multiple production steps.
 Every downstream filesystem step must receive and use the exact paths from Available Artifacts or the run objective; never search default user folders when a run-scoped path is available.

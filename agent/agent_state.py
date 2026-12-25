@@ -171,6 +171,9 @@ class TokenUsage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cached_tokens: int = 0
+    cached_tokens_known: bool = False
+    cache_write_tokens: int = 0
 
 
 class Artifact(BaseModel):
@@ -203,6 +206,8 @@ class MainTaskResult(BaseModel):
     steps_failed: int = 0
     steps_total: int = 0
     memory_receipts: List[Dict[str, Any]] = Field(default_factory=list)
+    rulebook_version: Optional[str] = None
+    rulebook_hash: Optional[str] = None
 
 
 class AgentState(BaseModel):

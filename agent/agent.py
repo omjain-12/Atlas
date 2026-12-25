@@ -4,6 +4,7 @@ import threading
 from typing import Any, Optional, Union
 
 from capabilities.cancellation import RunCancelledError, bind_cancel_event
+from capabilities.runtime_flags import flag_enabled
 from memory.retention import bind_retention_context, build_retention_context, should_suppress_trace_persistence
 
 from .agent_state import (
@@ -22,6 +23,7 @@ from .agent_state import (
 )
 from .execution import HumanHandler, MainExecutionController
 from .planner import MainPlanner
+from .rulebook import RulebookError, get_rulebook
 from .task_interpreter import TaskInterpreter
 from .tracer import ensure_session_run_dir, record_event, trace_session
 from .worker_adapter import WorkerAdapter
@@ -539,6 +541,16 @@ class MainAgent:
             else None
         )
 
+        rb_version = None
+        rb_hash = None
+        if flag_enabled("ATLAS_RULEBOOK_ENABLED", True):
+            try:
+                rb = get_rulebook()
+                rb_version = rb.rulebook_version
+                rb_hash = rb.rulebook_hash
+            except RulebookError:
+                pass
+
         return MainTaskResult(
             session_id=self._state.session_id,
             status=self._state.status,
@@ -556,6 +568,8 @@ class MainAgent:
             steps_failed=steps_failed,
             steps_total=len(self._state.plan),
             memory_receipts=list(self._state.memory_receipts),
+            rulebook_version=rb_version,
+            rulebook_hash=rb_hash,
         )
 
     def _build_progress_result(self) -> MainTaskResult:
