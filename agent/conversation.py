@@ -19,6 +19,7 @@ from memory.models import (
     RetrievalRequest,
 )
 from memory.query_planning import build_memory_query_plan
+from .tracer import record_event
 
 
 class MemoryReference(BaseModel):
@@ -244,12 +245,33 @@ class ConversationModel:
                 timeout=timeout_sec,
             )
 
+        record_event(
+            "LLM",
+            "request_started",
+            agent="conversation",
+            role="conversation",
+            llm_phase="conversation",
+            model=model_name,
+            prompt_chars=len(str(user_text or "")),
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_sec,
+        )
         executor = ThreadPoolExecutor(max_workers=1)
         future = executor.submit(invoke)
         try:
             response = future.result(timeout=timeout_sec)
         except FuturesTimeoutError as exc:
+            record_event("LLM", "request_failed", agent="conversation", model=model_name, error_type="TimeoutError")
             raise TimeoutError(f"Conversation model '{model_name}' exceeded its deadline.") from exc
+        except Exception as exc:
+            record_event(
+                "LLM",
+                "request_failed",
+                agent="conversation",
+                model=model_name,
+                error_type=type(exc).__name__,
+            )
+            raise
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
@@ -259,6 +281,23 @@ class ConversationModel:
         output = ConversationDecision.model_validate(self._parse_json(choice.message.content or ""))
         if output.disposition not in {"respond", "clarify", "handoff"}:
             raise ValueError("Conversation model returned an unsupported disposition.")
+        usage_data = {
+            str(key): value
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cached_tokens_known")
+            if (value := getattr(usage, key, None)) is not None
+        }
+        if "total_tokens" not in usage_data:
+            usage_data["total_tokens"] = tokens
+        record_event(
+            "LLM",
+            "response_received",
+            agent="conversation",
+            role="conversation",
+            llm_phase="conversation",
+            model=model_name,
+            disposition=output.disposition,
+            usage=usage_data,
+        )
         return output, tokens
 
 

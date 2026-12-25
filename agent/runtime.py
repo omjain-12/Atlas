@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import re
@@ -19,13 +20,19 @@ from memory.models import (
     RetrievalRequest,
 )
 from memory.query_planning import build_memory_query_plan, infer_memory_intent
+from memory.retention import bind_retention_context, should_suppress_trace_persistence
 
 from .agent_state import AgentStatus, MainTaskResult, OutcomeEvaluation, TokenUsage, UserMessage
 from .conversation import ConversationModel, MemoryOnlyConversation, render_memory_bundle
+from .tracer import ensure_session_run_dir, record_event, trace_session
 
 
 _ACTION_RE = re.compile(
     r"^\s*(?:please\s+)?(?:open|launch|close|send|write|create|edit|delete|download|upload|browse|search\s+(?:the\s+)?web|book|schedule|run|execute|click|navigate|find)\b",
+    re.IGNORECASE,
+)
+_MEMORY_WRITE_RE = re.compile(
+    r"\b(?:remember|save|store|keep\s+in\s+memory|note\s+that|correct|update)\b",
     re.IGNORECASE,
 )
 
@@ -178,13 +185,27 @@ class AtlasRuntime:
         return f"{record.rendered_claim} (memory reference {record.memory_id}@{record.revision})"
 
     def _apply_control(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> Optional[MainTaskResult]:
+        proposal = deterministic_parse_controls_and_explicit_saves(text)
+        if proposal is None and not _MEMORY_WRITE_RE.search(text):
+            return None
+        with self._conversation_trace(text) as recorder:
+            result = self._apply_control_inner(text, principal, turn_id=turn_id, proposal=proposal)
+            if result is not None:
+                self._finish_conversation_trace(recorder, result)
+            return result
+
+    def _apply_control_inner(
+        self,
+        text: str,
+        principal: Optional[PrincipalScope],
+        *,
+        turn_id: str,
+        proposal: Any = None,
+    ) -> Optional[MainTaskResult]:
         if self.memory_service is None or principal is None:
             return None
-        proposal = deterministic_parse_controls_and_explicit_saves(text)
-        if proposal is None or (
-            proposal.control_kind == "none"
-            and not (proposal.proposed_assertions or proposal.proposed_notes or proposal.proposed_entities)
-        ):
+        proposal = proposal or deterministic_parse_controls_and_explicit_saves(text)
+        if proposal is None and not _MEMORY_WRITE_RE.search(text):
             return None
         receipt, service_proposal = self.memory_service.interpret_turn_controls(
             principal,
@@ -234,30 +255,38 @@ class AtlasRuntime:
     def _conversation(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> MainTaskResult:
         model = self._conversation_model or ConversationModel()
         if principal is None or self.memory_service is None or not self._memory_enabled(principal):
-            decision, tokens = model.decide(
-                text,
-                self._recent_turns(),
-                current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
-                retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
-            )
-            self.last_usage = RuntimeUsage(model_calls=1, tokens=tokens)
-            if decision.disposition == "respond":
-                self._record_turn(text)
-                return self._result(decision.response_text or "", route="conversation")
-            if decision.disposition == "clarify":
-                self._record_turn(text)
-                return self._result(
-                    decision.clarification_question or "Could you clarify that?",
-                    route="conversation",
-                    waiting=True,
+            with self._conversation_trace(text) as recorder:
+                decision, tokens = model.decide(
+                    text,
+                    self._recent_turns(),
+                    current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
+                    retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
                 )
-            if decision.memory_request is not None:
-                self._record_turn(text)
-                return self._result(
-                    "Memory is not available in this session, so I cannot answer that from saved information.",
-                    route="conversation",
-                    waiting=True,
-                )
+                self.last_usage = RuntimeUsage(model_calls=1, tokens=tokens)
+                if decision.disposition == "respond":
+                    self._record_turn(text)
+                    result = self._result(decision.response_text or "", route="conversation")
+                    self._finish_conversation_trace(recorder, result)
+                    return result
+                if decision.disposition == "clarify":
+                    self._record_turn(text)
+                    result = self._result(
+                        decision.clarification_question or "Could you clarify that?",
+                        route="conversation",
+                        waiting=True,
+                    )
+                    self._finish_conversation_trace(recorder, result)
+                    return result
+                if decision.memory_request is not None:
+                    self._record_turn(text)
+                    result = self._result(
+                        "Memory is not available in this session, so I cannot answer that from saved information.",
+                        route="conversation",
+                        waiting=True,
+                    )
+                    self._finish_conversation_trace(recorder, result)
+                    return result
+                record_event("ROUTE", "main_handoff", reason=decision.handoff_reason or "conversation_model")
             return self._run_main(text)
         lane = MemoryOnlyConversation(
             self.memory_service,
@@ -265,35 +294,68 @@ class AtlasRuntime:
             model,
             max_memory_calls=_conversation_config("ATLAS_CONVERSATION_MAX_MEMORY_CALLS", 2),
         )
-        decision, bundle, tokens = lane.decide(
-            text,
-            self._recent_turns(),
-            conversation_id=self.main_agent.get_state().session_id,
-            turn_id=turn_id,
-            current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
-            retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
-        )
-        self.last_usage = RuntimeUsage(model_calls=1 + (1 if bundle is not None else 0), memory_calls=lane.memory_calls, tokens=tokens)
-        if bundle is not None:
-            state = self.main_agent.get_state()
-            state.ephemeral_memory_bundle = bundle
-            state.memory_bundle_id = bundle.bundle_id
-            state.memory_generation = bundle.generation
-            state.memory_deletion_generation = bundle.deletion_generation
-        if decision.disposition == "respond":
-            self._record_turn(text)
-            return self._result(decision.response_text or "", route="conversation")
-        if decision.disposition == "clarify":
-            self._record_turn(text)
-            return self._result(decision.clarification_question or "Could you clarify that?", route="conversation", waiting=True)
-        if bundle is not None and not self._within_handoff_budget(bundle):
-            self._record_turn(text)
-            return self._result(
-                "That request needs more memory context than this turn can safely hand off. Could you narrow it down?",
-                route="conversation",
-                waiting=True,
+        with self._conversation_trace(text) as recorder:
+            decision, bundle, tokens = lane.decide(
+                text,
+                self._recent_turns(),
+                conversation_id=self.main_agent.get_state().session_id,
+                turn_id=turn_id,
+                current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
+                retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
             )
+            self.last_usage = RuntimeUsage(model_calls=1 + (1 if bundle is not None else 0), memory_calls=lane.memory_calls, tokens=tokens)
+            if bundle is not None:
+                state = self.main_agent.get_state()
+                state.ephemeral_memory_bundle = bundle
+                state.memory_bundle_id = bundle.bundle_id
+                state.memory_generation = bundle.generation
+                state.memory_deletion_generation = bundle.deletion_generation
+            if decision.disposition == "respond":
+                self._record_turn(text)
+                result = self._result(decision.response_text or "", route="conversation")
+                self._finish_conversation_trace(recorder, result)
+                return result
+            if decision.disposition == "clarify":
+                self._record_turn(text)
+                result = self._result(decision.clarification_question or "Could you clarify that?", route="conversation", waiting=True)
+                self._finish_conversation_trace(recorder, result)
+                return result
+            if bundle is not None and not self._within_handoff_budget(bundle):
+                self._record_turn(text)
+                result = self._result(
+                    "That request needs more memory context than this turn can safely hand off. Could you narrow it down?",
+                    route="conversation",
+                    waiting=True,
+                )
+                self._finish_conversation_trace(recorder, result)
+                return result
+            record_event("ROUTE", "main_handoff", reason=decision.handoff_reason or "conversation_model")
         return self._run_main(text, bundle=bundle)
+
+    @contextmanager
+    def _conversation_trace(self, text: str):
+        state = self.main_agent.get_state()
+        retention_context = None
+        resolver = getattr(self.main_agent, "_resolve_retention_for_turn", None)
+        if callable(resolver):
+            try:
+                retention_context = resolver(text)
+            except Exception:
+                retention_context = None
+        retention_scope = bind_retention_context(retention_context) if retention_context is not None else nullcontext()
+        with retention_scope:
+            run_dir = None
+            if not should_suppress_trace_persistence(retention_context):
+                run_dir = ensure_session_run_dir(state.session_id)
+            with trace_session(state.session_id, run_dir=run_dir) as recorder:
+                state.trace_path = str(recorder.path) if recorder.path is not None else None
+                record_event("SESSION", "conversation_turn_started")
+                yield recorder
+
+    @staticmethod
+    def _finish_conversation_trace(recorder: Any, result: MainTaskResult) -> None:
+        record_event("RESULT", "turn_completed", status=getattr(result.status, "value", result.status))
+        recorder.write_result(result)
 
     def _run_main(self, text: str, *, bundle: Optional[MemoryContextBundle] = None) -> MainTaskResult:
         state = self.main_agent.get_state()

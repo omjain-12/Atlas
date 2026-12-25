@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import Any, Optional
+from unittest.mock import patch
 
 from agent.agent_state import AgentState, AgentStatus, MainTaskResult, UserMessage
-from agent.conversation import ConversationDecision, MemoryLookupRequest
+from agent.conversation import ConversationDecision, ConversationModel, MemoryLookupRequest
 from agent.runtime import AtlasRuntime
 from memory.extraction import deterministic_parse_controls_and_explicit_saves
 from memory.models import (
     ControlReceipt,
+    ExtractionProposal,
     MemoryContextBundle,
     MemorySettingsUpdate,
     MutationReceipt,
@@ -85,6 +89,17 @@ class FakeMemoryService:
 
     def interpret_turn_controls(self, principal: PrincipalScope, **kwargs: Any):
         proposal = deterministic_parse_controls_and_explicit_saves(kwargs["user_message"])
+        if proposal is None and "note that" in kwargs["user_message"].lower():
+            proposal = ExtractionProposal(
+                proposed_notes=[
+                    {
+                        "subject_ref": "self",
+                        "note_text": kwargs["user_message"],
+                        "capture_mode": "explicit",
+                        "retention_intent": "keep",
+                    }
+                ]
+            )
         if proposal is not None and proposal.control_kind != "none":
             receipt = ControlReceipt(
                 receipt_id="rcpt_1",
@@ -192,3 +207,44 @@ def test_explicit_save_commits_without_conversation_model() -> None:
     assert memory.capture_calls == 1
     assert model.calls == 0
     assert main.run_calls == []
+
+
+def test_first_conversation_model_call_is_traced(tmp_path: Path) -> None:
+    class _Completions:
+        @staticmethod
+        def create(**kwargs: Any) -> Any:
+            class _Message:
+                content = '{"disposition":"respond","response_text":"Hi there"}'
+
+            class _Choice:
+                message = _Message()
+
+            class _Usage:
+                total_tokens = 4
+
+            return type("Response", (), {"choices": [_Choice()], "usage": _Usage()})()
+
+    client = type("Client", (), {"chat": type("Chat", (), {"completions": _Completions()})()})()
+    main = FakeMainAgent()
+    model = ConversationModel(model_name="fake-fast", client=client)
+
+    with patch("agent.tracer.DEFAULT_RUNS_ROOT", tmp_path), patch.dict("os.environ", {"MAIN_AGENT_TRACE_ENABLED": "1"}):
+        result = AtlasRuntime(main, conversation_model=model).handle_turn("hii")
+
+    assert result.trace_path
+    events = [json.loads(line)["event"] for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()]
+    assert "request_started" in events
+    assert "response_received" in events
+
+
+def test_unstructured_note_uses_memory_capture_before_conversation() -> None:
+    memory = FakeMemoryService()
+    model = FakeConversationModel([])
+    main = FakeMainAgent(memory)
+    runtime = AtlasRuntime(main, memory_service=memory, conversation_model=model)
+
+    result = runtime.handle_turn("note that my favorite color is blue")
+
+    assert result.answer.startswith("Saved to memory")
+    assert memory.capture_calls == 1
+    assert model.calls == 0
