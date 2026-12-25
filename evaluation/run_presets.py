@@ -47,6 +47,11 @@ _TOGGLE_NAMES = (
     "ATLAS_ENABLE_SOM",
     "ATLAS_WIDGET_HANDLERS_ENABLED",
     "ATLAS_COMPACT_OBS_ENABLED",
+    "ATLAS_RULEBOOK_ENABLED",
+    "ATLAS_PROMPT_CACHE_ENABLED",
+    "ATLAS_PROMPT_CACHE_EXPLICIT_KEY_ENABLED",
+    "ATLAS_PROMPT_CACHE_BREAKPOINTS_ENABLED",
+    "ATLAS_SKILLS_ENABLED",
 )
 
 
@@ -110,8 +115,13 @@ def _collect_plan_telemetry(agent: MainAgent) -> Dict[str, Any]:
 
 
 def _active_toggles() -> Dict[str, bool]:
+    off_by_default = {
+        "ATLAS_ENABLE_SITE_ADAPTERS",
+        "ATLAS_ENABLE_SOM",
+        "ATLAS_PROMPT_CACHE_BREAKPOINTS_ENABLED",
+    }
     return {
-        name: flag_enabled(name, default=(name not in {"ATLAS_ENABLE_SITE_ADAPTERS", "ATLAS_ENABLE_SOM"}))
+        name: flag_enabled(name, default=(name not in off_by_default))
         for name in _TOGGLE_NAMES
     }
 
