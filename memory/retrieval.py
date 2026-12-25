@@ -760,6 +760,7 @@ def retrieve_memory_bundle(
 
         if semantic_hits and not semantic_unavailable:
             hit_by_ws: Dict[Tuple[str, str], VectorHit] = {}
+            conflicted_slots = {item.slot_key for item in conflicts}
             for hit in semantic_hits:
                 if hit.workspace_id in eff_workspaces:
                     hit_by_ws[(hit.workspace_id, hit.memory_id)] = hit
@@ -780,6 +781,12 @@ def retrieve_memory_bundle(
                 if row is None:
                     continue
                 mem = row_to_memory(row)
+                if mem.context_kind not in allowed_ctx_kinds:
+                    continue
+                if mem.slot_key in conflicted_slots:
+                    continue
+                if not temporal_record_matches(mem, plan.temporal_filter, lifecycles, now_iso):
+                    continue
                 semantic_candidates.append(
                     SemanticCandidate(
                         memory_id=mem.memory_id,

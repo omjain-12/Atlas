@@ -2,7 +2,16 @@ from __future__ import annotations
 
 import pytest
 
-from memory import HashEmbedder, activate_calibrated_profile, evaluate_activation
+from memory import (
+    HashEmbedder,
+    MemoryQueryPlan,
+    OwnerSettings,
+    PrincipalScope,
+    RetrievalRequest,
+    activate_calibrated_profile,
+    evaluate_activation,
+)
+from memory.retrieval_policy import build_effective_query_plan
 
 
 def test_activation_requires_recall_gain_and_zero_false_recall() -> None:
@@ -20,6 +29,25 @@ def test_activation_rejects_false_recall() -> None:
     )
     assert decision.approved is False
     assert "semantic_false_recall_detected" in decision.reasons
+
+
+def test_untrusted_base_plan_cannot_enable_semantic_mode() -> None:
+    principal = PrincipalScope(owner_id="owner", workspace_id="work")
+    settings = OwnerSettings(
+        owner_id="owner", workspace_id="work", memory_enabled=True,
+        capture_enabled=True, retrieval_enabled=True,
+    )
+    untrusted = MemoryQueryPlan(
+        principal=principal,
+        raw_user_query="find something",
+        semantic_mode="hybrid",
+    )
+    plan = build_effective_query_plan(
+        RetrievalRequest(principal=principal, query_plan=untrusted),
+        settings,
+        readable_workspaces=["work"],
+    )
+    assert plan.semantic_mode == "disabled"
 
 
 def test_activation_enables_only_an_approved_profile(tmp_path) -> None:

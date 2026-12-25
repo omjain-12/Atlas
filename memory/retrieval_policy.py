@@ -97,8 +97,6 @@ def build_effective_query_plan(
         )
     ) or raw_query
     semantic_mode = req.semantic_mode
-    if semantic_mode == "disabled" and base_plan is not None:
-        semantic_mode = base_plan.semantic_mode
     if not explicit_lexical_query and lexical_query:
         lexical_query = rewrite_lexical_query(lexical_query)
 
