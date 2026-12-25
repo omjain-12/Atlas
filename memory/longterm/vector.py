@@ -53,6 +53,10 @@ class SQLiteVectorSearchProvider:
         source_revision: int,
         vector: Sequence[float],
         expected_generation: Optional[int] = None,
+        expected_deletion_generation: Optional[int] = None,
+        expected_rendering_version: Optional[int] = None,
+        expected_dep_signature: Optional[str] = None,
+        lease_token: Optional[str] = None,
     ) -> bool:
         blob, norm = pack_vector(vector)
         stamp = self.store.clock()
@@ -66,7 +70,8 @@ class SQLiteVectorSearchProvider:
             values = con.execute(
                 """
                 SELECT m.revision, m.index_policy, m.lifecycle, se.rendered_text,
-                       ms.search_generation
+                       se.rendering_version, se.dep_signature, ms.search_generation,
+                       ms.deletion_generation
                 FROM memories m
                 JOIN search_entries se ON se.owner_id = m.owner_id
                     AND se.workspace_id = m.workspace_id AND se.memory_id = m.memory_id
@@ -84,23 +89,41 @@ class SQLiteVectorSearchProvider:
             generation = int(values["search_generation"])
             if expected_generation is not None and generation != int(expected_generation):
                 return False
+            if expected_deletion_generation is not None and int(values["deletion_generation"]) != int(expected_deletion_generation):
+                return False
+            if expected_rendering_version is not None and int(values["rendering_version"]) != int(expected_rendering_version):
+                return False
+            if expected_dep_signature is not None and str(values["dep_signature"]) != str(expected_dep_signature):
+                return False
             if int(profile["dimensions"]) != len(vector):
                 return False
+            if lease_token:
+                job = con.execute(
+                    "SELECT lease_token, status FROM embedding_jobs WHERE owner_id = ? AND workspace_id = ? "
+                    "AND memory_id = ? AND source_revision = ? AND profile_id = ?;",
+                    (owner_id, workspace_id, memory_id, int(source_revision), self.profile_id),
+                ).fetchone()
+                if job is None or job["status"] != "running" or job["lease_token"] != lease_token:
+                    return False
             con.execute(
                 """
                 INSERT INTO search_vectors (
                     owner_id, workspace_id, memory_id, source_revision, profile_id,
-                    dimensions, vector_blob, vector_norm, content_hash, search_generation, attached_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    dimensions, vector_blob, vector_norm, content_hash, search_generation,
+                    rendering_version, dep_signature, deletion_generation, attached_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(owner_id, workspace_id, memory_id, source_revision, profile_id)
                 DO UPDATE SET dimensions = excluded.dimensions,
                     vector_blob = excluded.vector_blob, vector_norm = excluded.vector_norm,
                     content_hash = excluded.content_hash, search_generation = excluded.search_generation,
-                    attached_at = excluded.attached_at;
+                    rendering_version = excluded.rendering_version, dep_signature = excluded.dep_signature,
+                    deletion_generation = excluded.deletion_generation, attached_at = excluded.attached_at;
                 """,
                 (
                     owner_id, workspace_id, memory_id, int(source_revision), self.profile_id,
-                    len(vector), blob, norm, content_hash(values["rendered_text"]), generation, stamp,
+                    len(vector), blob, norm, content_hash(values["rendered_text"]), generation,
+                    int(values["rendering_version"]), str(values["dep_signature"]),
+                    int(values["deletion_generation"]), stamp,
                 ),
             )
             con.execute(

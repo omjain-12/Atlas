@@ -319,6 +319,8 @@ class SQLiteMemoryStore:
             ingress_sequence=int(row["ingress_sequence"]),
             deletion_cutoff_seq=int(row["deletion_cutoff_seq"]),
             deletion_cutoff_source_time=row["deletion_cutoff_source_time"],
+            search_generation=int(row["search_generation"] or 0),
+            active_embedding_profile_id=row["active_embedding_profile_id"],
             settings=settings,
         )
 
@@ -628,6 +630,16 @@ class SQLiteMemoryStore:
                 now_iso,
                 fts_available=self.capabilities.fts5_available,
             )
+        profile_row = con.execute(
+            "SELECT active_embedding_profile_id FROM memory_scopes "
+            "WHERE owner_id = ? AND workspace_id = ?;",
+            (owner_id, workspace_id),
+        ).fetchone()
+        profile_id = profile_row[0] if profile_row else None
+        if profile_id:
+            self._enqueue_embedding_jobs_in_tx(
+                con, owner_id, workspace_id, str(profile_id), set(memory_ids), now_iso
+            )
 
     def rebuild_scope_index(self, owner_id: str, workspace_id: str) -> int:
         """Rebuild search_entries and search_fts from surviving canonical records only."""
@@ -669,6 +681,16 @@ class SQLiteMemoryStore:
                     stamp,
                     fts_available=self.capabilities.fts5_available,
                 )
+            profile_row = con.execute(
+                "SELECT active_embedding_profile_id FROM memory_scopes "
+                "WHERE owner_id = ? AND workspace_id = ?;",
+                (owner_id, workspace_id),
+            ).fetchone()
+            if profile_row and profile_row[0]:
+                self._enqueue_embedding_jobs_in_tx(
+                    con, owner_id, workspace_id, str(profile_row[0]),
+                    {mem.memory_id for mem in surviving}, stamp
+                )
             return len(surviving)
 
     # --- Durable semantic indexing (M3/M4) ---
@@ -701,6 +723,41 @@ class SQLiteMemoryStore:
             ).fetchone()
             return dict(row)
 
+    def set_active_embedding_profile(
+        self,
+        owner_id: str,
+        workspace_id: str,
+        profile_id: Optional[str],
+        *,
+        now_iso: Optional[str] = None,
+    ) -> int:
+        stamp = now_iso or self.clock()
+        self.ensure_scope(owner_id, workspace_id, now_iso=stamp)
+        with self.write_transaction() as con:
+            if profile_id is not None:
+                profile = con.execute(
+                    "SELECT status FROM embedding_profiles WHERE profile_id = ?;", (profile_id,)
+                ).fetchone()
+                if profile is None or profile["status"] != "ready":
+                    raise ValueError(f"Embedding profile is not ready: {profile_id}")
+            con.execute(
+                "UPDATE memory_scopes SET active_embedding_profile_id = ?, "
+                "search_generation = search_generation + 1, updated_at = ? "
+                "WHERE owner_id = ? AND workspace_id = ?;",
+                (profile_id, stamp, owner_id, workspace_id),
+            )
+            if profile_id is None:
+                return 0
+            ids = {
+                str(row["memory_id"])
+                for row in con.execute(
+                    "SELECT memory_id FROM memories WHERE owner_id = ? AND workspace_id = ? "
+                    "AND index_policy = 'normal' AND lifecycle IN ('current', 'historical');",
+                    (owner_id, workspace_id),
+                ).fetchall()
+            }
+            return self._enqueue_embedding_jobs_in_tx(con, owner_id, workspace_id, profile_id, ids, stamp)
+
     def retire_embedding_profile(self, profile_id: str, *, now_iso: Optional[str] = None) -> None:
         with self.write_transaction() as con:
             con.execute(
@@ -732,42 +789,66 @@ class SQLiteMemoryStore:
             ).fetchone()
             if profile is None or profile["status"] != "ready":
                 raise ValueError(f"Embedding profile is not ready: {profile_id}")
-            params: List[Any] = [owner_id, workspace_id]
-            extra = ""
-            if memory_ids:
-                extra = f" AND memory_id IN ({_placeholders(len(memory_ids))})"
-                params.extend(sorted(memory_ids))
-            rows = con.execute(
-                f"""
-                SELECT memory_id, revision FROM memories
-                WHERE owner_id = ? AND workspace_id = ? AND index_policy = 'normal'
-                  AND lifecycle IN ('current', 'historical'){extra};
+            return self._enqueue_embedding_jobs_in_tx(
+                con, owner_id, workspace_id, profile_id, memory_ids, stamp
+            )
+
+    def _enqueue_embedding_jobs_in_tx(
+        self,
+        con: sqlite3.Connection,
+        owner_id: str,
+        workspace_id: str,
+        profile_id: str,
+        memory_ids: Optional[Set[str]],
+        stamp: str,
+    ) -> int:
+        params: List[Any] = [owner_id, workspace_id]
+        extra = ""
+        if memory_ids:
+            extra = f" AND m.memory_id IN ({_placeholders(len(memory_ids))})"
+            params.extend(sorted(memory_ids))
+        rows = con.execute(
+            f"""
+            SELECT m.memory_id, m.revision, se.rendering_version, se.dep_signature,
+                   ms.deletion_generation
+            FROM memories m
+            JOIN search_entries se ON se.owner_id = m.owner_id
+                AND se.workspace_id = m.workspace_id AND se.memory_id = m.memory_id
+                AND se.source_revision = m.revision
+            JOIN memory_scopes ms ON ms.owner_id = m.owner_id AND ms.workspace_id = m.workspace_id
+            WHERE m.owner_id = ? AND m.workspace_id = ? AND m.index_policy = 'normal'
+              AND m.lifecycle IN ('current', 'historical'){extra};
+            """,
+            params,
+        ).fetchall()
+        created = 0
+        for row in rows:
+            cur = con.execute(
+                """
+                INSERT INTO embedding_jobs (
+                    job_id, owner_id, workspace_id, memory_id, source_revision, profile_id,
+                    status, attempts, available_at, created_at, updated_at,
+                    rendering_version, dep_signature, expected_deletion_generation
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_id, workspace_id, memory_id, source_revision, profile_id)
+                DO UPDATE SET status = CASE WHEN embedding_jobs.status = 'succeeded'
+                    AND embedding_jobs.rendering_version = excluded.rendering_version
+                    AND embedding_jobs.dep_signature = excluded.dep_signature
+                    THEN embedding_jobs.status ELSE 'pending' END,
+                    available_at = excluded.available_at, updated_at = excluded.updated_at,
+                    rendering_version = excluded.rendering_version,
+                    dep_signature = excluded.dep_signature,
+                    expected_deletion_generation = excluded.expected_deletion_generation,
+                    last_error = NULL, last_reason_code = NULL;
                 """,
-                params,
-            ).fetchall()
-            generation_row = con.execute(
-                "SELECT search_generation FROM memory_scopes WHERE owner_id = ? AND workspace_id = ?;",
-                (owner_id, workspace_id),
-            ).fetchone()
-            generation = int(generation_row[0]) if generation_row else 0
-            created = 0
-            for row in rows:
-                cur = con.execute(
-                    """
-                    INSERT INTO embedding_jobs (
-                        job_id, owner_id, workspace_id, memory_id, source_revision, profile_id,
-                        status, attempts, available_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
-                    ON CONFLICT(owner_id, workspace_id, memory_id, source_revision, profile_id)
-                    DO UPDATE SET status = CASE WHEN embedding_jobs.status = 'succeeded'
-                        THEN embedding_jobs.status ELSE 'pending' END,
-                        available_at = excluded.available_at, updated_at = excluded.updated_at,
-                        last_error = NULL;
-                    """,
-                    (str(uuid.uuid4()), owner_id, workspace_id, row["memory_id"], int(row["revision"]), profile_id, stamp, stamp, stamp),
-                )
-                created += int(cur.rowcount > 0)
-            return created
+                (
+                    str(uuid.uuid4()), owner_id, workspace_id, row["memory_id"], int(row["revision"]),
+                    profile_id, stamp, stamp, stamp, int(row["rendering_version"]),
+                    row["dep_signature"], int(row["deletion_generation"]),
+                ),
+            )
+            created += int(cur.rowcount > 0)
+        return created
 
     def claim_embedding_jobs(
         self,
@@ -798,19 +879,23 @@ class SQLiteMemoryStore:
             ).fetchall()
             claimed: List[Dict[str, Any]] = []
             for row in rows:
+                lease_token = str(uuid.uuid4())
                 cur = con.execute(
                     """
                     UPDATE embedding_jobs SET status = 'running', attempts = attempts + 1,
-                        lease_until = ?, updated_at = ?
+                        lease_until = ?, lease_token = ?, updated_at = ?
                     WHERE job_id = ? AND (
                         status = 'pending' OR (status = 'running' AND lease_until <= ?)
                     );
                     """,
-                    (lease_until, stamp, row["job_id"], stamp),
+                    (lease_until, lease_token, stamp, row["job_id"], stamp),
                 )
                 if cur.rowcount:
                     item = dict(row)
-                    item.update(status="running", attempts=int(row["attempts"]) + 1, lease_until=lease_until)
+                    item.update(
+                        status="running", attempts=int(row["attempts"]) + 1,
+                        lease_until=lease_until, lease_token=lease_token,
+                    )
                     claimed.append(item)
             return claimed
 
@@ -820,15 +905,17 @@ class SQLiteMemoryStore:
         error: str,
         *,
         retry: bool = True,
+        reason_code: Optional[str] = None,
         now_iso: Optional[str] = None,
     ) -> None:
         stamp = now_iso or self.clock()
         status = "pending" if retry else "failed"
         with self.write_transaction() as con:
             con.execute(
-                "UPDATE embedding_jobs SET status = ?, lease_until = NULL, last_error = ?, "
-                "available_at = ?, updated_at = ? WHERE job_id = ?;",
-                (status, str(error)[:2000], stamp, stamp, job_id),
+                "UPDATE embedding_jobs SET status = ?, lease_until = NULL, lease_token = NULL, "
+                "last_error = NULL, last_reason_code = ?, available_at = ?, updated_at = ? "
+                "WHERE job_id = ?;",
+                (status, reason_code or "worker_error", stamp, stamp, job_id),
             )
 
     def reconcile_embedding_jobs(self, *, profile_id: Optional[str] = None) -> int:
@@ -841,7 +928,7 @@ class SQLiteMemoryStore:
                 extra = " AND profile_id = ?"
                 params.append(profile_id)
             cur = con.execute(
-                f"UPDATE embedding_jobs SET status = 'pending', lease_until = NULL, updated_at = ? "
+                f"UPDATE embedding_jobs SET status = 'pending', lease_until = NULL, lease_token = NULL, updated_at = ? "
                 f"WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until <= ?{extra};",
                 [stamp, stamp, *params[1:]],
             )

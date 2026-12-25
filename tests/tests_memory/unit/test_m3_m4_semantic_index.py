@@ -51,7 +51,7 @@ def _save_note(svc: MemoryService, principal: PrincipalScope, text: str, pos: in
 def test_v2_migration_is_additive_and_has_indexing_tables(tmp_path: Path) -> None:
     svc, _ = _service(tmp_path)
     try:
-        assert svc.store.capabilities.schema_version == 2
+        assert svc.store.capabilities.schema_version == 4
         with svc.store.read_connection() as con:
             tables = {
                 row["name"] for row in con.execute(
@@ -96,6 +96,28 @@ def test_fake_embedding_job_lifecycle_exact_search_and_restart_lease(tmp_path: P
         assert claimed
         changed = svc.store.reconcile_embedding_jobs(profile_id=embedder.profile_id)
         assert changed >= 0  # the injected clock may make the lease future-dated
+    finally:
+        svc.store.close()
+
+
+def test_active_profile_auto_enqueues_after_canonical_capture(tmp_path: Path) -> None:
+    svc, principal = _service(tmp_path)
+    try:
+        embedder = HashEmbedder(dimensions=16)
+        worker = EmbeddingIndexWorker(svc.store, embedder)
+        worker.ensure_profile()
+        assert svc.store.set_active_embedding_profile("owner", "work", embedder.profile_id) == 0
+        receipt = _save_note(svc, principal, "Active profile indexing is automatic", 1)
+        assert receipt.saved_ids
+        with svc.store.read_connection() as con:
+            job = con.execute(
+                "SELECT profile_id, rendering_version, dep_signature, expected_deletion_generation "
+                "FROM embedding_jobs WHERE memory_id = ?;",
+                (receipt.saved_ids[0],),
+            ).fetchone()
+        assert job is not None and job["profile_id"] == embedder.profile_id
+        assert job["dep_signature"]
+        assert worker.process_batch(limit=2)["attached"] == 1
     finally:
         svc.store.close()
 

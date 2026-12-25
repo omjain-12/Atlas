@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..models import SchemaVersionError, utc_now_iso
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 4
 
 
 class StorageCapabilities(BaseModel):
@@ -463,6 +463,21 @@ CREATE INDEX IF NOT EXISTS idx_embedding_jobs_scope
     ON embedding_jobs(owner_id, workspace_id, profile_id, status);
 """
 
+_MIGRATION_V3_HARDENING = """
+ALTER TABLE memory_scopes ADD COLUMN active_embedding_profile_id TEXT;
+ALTER TABLE search_vectors ADD COLUMN rendering_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE search_vectors ADD COLUMN dep_signature TEXT NOT NULL DEFAULT '';
+ALTER TABLE search_vectors ADD COLUMN deletion_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE embedding_jobs ADD COLUMN rendering_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE embedding_jobs ADD COLUMN dep_signature TEXT NOT NULL DEFAULT '';
+ALTER TABLE embedding_jobs ADD COLUMN expected_deletion_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE embedding_jobs ADD COLUMN lease_token TEXT;
+ALTER TABLE embedding_jobs ADD COLUMN last_reason_code TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_embedding_jobs_lease
+    ON embedding_jobs(status, lease_until, available_at);
+"""
+
 
 def _execute_sql_batch(con: sqlite3.Connection, sql_text: str) -> None:
     """Execute semicolon-separated DDL statements without implicit executescript commits."""
@@ -507,9 +522,44 @@ def _apply_v2(con: sqlite3.Connection) -> None:
     _execute_sql_batch(con, table_ddl)
 
 
+def _apply_v3(con: sqlite3.Connection) -> None:
+    scope_columns = {str(row[1]) for row in con.execute("PRAGMA table_info(memory_scopes);").fetchall()}
+    for name, statement in (
+        ("active_embedding_profile_id", "ALTER TABLE memory_scopes ADD COLUMN active_embedding_profile_id TEXT;"),
+    ):
+        if name not in scope_columns:
+            con.execute(statement)
+    vector_columns = {str(row[1]) for row in con.execute("PRAGMA table_info(search_vectors);").fetchall()}
+    for name, statement in (
+        ("rendering_version", "ALTER TABLE search_vectors ADD COLUMN rendering_version INTEGER NOT NULL DEFAULT 1;"),
+        ("dep_signature", "ALTER TABLE search_vectors ADD COLUMN dep_signature TEXT NOT NULL DEFAULT '';"),
+        ("deletion_generation", "ALTER TABLE search_vectors ADD COLUMN deletion_generation INTEGER NOT NULL DEFAULT 0;"),
+    ):
+        if name not in vector_columns:
+            con.execute(statement)
+    job_columns = {str(row[1]) for row in con.execute("PRAGMA table_info(embedding_jobs);").fetchall()}
+    for name, statement in (
+        ("rendering_version", "ALTER TABLE embedding_jobs ADD COLUMN rendering_version INTEGER NOT NULL DEFAULT 1;"),
+        ("dep_signature", "ALTER TABLE embedding_jobs ADD COLUMN dep_signature TEXT NOT NULL DEFAULT '';"),
+        ("expected_deletion_generation", "ALTER TABLE embedding_jobs ADD COLUMN expected_deletion_generation INTEGER NOT NULL DEFAULT 0;"),
+        ("lease_token", "ALTER TABLE embedding_jobs ADD COLUMN lease_token TEXT;"),
+        ("last_reason_code", "ALTER TABLE embedding_jobs ADD COLUMN last_reason_code TEXT;"),
+    ):
+        if name not in job_columns:
+            con.execute(statement)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_embedding_jobs_lease ON embedding_jobs(status, lease_until, available_at);")
+
+
+def _apply_v4(con: sqlite3.Connection) -> None:
+    """Repair v3 databases created before table-local column checks were fixed."""
+    _apply_v3(con)
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], Optional[Tuple[bool, bool]]]]] = [
     (1, "Initial Atlas Stage 1-2 personal memory schema", _apply_v1),
     (2, "Durable embedding profiles, vectors, jobs, and search generations", _apply_v2),
+    (3, "Index metadata, active profiles, and lease diagnostics", _apply_v3),
+    (4, "Repair table-local index metadata migration", _apply_v4),
 ]
 
 

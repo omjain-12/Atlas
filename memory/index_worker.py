@@ -40,6 +40,7 @@ class EmbeddingIndexWorker:
                     row = con.execute(
                         """
                         SELECT se.rendered_text, se.source_revision
+                               , se.rendering_version, se.dep_signature
                         FROM search_entries se
                         WHERE se.owner_id = ? AND se.workspace_id = ? AND se.memory_id = ?;
                         """,
@@ -54,6 +55,10 @@ class EmbeddingIndexWorker:
                     memory_id=job["memory_id"],
                     source_revision=int(job["source_revision"]),
                     vector=vector,
+                    expected_deletion_generation=int(job["expected_deletion_generation"]),
+                    expected_rendering_version=int(job["rendering_version"]),
+                    expected_dep_signature=str(job["dep_signature"]),
+                    lease_token=str(job.get("lease_token") or ""),
                 )
                 if not ok:
                     raise ValueError("Guard rejected stale, restricted, or changed memory.")
@@ -61,11 +66,15 @@ class EmbeddingIndexWorker:
             except Exception as exc:
                 failed += 1
                 message = str(exc)
-                retryable = not any(
+                stale = any(
                     marker in message.casefold()
                     for marker in ("stale", "guard rejected", "restricted", "unavailable")
                 )
-                self.store.fail_embedding_job(job["job_id"], message, retry=retryable)
+                retryable = not stale
+                self.store.fail_embedding_job(
+                    job["job_id"], message, retry=retryable,
+                    reason_code="stale_attachment" if stale else "worker_error",
+                )
         return {"claimed": len(jobs), "processed": processed, "attached": attached, "failed": failed}
 
     def reconcile_pending(self) -> int:

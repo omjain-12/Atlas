@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -247,6 +247,7 @@ class Qualifiers(StrictModel):
     like_or_avoid: Optional[Literal["like", "avoid"]] = None
     contact_label: Optional[str] = None
     edit_scope: Optional[str] = None
+    education_episode_id: Optional[str] = None
 
 
 class BusinessHoursValue(StrictModel):
@@ -277,6 +278,8 @@ class ScopeState(BaseModel):
     ingress_sequence: int
     deletion_cutoff_seq: int
     deletion_cutoff_source_time: Optional[str] = None
+    search_generation: int = 0
+    active_embedding_profile_id: Optional[str] = None
     settings: OwnerSettings
 
 
@@ -662,6 +665,49 @@ class MemoryPage(BaseModel):
     deletion_generation: int = 0
 
 
+class TemporalFilter(BaseModel):
+    valid_at: Optional[str] = None
+    valid_after: Optional[str] = None
+    valid_before: Optional[str] = None
+    include_historical: bool = False
+    recent_window_days: Optional[int] = None
+
+
+class RequiredSlot(BaseModel):
+    slot_name: str
+    entity_ref: Optional[str] = None
+    predicate: Optional[str] = None
+    organization_name: Optional[str] = None
+    project_name: Optional[str] = None
+    contact_field: Optional[Literal["contact.email", "contact.phone"]] = None
+    required: bool = True
+
+
+class MemoryQueryPlan(BaseModel):
+    principal: PrincipalScope
+    readable_workspaces: List[str] = Field(default_factory=list)
+    task_id: str = ""
+    turn_id: str = ""
+    raw_user_query: str = ""
+    lexical_query: Optional[str] = None
+    semantic_query: str = ""
+    target_entities: List[str] = Field(default_factory=list)
+    target_predicates: List[str] = Field(default_factory=list)
+    required_slots: List[RequiredSlot] = Field(default_factory=list)
+    allowed_context_kinds: List[ContextKind] = Field(
+        default_factory=lambda: ["real_world", "general_reference"]
+    )
+    history_requested: bool = False
+    temporal_filter: Optional[TemporalFilter] = None
+    purpose: str = "planning"
+    contact_access_intent: Literal["none", "lookup", "draft_handoff", "task_use"] = "none"
+    mode_hint: Optional[RetrievalMode] = None
+    effective_mode: RetrievalMode = "disabled"
+    token_budget: int = 1500
+    retrieval_deadline: Optional[str] = None
+    policy_version: int = 1
+
+
 class RetrievalRequest(BaseModel):
     principal: PrincipalScope
     task_id: str = ""
@@ -670,13 +716,20 @@ class RetrievalRequest(BaseModel):
     explicit_entity_refs: List[str] = Field(default_factory=list)
     target_predicates: List[str] = Field(default_factory=list)
     topic_query: str = ""
+    raw_user_query: Optional[str] = None
+    lexical_query: Optional[str] = None
+    semantic_query: Optional[str] = None
+    required_slots: List[Union[RequiredSlot, str]] = Field(default_factory=list)
     allowed_context_kinds: List[ContextKind] = Field(
         default_factory=lambda: ["real_world", "general_reference"]
     )
     contact_access_intent: Literal["none", "lookup", "draft_handoff", "task_use"] = "none"
     include_history: bool = False
+    temporal_filter: Optional[TemporalFilter] = None
     token_budget: int = 1500
+    retrieval_deadline: Optional[str] = None
     mode_hint: Optional[RetrievalMode] = None
+    query_plan: Optional[MemoryQueryPlan] = None
 
 
 class RetrievedFact(BaseModel):
@@ -706,6 +759,13 @@ class RelationPath(BaseModel):
     organization_name: Optional[str] = None
     memory_refs: List[Tuple[str, int]] = Field(default_factory=list)
     evidence_claims: List[str] = Field(default_factory=list)
+    hop_count: int = 1
+    lifecycle: Lifecycle = "current"
+    valid_from: Optional[str] = None
+    valid_to: Optional[str] = None
+    temporal_precision: TemporalPrecision = "unknown"
+    qualifiers: Dict[str, Any] = Field(default_factory=dict)
+    hop_edges: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ContactRef(BaseModel):
@@ -734,6 +794,7 @@ class MemoryContextBundle(BaseModel):
     workspace_id: str
     generation: int
     deletion_generation: int = 0
+    scope_generations: Dict[str, Tuple[int, int, int]] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
     facts: List[RetrievedFact] = Field(default_factory=list)
     preferences: List[RetrievedFact] = Field(default_factory=list)
@@ -747,6 +808,11 @@ class MemoryContextBundle(BaseModel):
     dependency_ids: List[Tuple[str, int]] = Field(default_factory=list)
     degraded_search: bool = False
     unavailable: bool = False
+    traversal_incomplete: bool = False
+    incomplete_reasons: List[str] = Field(default_factory=list)
+    resolved_slots: Dict[str, Any] = Field(default_factory=dict)
+    missing_slots: List[str] = Field(default_factory=list)
+    query_plan: Optional[MemoryQueryPlan] = None
 
 
 class StepMemoryRequest(BaseModel):
@@ -774,6 +840,7 @@ class StepMemoryGrant(BaseModel):
     allowed_fields: List[str] = Field(default_factory=list)
     target_account: Optional[str] = None
     target_origin: Optional[str] = None
+    allowed_workspaces: List[str] = Field(default_factory=list)
     expires_at: str
     mutation_generation: int
     deletion_generation: int
