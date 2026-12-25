@@ -52,7 +52,7 @@ def _save_note(svc: MemoryService, principal: PrincipalScope, text: str, pos: in
 def test_v2_migration_is_additive_and_has_indexing_tables(tmp_path: Path) -> None:
     svc, _ = _service(tmp_path)
     try:
-        assert svc.store.capabilities.schema_version == 4
+        assert svc.store.capabilities.schema_version == 5
         with svc.store.read_connection() as con:
             tables = {
                 row["name"] for row in con.execute(

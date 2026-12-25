@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..models import SchemaVersionError, utc_now_iso
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 class StorageCapabilities(BaseModel):
@@ -478,6 +478,35 @@ CREATE INDEX IF NOT EXISTS idx_embedding_jobs_lease
     ON embedding_jobs(status, lease_until, available_at);
 """
 
+_MIGRATION_V5_PROCEDURES = """
+CREATE TABLE IF NOT EXISTS procedures (
+    owner_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    procedure_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    procedure_kind TEXT NOT NULL CHECK (procedure_kind IN ('workflow', 'failure_playbook', 'website_guide')),
+    site_origin TEXT,
+    title TEXT NOT NULL,
+    trigger_text TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    constraints_json TEXT NOT NULL DEFAULT '[]',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'approved' CHECK (status IN ('candidate', 'approved', 'retired')),
+    source_class TEXT NOT NULL CHECK (source_class IN ('user_approved', 'agent_suggestion', 'imported')),
+    source_conversation_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, workspace_id, procedure_id),
+    FOREIGN KEY (owner_id, workspace_id) REFERENCES memory_scopes(owner_id, workspace_id),
+    CHECK (procedure_kind != 'website_guide' OR site_origin IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_procedures_scope_status
+    ON procedures(owner_id, workspace_id, status, procedure_kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_procedures_site
+    ON procedures(owner_id, workspace_id, site_origin, status);
+"""
+
 
 def _execute_sql_batch(con: sqlite3.Connection, sql_text: str) -> None:
     """Execute semicolon-separated DDL statements without implicit executescript commits."""
@@ -555,11 +584,16 @@ def _apply_v4(con: sqlite3.Connection) -> None:
     _apply_v3(con)
 
 
+def _apply_v5(con: sqlite3.Connection) -> None:
+    _execute_sql_batch(con, _MIGRATION_V5_PROCEDURES)
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], Optional[Tuple[bool, bool]]]]] = [
     (1, "Initial Atlas Stage 1-2 personal memory schema", _apply_v1),
     (2, "Durable embedding profiles, vectors, jobs, and search generations", _apply_v2),
     (3, "Index metadata, active profiles, and lease diagnostics", _apply_v3),
     (4, "Repair table-local index metadata migration", _apply_v4),
+    (5, "Approved procedural memory and website guide storage", _apply_v5),
 ]
 
 

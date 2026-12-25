@@ -68,6 +68,13 @@ from .resolution import (
 from .retention import DiagnosticSegmentStore, build_retention_context
 from .retrieval import retrieve_memory_bundle
 from .session.context import BundleCache
+from .procedures import (
+    ProcedureCandidate,
+    ProcedureRecord,
+    forget_procedure,
+    save_approved_procedure,
+    search_procedures,
+)
 
 DEFAULT_MEMORY_ROOT = Path(__file__).resolve().parents[1] / "data" / "memory"
 
@@ -578,6 +585,41 @@ class MemoryService:
         if self.semantic_worker is None:
             return {"claimed": 0, "processed": 0, "attached": 0, "failed": 0}
         return self.semantic_worker.process_batch(limit=limit)
+
+    def save_procedure(
+        self,
+        principal: PrincipalScope,
+        candidate: ProcedureCandidate,
+        *,
+        conversation_id: str = "",
+        retention_mode: RetentionMode = "normal",
+    ) -> Optional[ProcedureRecord]:
+        if retention_mode in {"no_save", "temporary"} or principal.temporary_session:
+            return None
+        return save_approved_procedure(
+            self.store, principal, candidate, conversation_id=conversation_id
+        )
+
+    def search_procedures(
+        self,
+        principal: PrincipalScope,
+        query: str,
+        *,
+        site_origin: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[ProcedureRecord]:
+        return search_procedures(
+            self.store, principal, query, site_origin=site_origin, limit=limit
+        )
+
+    def forget_procedure(self, principal: PrincipalScope, procedure_id: str) -> bool:
+        return forget_procedure(self.store, principal, procedure_id)
+
+    def forget(self, request: ControlRequest) -> ControlReceipt:
+        return forget_memories(self.store, request)
+
+    def apply_no_save(self, request: ControlRequest, *, one_turn_only: bool = False) -> ControlReceipt:
+        return apply_no_save(self.store, request, one_turn_only=one_turn_only)
 
     def inspect(self, request: InspectRequest) -> MemoryPage:
         return inspect_memories(self.store, request)

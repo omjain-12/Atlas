@@ -602,6 +602,39 @@ class SQLiteMemoryStore:
             (owner_id, workspace_id, default_context_id(owner_id, workspace_id)),
         )
 
+    def delete_procedures_in_tx(
+        self,
+        con: sqlite3.Connection,
+        owner_id: str,
+        workspace_id: str,
+        *,
+        conversation_id: Optional[str] = None,
+        all_records: bool = False,
+    ) -> List[str]:
+        if not all_records and conversation_id is None:
+            return []
+        if all_records:
+            rows = con.execute(
+                "SELECT procedure_id FROM procedures WHERE owner_id = ? AND workspace_id = ?;",
+                (owner_id, workspace_id),
+            ).fetchall()
+            con.execute(
+                "DELETE FROM procedures WHERE owner_id = ? AND workspace_id = ?;",
+                (owner_id, workspace_id),
+            )
+        else:
+            rows = con.execute(
+                "SELECT procedure_id FROM procedures WHERE owner_id = ? AND workspace_id = ? "
+                "AND source_conversation_id = ?;",
+                (owner_id, workspace_id, conversation_id),
+            ).fetchall()
+            con.execute(
+                "DELETE FROM procedures WHERE owner_id = ? AND workspace_id = ? "
+                "AND source_conversation_id = ?;",
+                (owner_id, workspace_id, conversation_id),
+            )
+        return [str(row[0]) for row in rows]
+
     def sync_memories_search(
         self,
         con: sqlite3.Connection,

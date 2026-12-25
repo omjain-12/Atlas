@@ -40,7 +40,7 @@ def test_schema_pragmas_fts5_and_newer_version_refusal(tmp_path: Path) -> None:
     db_path = tmp_path / "memory.sqlite3"
     svc = MemoryService(db_path=db_path, owner_id="owner_a")
     caps = svc.store.capabilities
-    assert caps.schema_version == 4
+    assert caps.schema_version == 5
     assert caps.fts5_available is True
     assert caps.foreign_keys_enabled is True
     assert caps.secure_delete_enabled is True

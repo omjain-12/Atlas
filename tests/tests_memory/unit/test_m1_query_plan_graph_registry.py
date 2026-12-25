@@ -93,8 +93,8 @@ def _setup_service(tmp_path: Path, name: str = "m1_unit.sqlite3") -> tuple[Memor
 def test_schema_remains_v1_and_reuses_canonical_tables(tmp_path: Path) -> None:
     svc, p = _setup_service(tmp_path, "schema.sqlite3")
     try:
-        assert CURRENT_SCHEMA_VERSION == 4
-        assert svc.store.capabilities.schema_version == 4
+        assert CURRENT_SCHEMA_VERSION == 5
+        assert svc.store.capabilities.schema_version == 5
         with svc.store.read_connection() as con:
             tables = {
                 r["name"]

@@ -46,6 +46,15 @@ from .embeddings import EmbedderProtocol, HashEmbedder, LocalE5Embedder
 from .index_worker import EmbeddingIndexWorker
 from .semantic import SemanticShadowResult, semantic_shadow_search
 from .activation import ActivationDecision, activate_calibrated_profile, evaluate_activation
+from .procedures import (
+    ProcedureCandidate,
+    ProcedureRecord,
+    forget_procedure,
+    normalize_site_origin,
+    propose_failure_playbook,
+    save_approved_procedure,
+    search_procedures,
+)
 
 __all__ = [
     "AmbiguousTargetError",
@@ -97,4 +106,11 @@ __all__ = [
     "ActivationDecision",
     "activate_calibrated_profile",
     "evaluate_activation",
+    "ProcedureCandidate",
+    "ProcedureRecord",
+    "forget_procedure",
+    "normalize_site_origin",
+    "propose_failure_playbook",
+    "save_approved_procedure",
+    "search_procedures",
 ]

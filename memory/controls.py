@@ -335,21 +335,29 @@ def edit_memory_item(
             new_obj_id = mem.object_entity_id
             if mem.value_type == "entity_ref":
                 target_name = request.new_value_text.strip()
+                spec = PREDICATE_REGISTRY.get(mem.predicate)
+                allowed_objs = spec.allowed_objects if (spec and spec.allowed_objects) else ("person",)
+                ent_type_rows = con.execute(
+                    "SELECT entity_id, entity_type FROM entities WHERE owner_id = ? AND workspace_id = ?;",
+                    (owner_id, workspace_id),
+                ).fetchall()
+                ent_types = {r["entity_id"]: r["entity_type"] for r in ent_type_rows}
                 names_map = store.load_entity_names_with_revs(con, owner_id, workspace_id)
                 matched_ent = None
                 for eid, (ename, _) in names_map.items():
-                    if ename.strip().lower() == target_name.lower():
+                    if ename.strip().lower() == target_name.lower() and ent_types.get(eid) in allowed_objs:
                         matched_ent = eid
                         break
                 if matched_ent is None:
                     matched_ent = new_id("ent")
+                    new_ent_type = allowed_objs[0]
                     con.execute(
                         """
                         INSERT INTO entities (
                             owner_id, workspace_id, entity_id, entity_type, context_kind, context_id, is_self, created_at
-                        ) VALUES (?, ?, ?, 'person', ?, ?, 0, ?);
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?);
                         """,
-                        (owner_id, workspace_id, matched_ent, mem.context_kind, mem.context_id, now_iso),
+                        (owner_id, workspace_id, matched_ent, new_ent_type, mem.context_kind, mem.context_id, now_iso),
                     )
                     name_mid = new_id("mem")
                     name_slot, _ = compute_slot_key(mem.context_id, matched_ent, "person.name", Qualifiers())
@@ -385,6 +393,9 @@ def edit_memory_item(
                             now_iso,
                         ),
                     )
+                    matched_type = new_ent_type
+                else:
+                    matched_type = ent_types.get(matched_ent, allowed_objs[0])
                 new_obj_id = matched_ent
                 cand_assert = ProposedAssertion(
                     subject_ref=mem.subject_entity_id,
@@ -397,7 +408,7 @@ def edit_memory_item(
                     evidence_kind=mem.evidence_kind,
                     change_intent="correction",
                 )
-                ok, norm_val, err_code = validate_proposed_assertion(cand_assert, subj_type, "person")
+                ok, norm_val, err_code = validate_proposed_assertion(cand_assert, subj_type, matched_type)
                 if not ok:
                     raise PolicyRejectedError(err_code or "validation_rejected")
                 norm_val = None
@@ -534,10 +545,17 @@ def edit_memory_item(
                 """
                 SELECT memory_id FROM memories
                 WHERE owner_id = ? AND workspace_id = ?
-                  AND (subject_entity_id = ? OR object_entity_id = ?);
+                  AND (subject_entity_id = ? OR object_entity_id = ? OR qualifiers_json LIKE ?);
                 """,
-                (owner_id, workspace_id, mem.subject_entity_id, mem.subject_entity_id),
+                (
+                    owner_id,
+                    workspace_id,
+                    mem.subject_entity_id,
+                    mem.subject_entity_id,
+                    f'%"{mem.subject_entity_id}"%',
+                ),
             ).fetchall():
+                sync_ids.add(r["memory_id"])
                 sync_ids.add(r["memory_id"])
 
         store.sync_memories_search(con, owner_id, workspace_id, sync_ids, now_iso)
@@ -801,10 +819,16 @@ def forget_memories(store: SQLiteMemoryStore, request: ControlRequest) -> Contro
         deleted_entities = store.delete_closed_targets(
             con, owner_id, workspace_id, del_mems, del_ents, set()
         )
+        deleted_procedure_ids = store.delete_procedures_in_tx(
+            con,
+            owner_id,
+            workspace_id,
+            all_records=selector.scope_kind == "full_scope",
+        )
 
         ingress_seq = scope_state.ingress_sequence + 1
         deleted_sorted = sorted(del_mems)
-        if not deleted_sorted and not deleted_entities:
+        if not deleted_sorted and not deleted_entities and not deleted_procedure_ids:
             store.record_receipt_in_tx(
                 con,
                 owner_id=owner_id,
@@ -815,7 +839,7 @@ def forget_memories(store: SQLiteMemoryStore, request: ControlRequest) -> Contro
                 operation_kind="forget",
                 status="noop",
                 affected_ids=[],
-                counts={"deleted": 0},
+                counts={"deleted": 0, "deleted_procedures": 0},
                 reason_codes=["no_matching_memories"],
                 mutation_generation=scope_state.mutation_generation,
                 deletion_generation=scope_state.deletion_generation,
@@ -909,8 +933,12 @@ def forget_memories(store: SQLiteMemoryStore, request: ControlRequest) -> Contro
             source_event_id=request.source_event_id,
             operation_kind="forget",
             status="committed",
-            affected_ids=deleted_sorted,
-            counts={"deleted": len(deleted_sorted), "deleted_entities": len(deleted_entities)},
+            affected_ids=[*deleted_sorted, *deleted_procedure_ids],
+            counts={
+                "deleted": len(deleted_sorted),
+                "deleted_entities": len(deleted_entities),
+                "deleted_procedures": len(deleted_procedure_ids),
+            },
             reason_codes=[],
             mutation_generation=mut_gen,
             deletion_generation=del_gen,
@@ -927,8 +955,8 @@ def forget_memories(store: SQLiteMemoryStore, request: ControlRequest) -> Contro
             f"Forgot {len(deleted_sorted)} memory record(s). "
             "Previously produced drafts or external outputs are not automatically deleted."
         ),
-        affected_ids=deleted_sorted,
-        deleted_count=len(deleted_sorted),
+        affected_ids=[*deleted_sorted, *deleted_procedure_ids],
+        deleted_count=len(deleted_sorted) + len(deleted_procedure_ids),
         limitations=[
             "Already-delivered replies, user-requested draft artifacts, and external systems cannot be retroactively recalled by local deletion."
         ],
@@ -1018,6 +1046,9 @@ def apply_no_save(
             )
 
         # Full conversation no-save: retract all provenance from this conversation.
+        deleted_procedure_ids = store.delete_procedures_in_tx(
+            con, owner_id, workspace_id, conversation_id=conv_id
+        )
         retracted = con.execute(
             """
             SELECT DISTINCT memory_id FROM provenance
@@ -1157,8 +1188,12 @@ def apply_no_save(
             source_event_id=request.source_event_id,
             operation_kind="no_save",
             status="committed",
-            affected_ids=deleted_sorted,
-            counts={"deleted": len(deleted_sorted), "reverted": len(reverts)},
+            affected_ids=[*deleted_sorted, *deleted_procedure_ids],
+            counts={
+                "deleted": len(deleted_sorted),
+                "reverted": len(reverts),
+                "deleted_procedures": len(deleted_procedure_ids),
+            },
             reason_codes=["incomplete_rollback"] if incomplete_rollback_slots else [],
             mutation_generation=mut_gen,
             deletion_generation=del_gen,
@@ -1175,8 +1210,8 @@ def apply_no_save(
             "This conversation is marked no-save and its memory contributions were retracted."
             + (" Some previously purged values could not be reconstructed." if incomplete_rollback_slots else "")
         ),
-        affected_ids=deleted_sorted,
-        deleted_count=len(deleted_sorted),
+        affected_ids=[*deleted_sorted, *deleted_procedure_ids],
+        deleted_count=len(deleted_sorted) + len(deleted_procedure_ids),
         updated_count=len(reverts),
         reason_codes=["incomplete_rollback"] if incomplete_rollback_slots else [],
         limitations=limitations,
