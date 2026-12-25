@@ -168,6 +168,9 @@ class LiveRunManager:
             "cached_tokens_known": False,
             "cache_status": "unknown",
             "completion_tokens": 0,
+            "front_door_tokens": 0,
+            "total_tokens": 0,
+            "planner_avoided": 0,
         }
         self._pending_hitl: Optional[Dict[str, Any]] = None
         self._hitl_event = threading.Event()
@@ -179,6 +182,13 @@ class LiveRunManager:
         self._temporary_session = False
         self._retention_mode = "normal"
         self._memory_receipts: List[Dict[str, Any]] = []
+        self._front_door_overrides: Dict[str, Optional[bool]] = {
+            "enabled": None,
+            "shadow": None,
+            "allow_drafts": None,
+            "fastpath": None,
+        }
+        self._front_door_last_decision: Optional[Dict[str, Any]] = None
 
         self._reset_state_locked()
         if not self._custom_agent_factory and self._memory_service is None:
@@ -369,8 +379,12 @@ class LiveRunManager:
             "cached_tokens_known": False,
             "cache_status": "unknown",
             "completion_tokens": 0,
+            "front_door_tokens": 0,
+            "total_tokens": 0,
+            "planner_avoided": 0,
         }
         self._pending_hitl = None
+        self._front_door_last_decision = None
         self._hitl_reply = None
         self._hitl_event.clear()
 
@@ -427,6 +441,25 @@ class LiveRunManager:
                     )
                 except Exception:
                     pass
+            if self._memory_service is not None and not self._custom_agent_factory:
+                gw_ov = self._front_door_overrides.get("enabled")
+                sh_ov = self._front_door_overrides.get("shadow")
+                dr_ov = self._front_door_overrides.get("allow_drafts")
+                fa_ov = self._front_door_overrides.get("fastpath")
+                if gw_ov is True or sh_ov is True:
+                    from memory.front_door import FrontDoor
+
+                    eff_shadow = (sh_ov if sh_ov is not None else False) or (gw_ov is False)
+                    self._agent._front_door = FrontDoor(
+                        self._memory_service,
+                        default_shadow_mode=eff_shadow if sh_ov is not None or gw_ov is not True else None,
+                        default_allow_drafts=dr_ov,
+                        default_deterministic_fastpath=fa_ov,
+                    )
+                    self._agent._front_door_explicitly_provided = True
+                elif gw_ov is False and sh_ov is not True:
+                    self._agent._front_door = None
+                    self._agent._front_door_explicitly_provided = False
             if hasattr(self._agent, "reset_cancel"):
                 self._agent.reset_cancel()
             if is_fresh and hasattr(self._agent, "get_state"):
@@ -508,6 +541,34 @@ class LiveRunManager:
                 for rcpt in dumped.get("memory_receipts") or []:
                     if isinstance(rcpt, dict) and rcpt not in self._memory_receipts:
                         self._memory_receipts.append(rcpt)
+                if self._agent is not None and hasattr(self._agent, "get_state"):
+                    try:
+                        st_obj = self._agent.get_state()
+                        gw_dec = getattr(st_obj, "front_door_decision", None)
+                        if gw_dec is not None and self._front_door_last_decision is None:
+                            gw_d = gw_dec.model_dump(mode="json") if hasattr(gw_dec, "model_dump") else gw_dec
+                            if isinstance(gw_d, dict):
+                                self._front_door_last_decision = {
+                                    "disposition": str(gw_d.get("disposition") or ""),
+                                    "policy_reason_codes": list(gw_d.get("policy_reason_codes") or []),
+                                    "required_capabilities": list(gw_d.get("required_capabilities") or []),
+                                    "bundle_generation": gw_d.get("bundle_generation"),
+                                    "model_used": bool(gw_d.get("model_used")),
+                                    "model_name": gw_d.get("model_name"),
+                                }
+                    except Exception:
+                        pass
+                res_tu = dumped.get("token_usage") if isinstance(dumped.get("token_usage"), dict) else {}
+                if res_tu:
+                    res_pt = int(res_tu.get("prompt_tokens") or 0)
+                    res_ct = int(res_tu.get("completion_tokens") or 0)
+                    res_tot = int(res_tu.get("total_tokens") or (res_pt + res_ct))
+                    if res_pt > self._totals["prompt_tokens"]:
+                        self._totals["prompt_tokens"] = res_pt
+                    if res_ct > self._totals["completion_tokens"]:
+                        self._totals["completion_tokens"] = res_ct
+                    if res_tot > self._totals["total_tokens"]:
+                        self._totals["total_tokens"] = res_tot
                 self._channels["main"]["status"] = raw_status
                 if raw_status == "WAITING_FOR_HUMAN" and isinstance(dumped.get("human_intervention"), dict):
                     self._pending_hitl = dumped["human_intervention"]
@@ -631,6 +692,7 @@ class LiveRunManager:
                 mem_status["memory_used"] = bool(deps)
                 if getattr(st, "memory_receipts", None):
                     mem_status["receipts"] = list(st.memory_receipts[-5:])
+            front_door_status = self.front_door_status_snapshot()
             return {
                 "running": self._running,
                 "status": self._status,
@@ -648,8 +710,56 @@ class LiveRunManager:
                 "pending_hitl": self._pending_hitl,
                 "last_seq": self._next_seq,
                 "memory_status": mem_status,
+                "front_door_status": front_door_status,
                 "rulebook": dict(self._rulebook_meta),
             }
+
+    def front_door_status_snapshot(self) -> Dict[str, Any]:
+        from memory.front_door import (
+            front_door_allow_drafts,
+            front_door_deterministic_fastpath,
+            front_door_enabled,
+            front_door_shadow_enabled,
+        )
+
+        enabled = (
+            self._front_door_overrides["enabled"]
+            if self._front_door_overrides["enabled"] is not None
+            else front_door_enabled()
+        )
+        shadow = (
+            self._front_door_overrides["shadow"]
+            if self._front_door_overrides["shadow"] is not None
+            else front_door_shadow_enabled()
+        )
+        allow_drafts = (
+            self._front_door_overrides["allow_drafts"]
+            if self._front_door_overrides["allow_drafts"] is not None
+            else front_door_allow_drafts()
+        )
+        fastpath = (
+            self._front_door_overrides["fastpath"]
+            if self._front_door_overrides["fastpath"] is not None
+            else front_door_deterministic_fastpath()
+        )
+        svc = self._memory_service
+        metrics = getattr(svc, "metrics", None) if svc is not None else None
+        return {
+            "enabled": bool(enabled),
+            "shadow": bool(shadow),
+            "allow_drafts": bool(allow_drafts),
+            "fastpath_enabled": bool(fastpath),
+            "calls_total": int(getattr(metrics, "front_door_calls_total", 0) or 0),
+            "model_calls_total": int(getattr(metrics, "front_door_model_calls_total", 0) or 0),
+            "fastpath_total": int(getattr(metrics, "front_door_deterministic_fastpath_total", 0) or 0),
+            "handoff_total": int(getattr(metrics, "front_door_handoff_total", 0) or 0),
+            "planner_calls_avoided": int(getattr(metrics, "main_planner_calls_avoided", 0) or 0),
+            "unsupported_claim_total": int(getattr(metrics, "front_door_unsupported_claim_total", 0) or 0),
+            "invalid_model_output_total": int(getattr(metrics, "front_door_invalid_model_output_total", 0) or 0),
+            "generation_mismatch_total": int(getattr(metrics, "front_door_bundle_generation_mismatch_total", 0) or 0),
+            "route_counts": dict(getattr(metrics, "front_door_route_counts", {}) or {}),
+            "last_decision": dict(self._front_door_last_decision) if self._front_door_last_decision else None,
+        }
 
     def is_allowed_artifact(self, path_str: str) -> Optional[Path]:
         if not path_str:
@@ -900,10 +1010,45 @@ class LiveRunManager:
                 else ("miss" if self._totals["cached_tokens_known"] else "unknown")
             )
             self._totals["completion_tokens"] += ct
+            self._totals["total_tokens"] = (
+                self._totals["prompt_tokens"]
+                + self._totals["completion_tokens"]
+                + self._totals["front_door_tokens"]
+            )
             channel["llm_calls"] += 1
             channel["prompt_tokens"] += pt
             channel["cached_tokens"] += cached
             channel["completion_tokens"] += ct
+
+        if source == "MAIN" and phase == "FRONT_DOOR" and event == "front_door_evaluated":
+            gw_tok = max(0, int(data.get("tokens_used") or 0))
+            disp = str(data.get("disposition") or "")
+            self._front_door_last_decision = {
+                "disposition": disp,
+                "shadow_disposition": data.get("shadow_disposition"),
+                "policy_reason_codes": list(data.get("policy_reason_codes") or []),
+                "required_capabilities": list(data.get("required_capabilities") or []),
+                "bundle_id": data.get("bundle_id"),
+                "bundle_generation": data.get("bundle_generation"),
+                "model_used": bool(data.get("model_used")),
+                "model_name": data.get("model_name"),
+                "fact_count": int(data.get("fact_count") or 0),
+                "conflict_count": int(data.get("conflict_count") or 0),
+                "missing_slot_count": int(data.get("missing_slot_count") or 0),
+                "latency_ms": float(data.get("latency_ms") or 0.0),
+                "tokens_used": gw_tok,
+            }
+            if gw_tok > 0:
+                self._totals["front_door_tokens"] += gw_tok
+                if data.get("model_used"):
+                    self._totals["llm_calls"] += 1
+                self._totals["total_tokens"] = (
+                    self._totals["prompt_tokens"]
+                    + self._totals["completion_tokens"]
+                    + self._totals["front_door_tokens"]
+                )
+            if disp == "respond":
+                self._totals["planner_avoided"] += 1
 
         if phase == "OBSERVATION":
             if source == "BROWSER":
@@ -1126,6 +1271,7 @@ def _make_handler(
                     out = page.model_dump(mode="json")
                     out["owner_id"] = principal.owner_id
                     out["metrics"] = svc.metrics.model_dump(mode="json")
+                    out["front_door"] = manager.front_door_status_snapshot()
                     self._send_json(HTTPStatus.OK, out)
                 except Exception as exc:
                     self._handle_memory_error(exc)
@@ -1538,11 +1684,20 @@ def _make_handler(
                             settings_update=upd,
                         )
                     )
+                    for body_k, ov_k in (
+                        ("front_door_enabled", "enabled"),
+                        ("front_door_shadow", "shadow"),
+                        ("front_door_allow_drafts", "allow_drafts"),
+                        ("front_door_fastpath", "fastpath"),
+                    ):
+                        if body_k in body:
+                            manager._front_door_overrides[ov_k] = bool(body[body_k])
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "receipt": rcpt.model_dump(mode="json"),
                             "settings": svc.get_settings(principal).model_dump(mode="json"),
+                            "front_door": manager.front_door_status_snapshot(),
                         },
                     )
                     return
@@ -1941,6 +2096,7 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
       <span>Atlas Live Test Console</span>
       <span id="globalStatus" class="badge status-IDLE">IDLE</span>
       <span id="memoryBadge" class="badge" style="color:var(--muted);border-color:var(--border)">Memory: OFF</span>
+      <span id="front_doorBadge" class="badge" style="color:var(--muted);border-color:var(--border)">FrontDoor: OFF</span>
       <span id="parallelBadge" class="badge" style="display:none;color:var(--warn);border-color:var(--warn)">PARALLEL ACTIVE</span>
     </div>
     <div class="metrics">
@@ -1950,6 +2106,8 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
       <div class="metric-chip">Prompt Tok: <b id="mPromptTok">0</b></div>
       <div class="metric-chip">Cached: <b id="mCache">0%</b></div>
       <div class="metric-chip">Compl Tok: <b id="mCompTok">0</b></div>
+      <div class="metric-chip">Total Tok: <b id="mTotalTok">0</b></div>
+      <div class="metric-chip">GW Saved: <b id="mGwSaved">0</b></div>
     </div>
   </header>
 
@@ -2046,6 +2204,13 @@ _FRONTEND_HTML = r"""<!DOCTYPE html>
         <label><input type="checkbox" id="chkPersonalScope" /> Include Personal Scope</label>
         <button id="memNoSaveBtn" class="warn" style="margin-left:auto;padding:4px 10px">Mark Session No-Save</button>
         <button id="memForgetAllBtn" class="danger" style="padding:4px 10px">Forget Workspace</button>
+      </div>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-2);font-size:12px">
+        <strong style="color:var(--accent)">Memory FrontDoor</strong>
+        <label><input type="checkbox" id="chkGwEnabled" /> FrontDoor Enabled</label>
+        <label><input type="checkbox" id="chkGwShadow" /> Shadow Mode</label>
+        <label><input type="checkbox" id="chkGwDrafts" /> Allow Drafts</label>
+        <span id="gwModalStats" style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)">FrontDoor stats: -</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;padding:8px;border:1px solid var(--border);border-radius:8px;background:#0c1322;font-size:12px">
         <input id="memRuleInput" type="text" placeholder="Never remember topic / rule..." style="flex:1;min-width:180px;padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:#0a101b;color:var(--text)" />
@@ -2186,6 +2351,7 @@ function classifyEvent(ev) {
   if (p === "OBSERVATION") return { cat: "OBS", css: "ev-OBS", label: "OBSERVATION" };
   if (p === "TOOL") return { cat: "TOOL", css: "ev-TOOL", label: e === "tool_call_started" ? "TOOL CALL" : "TOOL RESULT" };
   if (p === "ERROR" || e.includes("failed") || e.includes("rejected")) return { cat: "ERR", css: "ev-ERR", label: `${p}:${e}` };
+  if (p === "FRONT_DOOR") return { cat: "PLAN", css: "ev-PLAN", label: "MEMORY FRONT_DOOR" };
   if (p === "PLANNING" || p === "SCHEDULER" || p === "WORKER" || p === "VERIFICATION" || p === "RESULT" || p === "HITL" || p === "SESSION") {
     return { cat: "PLAN", css: "ev-PLAN", label: `${p}:${e}` };
   }
@@ -2196,6 +2362,19 @@ function summarizeEvent(ev) {
   const p = ev.phase || "";
   const e = ev.event || "";
   const d = ev.data || {};
+  if (p === "FRONT_DOOR") {
+    const codes = Array.isArray(d.policy_reason_codes) ? d.policy_reason_codes.join(", ") : "";
+    const caps = Array.isArray(d.required_capabilities) && d.required_capabilities.length ? ` | caps=[${d.required_capabilities.join(",")}]` : "";
+    const sh = d.shadow_disposition ? ` (shadow: ${d.shadow_disposition})` : "";
+    return `Disposition: ${d.disposition || "?"}${sh}${caps} | gen=${d.bundle_generation ?? "?"} | facts=${d.fact_count || 0} | tokens=${d.tokens_used || 0} | ${d.latency_ms || 0}ms${codes ? "\nReasons: " + codes : ""}`;
+  }
+  if (p === "FRONT_DOOR") {
+    const codes = Array.isArray(d.policy_reason_codes) ? d.policy_reason_codes.join(", ") : "";
+    const caps = Array.isArray(d.required_capabilities) && d.required_capabilities.length ? ` | caps=${d.required_capabilities.join(",")}` : "";
+    const sh = d.shadow_disposition ? ` (shadow=${d.shadow_disposition})` : "";
+    return `<div class="ev-meta">Disposition: <b>${esc(d.disposition || "?")}</b>${esc(sh)}${esc(caps)} | Gen: ${esc(d.bundle_generation ?? "?")} | Facts: ${esc(d.fact_count || 0)} | Conflicts: ${esc(d.conflict_count || 0)} | Latency: ${esc(d.latency_ms || 0)} ms | Tokens: ${esc(d.tokens_used || 0)}</div>` +
+      (codes ? `<div class="ev-preview">Reasons: ${esc(codes)}</div>` : "");
+  }
   if (p === "SESSION" && e === "message_received") {
     return String(d.content || "");
   }
@@ -2258,6 +2437,13 @@ function buildEventSummaryHtml(ev) {
   const e = ev.event || "";
   const d = ev.data || {};
 
+  if (p === "FRONT_DOOR") {
+    const codes = Array.isArray(d.policy_reason_codes) ? d.policy_reason_codes.join(", ") : "";
+    const caps = Array.isArray(d.required_capabilities) && d.required_capabilities.length ? ` | caps=${d.required_capabilities.join(",")}` : "";
+    const sh = d.shadow_disposition ? ` (shadow=${d.shadow_disposition})` : "";
+    return `<div class="ev-meta">Disposition: <b>${esc(d.disposition || "?")}</b>${esc(sh)}${esc(caps)} | Gen: ${esc(d.bundle_generation ?? "?")} | Facts: ${esc(d.fact_count || 0)} | Conflicts: ${esc(d.conflict_count || 0)} | Latency: ${esc(d.latency_ms || 0)} ms | Tokens: ${esc(d.tokens_used || 0)}</div>` +
+      (codes ? `<div class="ev-preview">Reasons: ${esc(codes)}</div>` : "");
+  }
   if (p === "SESSION" && e === "message_received") {
     return renderPreviewWithMore(d.content, { maxChars: 240, maxLines: 4, label: "Read more (Message)" });
   }
@@ -2417,11 +2603,38 @@ function renderHeader() {
   if (tbtn) {
     tbtn.textContent = "Temporary Chat: " + (ms.temporary_session ? "ON" : "OFF");
   }
+  const gw = snap.front_door_status || {};
+  const gb = el("front_doorBadge");
+  if (gb) {
+    const last = gw.last_decision;
+    if (gw.shadow && !gw.enabled) {
+      gb.textContent = last && last.shadow_disposition ? ("FrontDoor: SHADOW (" + last.shadow_disposition + ")") : "FrontDoor: SHADOW";
+      gb.style.color = "var(--accent)";
+    } else if (last && last.disposition === "respond") {
+      gb.textContent = "FrontDoor: FASTPATH";
+      gb.style.color = "var(--ok)";
+    } else if (last && last.disposition === "clarify") {
+      gb.textContent = "FrontDoor: CLARIFY";
+      gb.style.color = "var(--warn)";
+    } else if (last && last.disposition === "handoff") {
+      gb.textContent = "FrontDoor: HANDOFF";
+      gb.style.color = "var(--accent)";
+    } else if (gw.enabled) {
+      gb.textContent = "FrontDoor: ON";
+      gb.style.color = "var(--ok)";
+    } else {
+      gb.textContent = "FrontDoor: OFF";
+      gb.style.color = "var(--muted)";
+    }
+  }
   el("mSession").textContent = snap.session_id ? snap.session_id.slice(0, 8) : "-";
   const t = snap.totals || {};
   el("mCalls").textContent = t.llm_calls || 0;
   el("mPromptTok").textContent = (t.prompt_tokens || 0).toLocaleString();
   el("mCompTok").textContent = (t.completion_tokens || 0).toLocaleString();
+  const totalTok = t.total_tokens != null ? t.total_tokens : ((t.prompt_tokens || 0) + (t.completion_tokens || 0) + (t.front_door_tokens || 0));
+  if (el("mTotalTok")) el("mTotalTok").textContent = Number(totalTok || 0).toLocaleString();
+  if (el("mGwSaved")) el("mGwSaved").textContent = (gw.planner_calls_avoided || t.planner_avoided || 0).toLocaleString();
   const pct = t.prompt_tokens ? (((t.cached_tokens || 0) / t.prompt_tokens) * 100).toFixed(1) : "0.0";
   el("mCache").textContent = pct + "%";
 
@@ -2874,6 +3087,13 @@ async function loadMemoryPanel() {
     el("chkCapEnabled").checked = !!s.capture_enabled;
     el("chkRetEnabled").checked = !!s.retrieval_enabled;
     el("chkPersonalScope").checked = !!s.include_personal_scope;
+    const gw = data.front_door || {};
+    if (el("chkGwEnabled")) el("chkGwEnabled").checked = !!gw.enabled;
+    if (el("chkGwShadow")) el("chkGwShadow").checked = !!gw.shadow;
+    if (el("chkGwDrafts")) el("chkGwDrafts").checked = !!gw.allow_drafts;
+    if (el("gwModalStats")) {
+      el("gwModalStats").textContent = `calls=${gw.calls_total || 0} | fastpath=${gw.fastpath_total || 0} | handoffs=${gw.handoff_total || 0} | avoided=${gw.planner_calls_avoided || 0}`;
+    }
     el("memCount").textContent = `${data.total_count || 0} items (gen ${data.mutation_generation || 0}/${data.deletion_generation || 0})`;
     const items = data.items || [];
     el("memItemsList").innerHTML = items.length ? items.map((it) => {
@@ -2926,6 +3146,9 @@ async function saveMemSettings() {
       capture_enabled: el("chkCapEnabled").checked,
       retrieval_enabled: el("chkRetEnabled").checked,
       include_personal_scope: el("chkPersonalScope").checked,
+      front_door_enabled: el("chkGwEnabled") ? el("chkGwEnabled").checked : undefined,
+      front_door_shadow: el("chkGwShadow") ? el("chkGwShadow").checked : undefined,
+      front_door_allow_drafts: el("chkGwDrafts") ? el("chkGwDrafts").checked : undefined,
     });
     el("memStatusNote").textContent = (out.receipt && out.receipt.reply_text) || "Settings saved.";
     loadMemoryPanel();
@@ -2996,8 +3219,8 @@ el("memoryModal").addEventListener("click", (e) => {
 });
 el("memRefreshBtn").onclick = loadMemoryPanel;
 el("memWorkspace").onchange = loadMemoryPanel;
-["chkMemEnabled", "chkCapEnabled", "chkRetEnabled", "chkPersonalScope"].forEach((id) => {
-  el(id).onchange = saveMemSettings;
+["chkMemEnabled", "chkCapEnabled", "chkRetEnabled", "chkPersonalScope", "chkGwEnabled", "chkGwShadow", "chkGwDrafts"].forEach((id) => {
+  if (el(id)) el(id).onchange = saveMemSettings;
 });
 el("memNoSaveBtn").onclick = async () => {
   const ws = (el("memWorkspace") && el("memWorkspace").value) || "default";

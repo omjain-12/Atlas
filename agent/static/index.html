@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Atlas</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="atlas-root" class="atlas-root" aria-live="polite">
+    <div class="boot-fallback">
+      <div class="brand-mark">A</div>
+      <span>Loading Atlas…</span>
+      <!-- Preserve key static labels for initial HTML inspection -->
+      <span class="sr-only">New chat</span>
+    </div>
+  </div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <div id="dialog-root"></div>
+  <script src="/static/components.js"></script>
+  <script src="/static/pages.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

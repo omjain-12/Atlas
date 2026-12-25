@@ -38,12 +38,31 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from agent import AgentState, AgentStatus, HumanInterventionRequest, MainAgent
-from agent.tracer import add_live_listener, remove_live_listener
+from agent.frontend_services import AuthService, CalendarService, SettingsStore, TaskStore
+from agent.tracer import (
+    add_live_listener as add_main_listener,
+    remove_live_listener as remove_main_listener,
+)
 from browser_agent import BrowserAgent
+from browser_agent.trace_viewer import (
+    add_live_listener as add_browser_listener,
+    remove_live_listener as remove_browser_listener,
+)
 from capabilities.cancellation import RunCancelledError
 from desktop_agent import DesktopAgent
+from desktop_agent.tracer import (
+    add_live_listener as add_desktop_listener,
+    remove_live_listener as remove_desktop_listener,
+)
 from memory.extraction import AtlasMemoryLLM
-from memory.models import InspectRequest, MemorySettingsUpdate, PrincipalScope
+from memory.models import (
+    ControlRequest,
+    InspectRequest,
+    MemorySettingsUpdate,
+    PrincipalScope,
+    ProposedForget,
+    ProposedLearningRule,
+)
 from memory.service import DEFAULT_MEMORY_ROOT, MemoryService, resolve_local_owner_id
 
 load_dotenv()
@@ -69,6 +88,63 @@ _PLUMBING_ALIAS_SUFFIXES = (
     ":browser_result",
     ":browser_result.json",
 )
+
+
+def _empty_token_usage() -> Dict[str, Any]:
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 0,
+        "llm_calls": 0,
+        "front_door_tokens": 0,
+        "planner_avoided": 0,
+        "by_agent": {},
+    }
+
+
+def _normalize_token_usage(raw: Any) -> Dict[str, Any]:
+    base = _empty_token_usage()
+    if not isinstance(raw, dict):
+        return base
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "total_tokens", "llm_calls", "front_door_tokens", "planner_avoided"):
+        try:
+            base[key] = max(0, int(raw.get(key) or 0))
+        except (TypeError, ValueError):
+            base[key] = 0
+    if isinstance(raw.get("by_agent"), dict):
+        base["by_agent"] = {
+            str(k): max(0, int(v or 0))
+            for k, v in raw["by_agent"].items()
+            if isinstance(k, str)
+        }
+    return base
+
+
+def _extract_front_door_status(decision: Any, *, tokens_used: int = 0) -> Optional[Dict[str, Any]]:
+    if decision is None:
+        return None
+    if hasattr(decision, "model_dump"):
+        d = decision.model_dump(mode="json")
+    elif isinstance(decision, dict):
+        d = decision
+    else:
+        return None
+    codes = [str(c) for c in (d.get("policy_reason_codes") or []) if c]
+    return {
+        "disposition": str(getattr(d.get("disposition"), "value", d.get("disposition")) or ""),
+        "shadow_disposition": (
+            str(getattr(d.get("shadow_disposition"), "value", d.get("shadow_disposition")))
+            if d.get("shadow_disposition") is not None
+            else None
+        ),
+        "model_used": bool(d.get("model_used")),
+        "fastpath": "deterministic_fastpath" in codes,
+        "reason_codes": codes,
+        "required_capabilities": [str(c) for c in (d.get("required_capabilities") or []) if c],
+        "bundle_generation": d.get("bundle_generation"),
+        "tokens_used": max(0, int(tokens_used or 0)),
+    }
 
 
 def _default_agent_factory(human_handler: Callable[[HumanInterventionRequest], Any]) -> MainAgent:
@@ -174,12 +250,23 @@ class UserChatManager:
         memory_root: Optional[Path] = None,
         workspace_id: str = "default",
         auto_enable_memory: Optional[bool] = None,
+        data_dir: Optional[Path] = None,
+        require_auth: Optional[bool] = None,
     ) -> None:
         self._agent_factory = agent_factory or _default_agent_factory
         self._chats_dir = (chats_dir or DEFAULT_CHATS_ROOT).resolve()
         self._chats_dir.mkdir(parents=True, exist_ok=True)
+        self._data_dir = (data_dir or (self._chats_dir.parent / "workspace")).resolve()
+        self._data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._subscribers: List[queue.Queue] = []
+
+        self._auth_service = AuthService(self._data_dir, require_auth=require_auth)
+        self._task_store = TaskStore(self._data_dir)
+        self._calendar_service = CalendarService(self._data_dir, self._auth_service)
+        self._settings_store = SettingsStore(self._data_dir)
+        self._reminder_stop = threading.Event()
+        self._reminder_thread: Optional[threading.Thread] = None
 
         self._memory_workspace_id = (workspace_id or "default").strip() or "default"
         self._memory_service = self._init_memory_service(
@@ -193,12 +280,20 @@ class UserChatManager:
         self._chats: Dict[str, Dict[str, Any]] = {}
         self._allowed_paths: Dict[str, set[str]] = {}
         self._agents: Dict[str, Any] = {}
+        self._front_door_overrides: Dict[str, Optional[bool]] = {
+            "enabled": None,
+            "shadow": None,
+            "allow_drafts": None,
+            "fastpath": None,
+        }
 
         self._running = False
         self._active_chat_id: Optional[str] = None
         self._active_msg_id: Optional[str] = None
         self._active_user_msg_id: Optional[str] = None
         self._run_started_at: Optional[float] = None
+        self._active_turn_tokens: Dict[str, Any] = _empty_token_usage()
+        self._last_front_door_status: Optional[Dict[str, Any]] = None
         self._pending_hitl: Optional[Dict[str, Any]] = None
         self._hitl_event = threading.Event()
         self._hitl_reply: Optional[str] = None
@@ -208,10 +303,44 @@ class UserChatManager:
         self._load_persisted_chats()
         if attach_tracers:
             self.attach_tracers()
+            self._start_reminder_loop()
 
     @property
     def memory_service(self) -> Any:
         return self._memory_service
+
+    @property
+    def auth_service(self) -> AuthService:
+        return self._auth_service
+
+    @property
+    def task_store(self) -> TaskStore:
+        return self._task_store
+
+    @property
+    def calendar_service(self) -> CalendarService:
+        return self._calendar_service
+
+    @property
+    def settings_store(self) -> SettingsStore:
+        return self._settings_store
+
+    def _start_reminder_loop(self) -> None:
+        if self._reminder_thread is not None:
+            return
+
+        def _loop() -> None:
+            while not self._reminder_stop.wait(15.0):
+                try:
+                    due = self._task_store.check_due_reminders()
+                    for task in due:
+                        with self._lock:
+                            self._broadcast_locked({"type": "task_reminder", "task": task})
+                except Exception:
+                    pass
+
+        self._reminder_thread = threading.Thread(target=_loop, daemon=True)
+        self._reminder_thread.start()
 
     def _init_memory_service(
         self,
@@ -261,35 +390,350 @@ class UserChatManager:
         except Exception:
             return None
 
-    def memory_snapshot(self) -> Dict[str, Any]:
+    def memory_snapshot(
+        self,
+        *,
+        query: str = "",
+        context_kind: Optional[str] = None,
+        lifecycle: Optional[str] = None,
+        use_scope: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
         svc = self._memory_service
         if svc is None:
-            return {"available": False, "settings": None, "count": 0, "items": []}
+            return {
+                "available": False,
+                "settings": None,
+                "count": 0,
+                "total_count": 0,
+                "items": [],
+                "learning_rules": [],
+                "no_save_conversations": [],
+            }
         principal = PrincipalScope(
             owner_id=svc.default_owner_id,
             workspace_id=self._memory_workspace_id,
             include_personal_scope=True,
         )
         settings = svc.get_settings(principal)
-        page = svc.inspect(InspectRequest(principal=principal, limit=50))
+        req_kwargs: Dict[str, Any] = {"principal": principal, "limit": max(1, min(200, int(limit or 100)))}
+        if context_kind:
+            req_kwargs["context_kind"] = context_kind
+        if lifecycle:
+            req_kwargs["lifecycle"] = lifecycle
+        page = svc.inspect(InspectRequest(**req_kwargs))
+        items = [it.model_dump(mode="json") for it in page.items]
+        q = (query or "").strip().lower()
+        if q:
+            items = [
+                it
+                for it in items
+                if q in str(it.get("subject_name") or "").lower()
+                or q in str(it.get("display_value") or "").lower()
+                or q in str(it.get("predicate") or "").lower()
+                or q in str(it.get("context_kind") or "").lower()
+            ]
+        if use_scope:
+            items = [it for it in items if it.get("use_scope") == use_scope]
+        rules = [
+            r.model_dump(mode="json") if hasattr(r, "model_dump") else r
+            for r in (getattr(page, "learning_rules", None) or [])
+        ]
         return {
             "available": True,
             "owner_id": svc.default_owner_id,
             "workspace_id": self._memory_workspace_id,
             "settings": settings.model_dump(mode="json") if hasattr(settings, "model_dump") else {},
-            "count": len(page.items),
-            "items": [it.model_dump(mode="json") for it in page.items],
+            "front_door": self._front_door_status_snapshot(),
+            "count": len(items),
+            "total_count": getattr(page, "total_count", len(items)),
+            "items": items,
+            "learning_rules": rules,
+            "no_save_conversations": list(getattr(page, "no_save_conversations", None) or []),
         }
+
+    def _front_door_status_snapshot(self) -> Dict[str, Any]:
+        from memory.front_door import (
+            front_door_allow_drafts,
+            front_door_deterministic_fastpath,
+            front_door_enabled,
+            front_door_shadow_enabled,
+        )
+
+        enabled = (
+            self._front_door_overrides["enabled"]
+            if self._front_door_overrides["enabled"] is not None
+            else front_door_enabled()
+        )
+        shadow = (
+            self._front_door_overrides["shadow"]
+            if self._front_door_overrides["shadow"] is not None
+            else front_door_shadow_enabled()
+        )
+        allow_drafts = (
+            self._front_door_overrides["allow_drafts"]
+            if self._front_door_overrides["allow_drafts"] is not None
+            else front_door_allow_drafts()
+        )
+        fastpath = (
+            self._front_door_overrides["fastpath"]
+            if self._front_door_overrides["fastpath"] is not None
+            else front_door_deterministic_fastpath()
+        )
+        svc = self._memory_service
+        metrics_obj = getattr(svc, "metrics", None) if svc is not None else None
+        return {
+            "enabled": bool(enabled),
+            "shadow": bool(shadow),
+            "allow_drafts": bool(allow_drafts),
+            "deterministic_fastpath": bool(fastpath),
+            "calls_total": int(getattr(metrics_obj, "front_door_calls_total", 0) or 0),
+            "model_calls_total": int(getattr(metrics_obj, "front_door_model_calls_total", 0) or 0),
+            "fastpath_total": int(getattr(metrics_obj, "front_door_deterministic_fastpath_total", 0) or 0),
+            "handoff_total": int(getattr(metrics_obj, "front_door_handoff_total", 0) or 0),
+            "planner_calls_avoided": int(getattr(metrics_obj, "main_planner_calls_avoided", 0) or 0),
+            "unsupported_claim_total": int(getattr(metrics_obj, "front_door_unsupported_claim_total", 0) or 0),
+            "invalid_model_output_total": int(getattr(metrics_obj, "front_door_invalid_model_output_total", 0) or 0),
+            "generation_mismatch_total": int(getattr(metrics_obj, "front_door_bundle_generation_mismatch_total", 0) or 0),
+            "route_counts": dict(getattr(metrics_obj, "front_door_route_counts", {}) or {}),
+            "last_decision": dict(self._last_front_door_status) if self._last_front_door_status else None,
+        }
+
+    def _memory_principal(self) -> PrincipalScope:
+        svc = self._memory_service
+        if svc is None:
+            raise RuntimeError("Memory service is not available.")
+        return PrincipalScope(
+            owner_id=svc.default_owner_id,
+            workspace_id=self._memory_workspace_id,
+            include_personal_scope=True,
+        )
+
+    def memory_edit(self, memory_id: str, expected_revision: int, new_value_text: str) -> Dict[str, Any]:
+        principal = self._memory_principal()
+        receipt = self._memory_service.process_controls(
+            ControlRequest(
+                principal=principal,
+                conversation_id="memory-ui",
+                control_kind="edit",
+                memory_id=memory_id,
+                expected_revision=int(expected_revision),
+                new_value_text=str(new_value_text),
+            )
+        )
+        return receipt.model_dump(mode="json")
+
+    def memory_forget(
+        self,
+        *,
+        memory_id: Optional[str] = None,
+        forget_all: bool = False,
+        confirm_text: str = "",
+    ) -> Dict[str, Any]:
+        principal = self._memory_principal()
+        if forget_all:
+            if confirm_text.strip().upper() != "FORGET ALL":
+                raise ValueError('Type "FORGET ALL" to confirm forgetting all memories.')
+            receipt = self._memory_service.process_controls(
+                ControlRequest(
+                    principal=principal,
+                    conversation_id="memory-ui",
+                    control_kind="forget",
+                    forget_selector=ProposedForget(
+                        scope_kind="full_scope",
+                        target_description="all memories",
+                        explicit_broad_confirm=True,
+                    ),
+                )
+            )
+            return receipt.model_dump(mode="json")
+        if not memory_id:
+            raise ValueError("memory_id is required.")
+        receipt = self._memory_service.process_controls(
+            ControlRequest(
+                principal=principal,
+                conversation_id="memory-ui",
+                control_kind="forget",
+                memory_id=memory_id,
+                forget_selector=ProposedForget(
+                    scope_kind="item",
+                    target_memory_ids=[memory_id],
+                    target_description="selected memory item",
+                ),
+            )
+        )
+        return receipt.model_dump(mode="json")
+
+    def memory_reveal(self, memory_id: str) -> Dict[str, Any]:
+        principal = self._memory_principal()
+        val = self._memory_service.reveal_contact(principal, memory_id)
+        return {"memory_id": memory_id, "revealed_value": val}
+
+    def memory_manage_rule(self, action: str, rule_text: str) -> Dict[str, Any]:
+        principal = self._memory_principal()
+        clean_text = str(rule_text or "").strip()
+        if not clean_text:
+            raise ValueError("Rule text is required.")
+        is_add = action == "add"
+        kind = "add_learning_rule" if is_add else "remove_learning_rule"
+        receipt = self._memory_service.process_controls(
+            ControlRequest(
+                principal=principal,
+                conversation_id="memory-ui",
+                control_kind=kind,
+                learning_rule=ProposedLearningRule(
+                    action="create" if is_add else "remove",
+                    rule_scope="topic",
+                    target_selector_text=clean_text,
+                ),
+            )
+        )
+        return receipt.model_dump(mode="json")
+
+    def memory_update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        principal = self._memory_principal()
+        allowed = {
+            k: bool(patch[k])
+            for k in ("memory_enabled", "capture_enabled", "retrieval_enabled", "include_personal_scope")
+            if k in patch
+        }
+        updated = self._memory_service.update_settings(principal, MemorySettingsUpdate(**allowed))
+        for field_key, ov_key in (
+            ("front_door_enabled", "enabled"),
+            ("front_door_shadow", "shadow"),
+            ("front_door_allow_drafts", "allow_drafts"),
+            ("front_door_fastpath", "fastpath"),
+        ):
+            if field_key in patch:
+                self._front_door_overrides[ov_key] = bool(patch[field_key])
+        return {
+            "settings": updated.model_dump(mode="json"),
+            "front_door": self._front_door_status_snapshot(),
+        }
+
+    def memory_set_chat_no_save(self, chat_id: str, no_save: bool) -> Dict[str, Any]:
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is None:
+                raise KeyError(f"Chat '{chat_id}' not found.")
+            chat["no_save"] = bool(no_save)
+            self._save_chat_locked(chat)
+            pub = self._public_chat(chat)
+            self._broadcast_chat_updated_locked(pub)
+        if no_save and self._memory_service is not None:
+            try:
+                principal = self._memory_principal()
+                self._memory_service.process_controls(
+                    ControlRequest(
+                        principal=principal,
+                        conversation_id=chat_id,
+                        control_kind="no_save",
+                    )
+                )
+            except Exception:
+                pass
+        return {"chat": pub}
+
+    def export_all_data(self) -> Dict[str, Any]:
+        return {
+            "exported_at": time.time(),
+            "chats": self.list_chats(),
+            "tasks": self._task_store.list_tasks(filter_mode="all"),
+            "calendar_events": self._calendar_service.list_events(),
+            "memory": self.memory_snapshot(limit=200),
+            "settings": self._settings_store.get(),
+        }
+
+    def dashboard_snapshot(self) -> Dict[str, Any]:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        start_today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
+        end_today = (now.replace(hour=23, minute=59, second=59, microsecond=0) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
+        events = self._calendar_service.list_events(from_iso=start_today, to_iso=end_today)
+        return {
+            "today_events": events[:3],
+            "tasks": self._task_store.dashboard_summary(),
+            "recent_chats": self.list_chats()[:5],
+            "memory": self.memory_snapshot(limit=20),
+            "calendar_status": self._calendar_service.get_status(),
+        }
+
+    def resolve_chat_action(self, chat_id: str, action_id: str, decision: str) -> Dict[str, Any]:
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is None:
+                raise KeyError(f"Chat '{chat_id}' not found.")
+            target_action = None
+            for msg in chat.get("messages", []):
+                for act in msg.get("proposed_actions") or []:
+                    if act.get("id") == action_id:
+                        target_action = act
+                        break
+                if target_action is not None:
+                    break
+            if target_action is None:
+                raise KeyError(f"Action '{action_id}' not found.")
+            if decision == "dismiss":
+                target_action["status"] = "dismissed"
+                target_action["result_text"] = "Dismissed"
+            else:
+                kind = target_action.get("kind")
+                payload = dict(target_action.get("payload") or {})
+                if kind in {"create_task", "schedule_reminder"}:
+                    payload.setdefault("source", "chat")
+                    payload.setdefault("source_chat_id", chat_id)
+                    created = self._task_store.create_task(payload)
+                    target_action["status"] = "confirmed"
+                    target_action["result_id"] = created["id"]
+                    target_action["result_text"] = f"Created task: {created['title']}"
+                elif kind == "add_to_calendar":
+                    payload.setdefault("source_chat_id", chat_id)
+                    ev = self._calendar_service.create_event(payload)
+                    target_action["status"] = "confirmed"
+                    target_action["result_id"] = ev["id"]
+                    target_action["result_text"] = f"Added event: {ev['title']}"
+                elif kind == "forget" and self._memory_service is not None:
+                    res = self.memory_forget(memory_id=payload.get("memory_id"))
+                    target_action["status"] = "confirmed"
+                    target_action["result_text"] = res.get("reply_text") or "Memory forgotten."
+                elif kind == "remember" and self._memory_service is not None:
+                    from memory.models import CaptureRequest
+
+                    principal = self._memory_principal()
+                    self._memory_service.capture(
+                        CaptureRequest(
+                            principal=principal,
+                            conversation_id=chat_id,
+                            message_pos=len(chat.get("messages", [])),
+                            source_text=str(payload.get("text") or target_action.get("title") or ""),
+                        )
+                    )
+                    target_action["status"] = "confirmed"
+                    target_action["result_text"] = "Saved to memory."
+                else:
+                    target_action["status"] = "confirmed"
+                    target_action["result_text"] = "Confirmed"
+            chat["updated_at"] = time.time()
+            self._save_chat_locked(chat)
+            pub = self._public_chat(chat)
+            self._broadcast_chat_updated_locked(pub)
+            return {"chat": pub, "action": target_action}
 
     def attach_tracers(self) -> None:
         if self._tracers_attached:
             return
-        add_live_listener(self._on_trace_event)
+        add_main_listener(self._on_trace_event, live_display=True)
+        add_browser_listener(self._on_trace_event, live_display=True)
+        add_desktop_listener(self._on_trace_event, live_display=True)
         self._tracers_attached = True
 
     def close(self) -> None:
+        self._reminder_stop.set()
         if self._tracers_attached:
-            remove_live_listener(self._on_trace_event)
+            remove_main_listener(self._on_trace_event)
+            remove_browser_listener(self._on_trace_event)
+            remove_desktop_listener(self._on_trace_event)
             self._tracers_attached = False
         with self._lock:
             if self._active_chat_id and self._active_chat_id in self._agents:
@@ -329,6 +773,7 @@ class UserChatManager:
         chat.setdefault("created_at", time.time())
         chat.setdefault("updated_at", chat["created_at"])
         chat.setdefault("messages", [])
+        chat["token_usage"] = _normalize_token_usage(chat.get("token_usage"))
         allowed: set[str] = set()
 
         for msg in chat["messages"]:
@@ -394,6 +839,7 @@ class UserChatManager:
                             "artifacts": [],
                             "hitl": None,
                             "duration_seconds": None,
+                            "token_usage": None,
                             "created_at": m.get("created_at"),
                             "ephemeral_no_save": True,
                         }
@@ -402,6 +848,7 @@ class UserChatManager:
                     sanitized_msgs.append(m)
             disk_chat = dict(chat)
             disk_chat["messages"] = sanitized_msgs
+            disk_chat["token_usage"] = _empty_token_usage()
             if isinstance(disk_chat.get("agent_state"), dict) and redacted_count:
                 disk_state = dict(disk_chat["agent_state"])
                 hist = list(disk_state.get("chat_history") or [])
@@ -423,6 +870,8 @@ class UserChatManager:
             "status": chat.get("status") or "IDLE",
             "session_id": chat.get("session_id"),
             "pending_hitl": chat.get("pending_hitl"),
+            "token_usage": _normalize_token_usage(chat.get("token_usage")),
+            "front_door_status": chat.get("front_door_status"),
             "messages": list(chat.get("messages") or []),
         }
 
@@ -437,6 +886,7 @@ class UserChatManager:
             "status": chat.get("status") or "IDLE",
             "message_count": len(msgs),
             "has_pending_hitl": chat.get("pending_hitl") is not None,
+            "token_usage": _normalize_token_usage(chat.get("token_usage")),
         }
 
     def list_chats(self) -> List[Dict[str, Any]]:
@@ -463,6 +913,8 @@ class UserChatManager:
                 "active_chat": active_chat,
                 "running": self._running,
                 "running_chat_id": self._active_chat_id,
+                "token_usage": dict(self._active_turn_tokens),
+                "front_door": self._front_door_status_snapshot(),
             }
 
     def create_chat(self, title: Optional[str] = None) -> Dict[str, Any]:
@@ -477,6 +929,8 @@ class UserChatManager:
                 "status": "IDLE",
                 "session_id": None,
                 "pending_hitl": None,
+                "token_usage": _empty_token_usage(),
+                "front_door_status": None,
                 "messages": [],
                 "agent_state": None,
             }
@@ -629,6 +1083,7 @@ class UserChatManager:
             self._active_msg_id = progress_msg["id"]
             self._active_user_msg_id = user_msg["id"]
             self._run_started_at = time.time()
+            self._active_turn_tokens = _empty_token_usage()
             self._pending_hitl = None
             self._hitl_reply = None
             self._hitl_event.clear()
@@ -760,6 +1215,27 @@ class UserChatManager:
                 agent.set_memory_principal(principal)
         elif hasattr(agent, "set_memory_principal"):
             agent.set_memory_principal(principal)
+        gw_ov = self._front_door_overrides.get("enabled")
+        shadow_ov = self._front_door_overrides.get("shadow")
+        drafts_ov = self._front_door_overrides.get("allow_drafts")
+        fast_ov = self._front_door_overrides.get("fastpath")
+        if (gw_ov is True or shadow_ov is True) and self._memory_service is not None:
+            try:
+                from memory.front_door import FrontDoor
+
+                eff_shadow = (shadow_ov if shadow_ov is not None else False) or (gw_ov is False)
+                agent._front_door = FrontDoor(
+                    self._memory_service,
+                    default_shadow_mode=eff_shadow if shadow_ov is not None or gw_ov is not True else None,
+                    default_allow_drafts=drafts_ov,
+                    default_deterministic_fastpath=fast_ov,
+                )
+                agent._front_door_explicitly_provided = True
+            except Exception:
+                pass
+        elif gw_ov is False and shadow_ov is not True and getattr(agent, "_front_door_explicitly_provided", False):
+            agent._front_door = None
+            agent._front_door_explicitly_provided = False
 
     def _sync_retention_locked(
         self,
@@ -929,6 +1405,8 @@ class UserChatManager:
             "artifacts": [],
             "hitl": None,
             "duration_seconds": None,
+            "token_usage": _empty_token_usage(),
+            "front_door": None,
             "created_at": time.time(),
         }
         chat["messages"].append(msg)
@@ -948,6 +1426,8 @@ class UserChatManager:
             "attachments": [],
             "hitl": None,
             "duration_seconds": None,
+            "token_usage": _empty_token_usage(),
+            "front_door": None,
             "created_at": time.time(),
         }
         chat["messages"].append(msg)
@@ -996,6 +1476,51 @@ class UserChatManager:
                     }
 
                 self._save_agent_state_locked(chat, agent)
+                # Reconcile token_usage from MainTaskResult if live tracer didn't capture calls
+                res_tu = dumped.get("token_usage") if isinstance(dumped.get("token_usage"), dict) else {}
+                if res_tu:
+                    msg_ref = self._find_message_locked(chat, self._active_msg_id)
+                    cur_chat_tu = _normalize_token_usage(chat.get("token_usage"))
+                    res_pt = int(res_tu.get("prompt_tokens") or 0)
+                    res_ct = int(res_tu.get("completion_tokens") or 0)
+                    res_cached = int(res_tu.get("cached_tokens") or 0)
+                    res_tot = int(res_tu.get("total_tokens") or (res_pt + res_ct))
+                    if res_tot > int(self._active_turn_tokens.get("total_tokens") or 0):
+                        delta_pt = max(0, res_pt - int(self._active_turn_tokens.get("prompt_tokens") or 0))
+                        delta_ct = max(0, res_ct - int(self._active_turn_tokens.get("completion_tokens") or 0))
+                        delta_ca = max(0, res_cached - int(self._active_turn_tokens.get("cached_tokens") or 0))
+                        delta_tot = max(0, res_tot - int(self._active_turn_tokens.get("total_tokens") or 0))
+                        self._active_turn_tokens["prompt_tokens"] += delta_pt
+                        self._active_turn_tokens["completion_tokens"] += delta_ct
+                        self._active_turn_tokens["cached_tokens"] += delta_ca
+                        self._active_turn_tokens["total_tokens"] += delta_tot
+                        cur_chat_tu["prompt_tokens"] += delta_pt
+                        cur_chat_tu["completion_tokens"] += delta_ct
+                        cur_chat_tu["cached_tokens"] += delta_ca
+                        cur_chat_tu["total_tokens"] += delta_tot
+                        chat["token_usage"] = cur_chat_tu
+                        if msg_ref is not None:
+                            mtu = _normalize_token_usage(msg_ref.get("token_usage"))
+                            mtu["prompt_tokens"] += delta_pt
+                            mtu["completion_tokens"] += delta_ct
+                            mtu["cached_tokens"] += delta_ca
+                            mtu["total_tokens"] += delta_tot
+                            msg_ref["token_usage"] = mtu
+
+                if hasattr(agent, "get_state"):
+                    try:
+                        st_obj = agent.get_state()
+                        gw_dec = getattr(st_obj, "front_door_decision", None)
+                        if gw_dec is not None and not chat.get("front_door_status"):
+                            gw_stat = _extract_front_door_status(gw_dec)
+                            if gw_stat is not None:
+                                chat["front_door_status"] = gw_stat
+                                self._last_front_door_status = gw_stat
+                                msg_ref2 = self._find_message_locked(chat, self._active_msg_id)
+                                if msg_ref2 is not None and msg_ref2.get("front_door") is None:
+                                    msg_ref2["front_door"] = gw_stat
+                    except Exception:
+                        pass
 
                 active_assistant_msg = None
                 if raw_status == "WAITING_FOR_HUMAN" and isinstance(dumped.get("human_intervention"), dict):
@@ -1171,7 +1696,7 @@ class UserChatManager:
         return deliverables
 
     def _on_trace_event(self, source: str, record: Dict[str, Any]) -> None:
-        if source != "MAIN":
+        if source not in {"MAIN", "BROWSER", "DESKTOP"}:
             return
         with self._lock:
             if not self._running or not self._active_chat_id:
@@ -1180,7 +1705,7 @@ class UserChatManager:
             if chat is None:
                 return
             rec_sid = record.get("session_id")
-            if chat.get("session_id") and rec_sid and rec_sid != chat.get("session_id"):
+            if source == "MAIN" and chat.get("session_id") and rec_sid and rec_sid != chat.get("session_id"):
                 return
             msg = self._find_message_locked(chat, self._active_msg_id)
             if msg is None:
@@ -1190,8 +1715,83 @@ class UserChatManager:
             event = str(record.get("event") or "")
             data = record.get("data") or {}
             changed = False
+            token_changed = False
 
-            if phase == "PLANNING" and event in {"plan_created", "continuation_planned", "replanned"}:
+            if phase == "LLM" and event == "response_received":
+                usage = data.get("usage") or {}
+                pt = max(0, int(usage.get("prompt_tokens") or 0))
+                ct = max(0, int(usage.get("completion_tokens") or 0))
+                cached = max(0, int(usage.get("cached_tokens") or 0))
+                tot = max(0, int(usage.get("total_tokens") or (pt + ct)))
+
+                self._active_turn_tokens["prompt_tokens"] += pt
+                self._active_turn_tokens["completion_tokens"] += ct
+                self._active_turn_tokens["cached_tokens"] += cached
+                self._active_turn_tokens["total_tokens"] += tot
+                self._active_turn_tokens["llm_calls"] += 1
+                by_agent = self._active_turn_tokens.setdefault("by_agent", {})
+                by_agent[source] = int(by_agent.get(source, 0)) + tot
+
+                chat_tu = _normalize_token_usage(chat.get("token_usage"))
+                chat_tu["prompt_tokens"] += pt
+                chat_tu["completion_tokens"] += ct
+                chat_tu["cached_tokens"] += cached
+                chat_tu["total_tokens"] += tot
+                chat_tu["llm_calls"] += 1
+                c_by = chat_tu.setdefault("by_agent", {})
+                c_by[source] = int(c_by.get(source, 0)) + tot
+                chat["token_usage"] = chat_tu
+
+                msg_tu = _normalize_token_usage(msg.get("token_usage"))
+                msg_tu["prompt_tokens"] += pt
+                msg_tu["completion_tokens"] += ct
+                msg_tu["cached_tokens"] += cached
+                msg_tu["total_tokens"] += tot
+                msg_tu["llm_calls"] += 1
+                m_by = msg_tu.setdefault("by_agent", {})
+                m_by[source] = int(m_by.get(source, 0)) + tot
+                msg["token_usage"] = msg_tu
+                token_changed = True
+
+            elif source == "MAIN" and phase == "FRONT_DOOR" and event == "front_door_evaluated":
+                gw_tok = max(0, int(data.get("tokens_used") or 0))
+                disp = str(data.get("disposition") or "")
+                gw_stat = _extract_front_door_status(data, tokens_used=gw_tok)
+                if gw_stat is not None:
+                    self._last_front_door_status = gw_stat
+                    chat["front_door_status"] = gw_stat
+                    msg["front_door"] = gw_stat
+                if gw_tok > 0:
+                    self._active_turn_tokens["front_door_tokens"] += gw_tok
+                    self._active_turn_tokens["total_tokens"] += gw_tok
+                    if data.get("model_used"):
+                        self._active_turn_tokens["llm_calls"] += 1
+                    chat_tu = _normalize_token_usage(chat.get("token_usage"))
+                    chat_tu["front_door_tokens"] += gw_tok
+                    chat_tu["total_tokens"] += gw_tok
+                    if data.get("model_used"):
+                        chat_tu["llm_calls"] += 1
+                    chat["token_usage"] = chat_tu
+                    msg_tu = _normalize_token_usage(msg.get("token_usage"))
+                    msg_tu["front_door_tokens"] += gw_tok
+                    msg_tu["total_tokens"] += gw_tok
+                    if data.get("model_used"):
+                        msg_tu["llm_calls"] += 1
+                    msg["token_usage"] = msg_tu
+                    token_changed = True
+                if disp == "respond":
+                    self._active_turn_tokens["planner_avoided"] += 1
+                    chat_tu = _normalize_token_usage(chat.get("token_usage"))
+                    chat_tu["planner_avoided"] += 1
+                    chat["token_usage"] = chat_tu
+                    msg["phase_label"] = "Answered from saved memory"
+                elif disp == "clarify":
+                    msg["phase_label"] = "Clarifying memory request…"
+                elif disp == "handoff":
+                    msg["phase_label"] = "Planning task…"
+                changed = True
+
+            elif source == "MAIN" and phase == "PLANNING" and event in {"plan_created", "continuation_planned", "replanned"}:
                 raw_steps = data.get("steps") or data.get("new_steps") or []
                 existing = {s["id"]: s for s in (msg.get("steps") or []) if isinstance(s, dict) and s.get("id")}
                 if event in {"plan_created", "replanned"}:
@@ -1226,7 +1826,7 @@ class UserChatManager:
                     msg["phase_label"] = f"Working on {len(msg['steps'])} step{'s' if len(msg['steps']) != 1 else ''}…"
                 changed = True
 
-            elif phase in {"SCHEDULER", "WORKER"} and event in {"step_dispatched", "worker_started"}:
+            elif source == "MAIN" and phase in {"SCHEDULER", "WORKER"} and event in {"step_dispatched", "worker_started"}:
                 sid = str(data.get("step_id") or "")
                 desc = str(data.get("description") or "")
                 agent_lbl = _agent_label(str(data.get("agent_type") or ""))
@@ -1236,7 +1836,7 @@ class UserChatManager:
                     msg["phase_label"] = f"{step_obj['agent']}: {step_obj['description']}"
                     changed = True
 
-            elif phase == "EVALUATION" and event == "step_evaluated":
+            elif source == "MAIN" and phase == "EVALUATION" and event == "step_evaluated":
                 sid = str(data.get("step_id") or "")
                 st = str(data.get("status") or "")
                 if sid:
@@ -1247,10 +1847,21 @@ class UserChatManager:
                         step_obj["summary"] = str(data["summary"])[:220]
                     changed = True
 
-            elif phase == "VERIFICATION" and event in {"objective_verified", "objective_rejected"}:
+            elif source == "MAIN" and phase == "VERIFICATION" and event in {"objective_verified", "objective_rejected"}:
                 msg["phase_label"] = "Finalizing response…"
                 changed = True
 
+            if token_changed:
+                self._broadcast_locked(
+                    {
+                        "type": "token_usage",
+                        "chat_id": chat["chat_id"],
+                        "running": self._running,
+                        "turn_tokens": dict(self._active_turn_tokens),
+                        "chat_tokens": _normalize_token_usage(chat.get("token_usage")),
+                        "front_door_status": chat.get("front_door_status"),
+                    }
+                )
             if changed:
                 self._broadcast_chat_updated_locked(self._public_chat(chat))
 
@@ -1282,6 +1893,8 @@ class UserChatManager:
                 "chats": self.list_chats(),
                 "running": self._running,
                 "running_chat_id": self._active_chat_id,
+                "token_usage": dict(self._active_turn_tokens),
+                "front_door": self._front_door_status_snapshot(),
             }
         )
 
@@ -1301,6 +1914,35 @@ class UserChatManager:
             self._subscribers[:] = [q for q in self._subscribers if q not in dead]
 
 
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_SPA_ROUTES = {
+    "/",
+    "/index.html",
+    "/home",
+    "/chat",
+    "/calendar",
+    "/tasks",
+    "/memory",
+    "/settings",
+    "/settings/profile",
+    "/settings/integrations",
+    "/settings/privacy",
+    "/login",
+    "/signup",
+    "/privacy",
+}
+
+
+def _is_spa_route(path: str) -> bool:
+    if path in _SPA_ROUTES:
+        return True
+    if re.fullmatch(r"/chat/[A-Za-z0-9_-]+", path):
+        return True
+    if re.fullmatch(r"/tasks/[A-Za-z0-9_-]+", path):
+        return True
+    return False
+
+
 def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
     class UserFrontendHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1308,7 +1950,14 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
         def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover
             return
 
-        def _send_bytes(self, status: int, content_type: str, raw: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            raw: bytes,
+            extra_headers: Optional[Dict[str, str]] = None,
+            cookie_headers: Optional[List[Tuple[str, str]]] = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
@@ -1316,14 +1965,43 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
+            if cookie_headers:
+                for k, v in cookie_headers:
+                    self.send_header(k, v)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
             self.close_connection = True
 
-        def _send_json(self, status: int, body: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: Any,
+            cookie_headers: Optional[List[Tuple[str, str]]] = None,
+        ) -> None:
             raw = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
-            self._send_bytes(status, "application/json; charset=utf-8", raw)
+            self._send_bytes(status, "application/json; charset=utf-8", raw, cookie_headers=cookie_headers)
+
+        def _send_redirect(
+            self,
+            location: str,
+            cookie_headers: Optional[List[Tuple[str, str]]] = None,
+        ) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            if cookie_headers:
+                for k, v in cookie_headers:
+                    self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self.close_connection = True
+
+        def _base_url(self) -> str:
+            host = self.headers.get("Host") or "127.0.0.1:8766"
+            proto = self.headers.get("X-Forwarded-Proto") or "http"
+            return f"{proto}://{host}"
 
         def _read_body(self) -> bytes:
             length = int(self.headers.get("Content-Length") or "0")
@@ -1342,8 +2020,62 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
             parsed = urlparse(self.path)
             path = parsed.path
 
-            if path in {"/", "/index.html", "/chat"}:
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _USER_FRONTEND_HTML.encode("utf-8"))
+            if path.startswith("/static/"):
+                rel = unquote(path[len("/static/"):]).lstrip("/")
+                target = (_STATIC_DIR / rel).resolve()
+                try:
+                    target.relative_to(_STATIC_DIR.resolve())
+                except ValueError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                if not target.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                mime, _ = mimetypes.guess_type(str(target))
+                self._send_bytes(HTTPStatus.OK, mime or "application/octet-stream", target.read_bytes())
+                return
+
+            if _is_spa_route(path):
+                index_file = _STATIC_DIR / "index.html"
+                if index_file.is_file():
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", index_file.read_bytes())
+                else:
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _USER_FRONTEND_HTML.encode("utf-8"))
+                return
+
+            if path == "/auth/callback":
+                qs = parse_qs(parsed.query)
+                err = (qs.get("error") or [""])[0]
+                code = (qs.get("code") or [""])[0]
+                state = (qs.get("state") or [""])[0]
+                if err:
+                    self._send_redirect(f"/login?error={quote(err)}")
+                    return
+                entry = manager.auth_service.consume_oauth_state(state)
+                if not entry or not code:
+                    self._send_redirect("/login?error=invalid_state")
+                    return
+                purpose = entry.get("purpose")
+                redirect_uri = (entry.get("extra") or {}).get("redirect_uri") or f"{self._base_url()}/auth/callback"
+                try:
+                    if purpose == "calendar":
+                        manager.calendar_service.complete_connect(code, redirect_uri)
+                        self._send_redirect("/settings/integrations?connected=1")
+                    else:
+                        _, cookies = manager.auth_service.complete_google_login(code, redirect_uri)
+                        self._send_redirect("/", cookie_headers=cookies)
+                except Exception as exc:
+                    dest = "/settings/integrations" if purpose == "calendar" else "/login"
+                    self._send_redirect(f"{dest}?error={quote(str(exc))}")
+                return
+
+            if path == "/api/auth/session":
+                sess = manager.auth_service.get_session(self.headers.get("Cookie"))
+                self._send_json(HTTPStatus.OK, sess)
+                return
+
+            if path == "/api/dashboard":
+                self._send_json(HTTPStatus.OK, manager.dashboard_snapshot())
                 return
 
             if path == "/api/state":
@@ -1351,6 +2083,8 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
                 cid = (qs.get("chat_id") or [""])[0] or None
                 snap = manager.snapshot(cid)
                 snap["boot_id"] = boot_id
+                snap["session"] = manager.auth_service.get_session(self.headers.get("Cookie"))
+                snap["settings"] = manager.settings_store.get()
                 self._send_json(HTTPStatus.OK, snap)
                 return
 
@@ -1358,8 +2092,75 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
                 self._send_json(HTTPStatus.OK, {"chats": manager.list_chats()})
                 return
 
+            if path == "/api/tasks":
+                qs = parse_qs(parsed.query)
+                flt = (qs.get("filter") or ["all"])[0]
+                sort_by = (qs.get("sort") or ["due_at"])[0]
+                q = (qs.get("q") or [""])[0]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"tasks": manager.task_store.list_tasks(filter_mode=flt, sort_by=sort_by, query=q)},
+                )
+                return
+
+            task_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)", path)
+            if task_match:
+                try:
+                    self._send_json(HTTPStatus.OK, {"task": manager.task_store.get_task(task_match.group(1))})
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+
+            if path == "/api/integrations/google/status":
+                self._send_json(HTTPStatus.OK, manager.calendar_service.get_status())
+                return
+
+            if path == "/api/calendar/calendars":
+                self._send_json(HTTPStatus.OK, {"calendars": manager.calendar_service.list_calendars()})
+                return
+
+            if path == "/api/calendar/events":
+                qs = parse_qs(parsed.query)
+                from_iso = (qs.get("from") or [""])[0] or None
+                to_iso = (qs.get("to") or [""])[0] or None
+                cal_id = (qs.get("calendar_id") or [""])[0] or None
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "events": manager.calendar_service.list_events(
+                            from_iso=from_iso, to_iso=to_iso, calendar_id=cal_id
+                        ),
+                        "status": manager.calendar_service.get_status(),
+                    },
+                )
+                return
+
             if path == "/api/memory":
-                self._send_json(HTTPStatus.OK, manager.memory_snapshot())
+                qs = parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                ck = (qs.get("context_kind") or [""])[0] or None
+                lc = (qs.get("lifecycle") or [""])[0] or None
+                us = (qs.get("use_scope") or [""])[0] or None
+                lim = int((qs.get("limit") or ["100"])[0] or 100)
+                self._send_json(
+                    HTTPStatus.OK,
+                    manager.memory_snapshot(query=q, context_kind=ck, lifecycle=lc, use_scope=us, limit=lim),
+                )
+                return
+
+            if path == "/api/memory/export":
+                data = manager.export_all_data()
+                raw = json.dumps(data, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "application/json; charset=utf-8",
+                    raw,
+                    extra_headers={"Content-Disposition": 'attachment; filename="atlas-export.json"'},
+                )
+                return
+
+            if path == "/api/settings":
+                self._send_json(HTTPStatus.OK, {"settings": manager.settings_store.get()})
                 return
 
             chat_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)", path)
@@ -1406,6 +2207,8 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
                             "active_chat": init_snap["active_chat"],
                             "running": init_snap["running"],
                             "running_chat_id": init_snap["running_chat_id"],
+                            "token_usage": init_snap.get("token_usage") or _empty_token_usage(),
+                            "front_door": init_snap.get("front_door"),
                         },
                         ensure_ascii=False,
                         default=str,
@@ -1431,32 +2234,84 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
 
         def do_PATCH(self) -> None:
             parsed = urlparse(self.path)
-            chat_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)", parsed.path)
-            if not chat_match:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
-                return
-            cid = chat_match.group(1)
+            path = parsed.path
             try:
                 body = self._read_json()
-                chat = manager.rename_chat(cid, str(body.get("title") or ""))
-                self._send_json(HTTPStatus.OK, {"chat": chat})
+
+                chat_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)", path)
+                if chat_match:
+                    chat = manager.rename_chat(chat_match.group(1), str(body.get("title") or ""))
+                    self._send_json(HTTPStatus.OK, {"chat": chat})
+                    return
+
+                if path == "/api/auth/profile":
+                    out = manager.auth_service.update_profile(body)
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                task_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)", path)
+                if task_match:
+                    task = manager.task_store.update_task(task_match.group(1), body)
+                    self._send_json(HTTPStatus.OK, {"task": task})
+                    return
+
+                cal_match = re.fullmatch(r"/api/calendar/calendars/([^/]+)", path)
+                if cal_match:
+                    cal = manager.calendar_service.set_calendar_selected(
+                        unquote(cal_match.group(1)), bool(body.get("selected", True))
+                    )
+                    self._send_json(HTTPStatus.OK, {"calendar": cal})
+                    return
+
+                ev_match = re.fullmatch(r"/api/calendar/events/([A-Za-z0-9_.-]+)", path)
+                if ev_match:
+                    ev = manager.calendar_service.update_event(ev_match.group(1), body)
+                    self._send_json(HTTPStatus.OK, {"event": ev})
+                    return
+
+                if path == "/api/settings":
+                    updated = manager.settings_store.update(body)
+                    self._send_json(HTTPStatus.OK, {"settings": updated})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         def do_DELETE(self) -> None:
             parsed = urlparse(self.path)
-            chat_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)", parsed.path)
-            if not chat_match:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
-                return
-            cid = chat_match.group(1)
+            path = parsed.path
             try:
-                out = manager.delete_chat(cid)
-                self._send_json(HTTPStatus.OK, out)
+                chat_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)", path)
+                if chat_match:
+                    out = manager.delete_chat(chat_match.group(1))
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                task_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)", path)
+                if task_match:
+                    out = manager.task_store.delete_task(task_match.group(1))
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                ev_match = re.fullmatch(r"/api/calendar/events/([A-Za-z0-9_.-]+)", path)
+                if ev_match:
+                    out = manager.calendar_service.delete_event(ev_match.group(1))
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                if path == "/api/auth/account":
+                    out, cookies = manager.auth_service.reset_account()
+                    self._send_json(HTTPStatus.OK, out, cookie_headers=cookies)
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except RuntimeError as exc:
@@ -1468,10 +2323,153 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
             parsed = urlparse(self.path)
             path = parsed.path
             try:
+                if path == "/api/auth/login":
+                    body = self._read_json()
+                    out, cookies = manager.auth_service.login_local(
+                        email=body.get("email"),
+                        display_name=body.get("display_name"),
+                        timezone_name=body.get("timezone"),
+                        first_run=bool(body.get("first_run", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, out, cookie_headers=cookies)
+                    return
+
+                if path == "/api/auth/google":
+                    redirect_uri = f"{self._base_url()}/auth/callback"
+                    auth_url = manager.auth_service.build_google_login_url(redirect_uri)
+                    self._send_json(HTTPStatus.OK, {"auth_url": auth_url})
+                    return
+
+                if path == "/api/auth/logout":
+                    out, cookies = manager.auth_service.logout(self.headers.get("Cookie"))
+                    self._send_json(HTTPStatus.OK, out, cookie_headers=cookies)
+                    return
+
+                if path == "/api/integrations/google/connect":
+                    body = self._read_json()
+                    redirect_uri = f"{self._base_url()}/auth/callback"
+                    auth_url = manager.calendar_service.build_connect_url(
+                        redirect_uri, write_access=bool(body.get("write_access", True))
+                    )
+                    self._send_json(HTTPStatus.OK, {"auth_url": auth_url})
+                    return
+
+                if path == "/api/integrations/google/disconnect":
+                    status = manager.calendar_service.disconnect()
+                    self._send_json(HTTPStatus.OK, status)
+                    return
+
+                if path == "/api/calendar/events":
+                    body = self._read_json()
+                    ev = manager.calendar_service.create_event(body)
+                    self._send_json(HTTPStatus.OK, {"event": ev})
+                    return
+
+                if path == "/api/calendar/sync":
+                    body = self._read_json()
+                    res = manager.calendar_service.sync_now(
+                        from_iso=body.get("from"), to_iso=body.get("to")
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/tasks":
+                    body = self._read_json()
+                    task = manager.task_store.create_task(body)
+                    self._send_json(HTTPStatus.OK, {"task": task})
+                    return
+
+                task_complete_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)/complete", path)
+                if task_complete_match:
+                    body = self._read_json()
+                    task = manager.task_store.complete_task(
+                        task_complete_match.group(1), bool(body.get("completed", True))
+                    )
+                    self._send_json(HTTPStatus.OK, {"task": task})
+                    return
+
+                task_snooze_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)/snooze", path)
+                if task_snooze_match:
+                    body = self._read_json()
+                    task = manager.task_store.snooze_task(
+                        task_snooze_match.group(1),
+                        minutes=int(body.get("minutes") or 30),
+                        until_iso=body.get("until"),
+                    )
+                    self._send_json(HTTPStatus.OK, {"task": task})
+                    return
+
+                task_retry_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)/retry-reminder", path)
+                if task_retry_match:
+                    task = manager.task_store.retry_reminder(task_retry_match.group(1))
+                    self._send_json(HTTPStatus.OK, {"task": task})
+                    return
+
+                if path == "/api/memory/edit":
+                    body = self._read_json()
+                    out = manager.memory_edit(
+                        str(body.get("memory_id") or ""),
+                        int(body.get("expected_revision") or 0),
+                        str(body.get("new_value_text") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                if path == "/api/memory/forget":
+                    body = self._read_json()
+                    out = manager.memory_forget(
+                        memory_id=body.get("memory_id"),
+                        forget_all=bool(body.get("forget_all", False)),
+                        confirm_text=str(body.get("confirm_text") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                if path == "/api/memory/reveal":
+                    body = self._read_json()
+                    out = manager.memory_reveal(str(body.get("memory_id") or ""))
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                if path == "/api/memory/rules":
+                    body = self._read_json()
+                    out = manager.memory_manage_rule(
+                        str(body.get("action") or "add"),
+                        str(body.get("rule_text") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                if path == "/api/memory/settings":
+                    body = self._read_json()
+                    out = manager.memory_update_settings(body)
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                if path == "/api/memory/no-save":
+                    body = self._read_json()
+                    out = manager.memory_set_chat_no_save(
+                        str(body.get("chat_id") or ""),
+                        bool(body.get("no_save", True)),
+                    )
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
                 if path == "/api/chats":
                     body = self._read_json()
                     chat = manager.create_chat(title=body.get("title"))
                     self._send_json(HTTPStatus.OK, {"chat": chat})
+                    return
+
+                action_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)/actions", path)
+                if action_match:
+                    body = self._read_json()
+                    out = manager.resolve_chat_action(
+                        action_match.group(1),
+                        str(body.get("action_id") or ""),
+                        str(body.get("decision") or "confirm"),
+                    )
+                    self._send_json(HTTPStatus.OK, out)
                     return
 
                 msg_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)/messages", path)
