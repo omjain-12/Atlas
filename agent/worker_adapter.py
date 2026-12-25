@@ -10,7 +10,7 @@ from capabilities.action_ledger import ActionOutcomeLedger
 from capabilities.budget import compute_reserved_tail, remaining_seconds
 from capabilities.runtime_flags import flag_enabled
 
-from .agent_state import AgentState, AgentType, TaskStep, TaskStepStatus, WorkerReport
+from .agent_state import AgentState, AgentStatus, AgentType, TaskStep, TaskStepStatus, WorkerReport
 from .tracer import ensure_session_run_dir, record_event
 from .artifact_evidence import extract_pdf_text, get_run_storage, paths_in_text
 from .data_contract import compact_browser_contract, persist_browser_contract
@@ -118,6 +118,14 @@ class WorkerAdapter:
 
     _URL_PATTERN = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
     _UPLOAD_PATTERN = re.compile(r"\b(upload|attach|import|submit)\b", re.IGNORECASE)
+    _CONTACT_ACTION_RE = re.compile(
+        r"\b(?:draft|e?-?mail|mail|message|contact|phone|call|dial|dm|reach\s+out|send\s+(?:an?\s+)?(?:email|e-?mail|message|mail|text|note))\b",
+        re.IGNORECASE,
+    )
+    _HISTORY_CUE_RE = re.compile(
+        r"\b(?:former|previous|previously|used\s+to|past|history|historically|previous\s+job|before\s+joining)\b",
+        re.IGNORECASE,
+    )
 
     @staticmethod
     def prepare_step_grants(step: TaskStep, state: AgentState, attempt: int) -> List[Dict[str, Any]]:
@@ -223,44 +231,229 @@ class WorkerAdapter:
         )
 
     @staticmethod
-    def refresh_memory_bundle(
+    def build_query_plan_for_turn(
         state: AgentState,
         query_text: Optional[str] = None,
         *,
+        control_proposal: Optional[Any] = None,
         contact_intent: Optional[str] = None,
         mode_hint: Optional[str] = None,
         target_predicates: Optional[List[str]] = None,
         explicit_entity_refs: Optional[List[str]] = None,
+        required_slots: Optional[List[Any]] = None,
+        allowed_context_kinds: Optional[List[str]] = None,
+        temporal_filter: Optional[Any] = None,
+        include_history: Optional[bool] = None,
+        purpose: str = "planning",
+    ) -> Optional[Any]:
+        """Construct or preserve a typed MemoryQueryPlan across turns and replans."""
+        principal = getattr(state, "memory_principal", None)
+        if principal is None:
+            return None
+        from memory.models import MemoryQueryPlan, RequiredSlot
+        from memory.retrieval_policy import detect_role_intent
+
+        eff_principal = principal
+        if state.temporary_session and not getattr(principal, "temporary_session", False):
+            eff_principal = principal.model_copy(update={"temporary_session": True})
+
+        base_plan = getattr(state, "active_memory_query_plan", None)
+        is_replan = query_text is None and control_proposal is None and base_plan is not None
+        if is_replan:
+            assert isinstance(base_plan, MemoryQueryPlan)
+            upd: Dict[str, Any] = {
+                "principal": eff_principal,
+                "task_id": state.session_id,
+                "purpose": purpose or base_plan.purpose,
+            }
+            if mode_hint is not None:
+                upd["mode_hint"] = mode_hint
+            if contact_intent is not None:
+                upd["contact_access_intent"] = contact_intent
+            if target_predicates is not None:
+                upd["target_predicates"] = list(target_predicates)
+            if explicit_entity_refs is not None:
+                upd["target_entities"] = list(explicit_entity_refs)
+            if required_slots is not None:
+                upd["required_slots"] = list(required_slots)
+            if allowed_context_kinds is not None:
+                upd["allowed_context_kinds"] = list(allowed_context_kinds)
+            if temporal_filter is not None:
+                upd["temporal_filter"] = temporal_filter
+            if include_history is not None:
+                upd["history_requested"] = bool(include_history)
+            return base_plan.model_copy(update=upd)
+
+        clarifying_reply = bool(
+            state.status == AgentStatus.WAITING_FOR_HUMAN
+            and query_text is not None
+            and query_text.strip()
+            and base_plan is not None
+            and getattr(base_plan, "raw_user_query", "")
+        )
+        if clarifying_reply and query_text is not None:
+            clean_q = query_text.strip()
+            base_raw = base_plan.raw_user_query.strip()
+            raw_query = base_raw if clean_q == base_raw else f"{base_raw}\nClarification: {clean_q}"
+        else:
+            raw_query = (query_text or state.task.objective or "").strip()
+
+        prop_search = (getattr(control_proposal, "search_query", None) or "").strip() if control_proposal else ""
+        lexical_query: Optional[str] = prop_search or None
+        semantic_query = raw_query
+
+        merged_preds: List[str] = []
+        for src in (
+            target_predicates,
+            getattr(control_proposal, "target_predicates", None) if control_proposal else None,
+            getattr(base_plan, "target_predicates", None) if clarifying_reply else None,
+        ):
+            for p in src or ():
+                if p and p not in merged_preds:
+                    merged_preds.append(p)
+
+        merged_entities: List[str] = []
+        for src in (
+            explicit_entity_refs,
+            getattr(control_proposal, "target_entity_names", None) if control_proposal else None,
+            getattr(base_plan, "target_entities", None) if clarifying_reply else None,
+        ):
+            for e in src or ():
+                if e and e not in merged_entities:
+                    merged_entities.append(e)
+        lookup_name = getattr(control_proposal, "contact_lookup_target_name", None) if control_proposal else None
+        if lookup_name and lookup_name not in merged_entities:
+            merged_entities.append(lookup_name)
+
+        if contact_intent is not None:
+            eff_contact = contact_intent
+        elif lookup_name or any(str(p).startswith("contact.") for p in merged_preds):
+            eff_contact = "draft_handoff"
+        elif WorkerAdapter._CONTACT_ACTION_RE.search(raw_query):
+            eff_contact = "draft_handoff"
+        elif clarifying_reply and getattr(base_plan, "contact_access_intent", "none") != "none":
+            eff_contact = base_plan.contact_access_intent
+        else:
+            eff_contact = "none"
+
+        eff_mode_hint = (
+            mode_hint
+            if mode_hint is not None
+            else (getattr(control_proposal, "retrieval_mode_hint", None) if control_proposal else None)
+        )
+        eff_history = bool(
+            include_history
+            or (getattr(control_proposal, "include_historical", False) if control_proposal else False)
+            or (temporal_filter is not None and getattr(temporal_filter, "include_historical", False))
+            or WorkerAdapter._HISTORY_CUE_RE.search(raw_query)
+            or (clarifying_reply and getattr(base_plan, "history_requested", False))
+        )
+
+        if required_slots is not None:
+            eff_slots = list(required_slots)
+        elif clarifying_reply and getattr(base_plan, "required_slots", None):
+            eff_slots = list(base_plan.required_slots)
+        else:
+            eff_slots = []
+            inferred_role = detect_role_intent(raw_query)
+            if eff_contact != "none" and inferred_role:
+                eff_slots.append(
+                    RequiredSlot(
+                        slot_name="recipient_contact",
+                        entity_ref="self",
+                        predicate=inferred_role,
+                    )
+                )
+
+        eff_ctx = (
+            list(allowed_context_kinds)
+            if allowed_context_kinds is not None
+            else ["real_world", "general_reference"]
+        )
+        return MemoryQueryPlan(
+            principal=eff_principal,
+            readable_workspaces=[],
+            task_id=state.session_id,
+            turn_id=str(len(state.chat_history)),
+            raw_user_query=raw_query,
+            lexical_query=lexical_query,
+            semantic_query=semantic_query,
+            target_entities=merged_entities,
+            target_predicates=merged_preds,
+            required_slots=eff_slots,
+            allowed_context_kinds=eff_ctx,  # type: ignore[arg-type]
+            history_requested=eff_history,
+            temporal_filter=temporal_filter,
+            purpose=purpose,
+            contact_access_intent=eff_contact,  # type: ignore[arg-type]
+            mode_hint=eff_mode_hint,  # type: ignore[arg-type]
+        )
+
+    @staticmethod
+    def refresh_memory_bundle(
+        state: AgentState,
+        query_text: Optional[str] = None,
+        *,
+        control_proposal: Optional[Any] = None,
+        contact_intent: Optional[str] = None,
+        mode_hint: Optional[str] = None,
+        target_predicates: Optional[List[str]] = None,
+        explicit_entity_refs: Optional[List[str]] = None,
+        required_slots: Optional[List[Any]] = None,
+        allowed_context_kinds: Optional[List[str]] = None,
+        temporal_filter: Optional[Any] = None,
+        include_history: Optional[bool] = None,
+        purpose: str = "planning",
     ) -> Optional[Any]:
         """Refresh state's ephemeral memory bundle from MemoryService before planning or replanning."""
         svc = getattr(state, "memory_service", None)
         principal = getattr(state, "memory_principal", None)
         if svc is None or principal is None:
             return None
-        from memory.models import PrincipalScope, RetrievalRequest
+        from memory.models import RetrievalRequest
 
-        eff_principal = principal
-        if state.temporary_session and not getattr(principal, "temporary_session", False):
-            eff_principal = principal.model_copy(update={"temporary_session": True})
-        topic = (query_text or state.task.objective or "").strip()
-        if contact_intent is None:
-            low = topic.lower()
-            if any(k in low for k in ("draft", "email", "mail", "message", "contact", "phone", "call", "boss", "send")):
-                contact_intent = "draft_handoff"
-            else:
-                contact_intent = "none"
+        plan = WorkerAdapter.build_query_plan_for_turn(
+            state,
+            query_text,
+            control_proposal=control_proposal,
+            contact_intent=contact_intent,
+            mode_hint=mode_hint,
+            target_predicates=target_predicates,
+            explicit_entity_refs=explicit_entity_refs,
+            required_slots=required_slots,
+            allowed_context_kinds=allowed_context_kinds,
+            temporal_filter=temporal_filter,
+            include_history=include_history,
+            purpose=purpose,
+        )
+        if plan is None:
+            return None
+        default_semantic_mode = getattr(svc, "semantic_default_mode", "disabled")
+        if plan.semantic_mode == "disabled" and default_semantic_mode != "disabled":
+            plan = plan.model_copy(update={"semantic_mode": default_semantic_mode})
         bundle = svc.retrieve(
             RetrievalRequest(
-                principal=eff_principal,
-                task_id=state.session_id,
-                purpose="planning",
-                topic_query=topic,
-                explicit_entity_refs=list(explicit_entity_refs or []),
-                target_predicates=list(target_predicates or []),
-                contact_access_intent=contact_intent,  # type: ignore[arg-type]
-                mode_hint=mode_hint,  # type: ignore[arg-type]
+                principal=plan.principal,
+                task_id=plan.task_id,
+                turn_id=plan.turn_id,
+                purpose=plan.purpose,
+                explicit_entity_refs=list(plan.target_entities),
+                target_predicates=list(plan.target_predicates),
+                topic_query=plan.raw_user_query,
+                raw_user_query=plan.raw_user_query,
+                lexical_query=plan.lexical_query,
+                semantic_query=plan.semantic_query,
+                required_slots=list(plan.required_slots),
+                allowed_context_kinds=list(plan.allowed_context_kinds),
+                contact_access_intent=plan.contact_access_intent,
+                include_history=plan.history_requested,
+                temporal_filter=plan.temporal_filter,
+                mode_hint=plan.mode_hint,
+                semantic_mode=plan.semantic_mode,
+                query_plan=plan,
             )
         )
+        state.active_memory_query_plan = bundle.query_plan or plan
         state.ephemeral_memory_bundle = bundle
         state.memory_bundle_id = bundle.bundle_id
         state.memory_generation = bundle.generation
@@ -341,7 +534,15 @@ class WorkerAdapter:
             raise ValueError("MemoryService unavailable for active memory grant verification.")
         from memory.models import ExecutionGrantScope
 
-        origin = target_origin or _origin_from_url(target_url) or step.target_origin
+        if target_url:
+            origin = _origin_from_url(target_url) or target_url
+        else:
+            origin = target_origin or step.target_origin
+        eff_plan_gen = (
+            step.plan_generation
+            if step.status == TaskStepStatus.COMPLETED
+            else state.plan_generation
+        )
         return svc.resolve_grant(
             step.memory_grant_id,
             ExecutionGrantScope(
@@ -349,7 +550,7 @@ class WorkerAdapter:
                 workspace_id=principal.workspace_id,
                 task_id=state.session_id,
                 step_id=step.id,
-                plan_generation=state.plan_generation,
+                plan_generation=eff_plan_gen,
                 current_account=target_account or step.target_account,
                 current_origin=origin,
             ),

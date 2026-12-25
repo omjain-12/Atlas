@@ -35,6 +35,7 @@ from .models import (
     RetrievalRequest,
     SchemaVersionError,
     ScopeViolationError,
+    SemanticCandidate,
     StaleRevisionError,
     StepMemoryGrant,
     StepMemoryRequest,
@@ -44,6 +45,7 @@ from .service import MemoryService
 from .embeddings import EmbedderProtocol, HashEmbedder, LocalE5Embedder
 from .index_worker import EmbeddingIndexWorker
 from .semantic import SemanticShadowResult, semantic_shadow_search
+from .activation import ActivationDecision, activate_calibrated_profile, evaluate_activation
 
 __all__ = [
     "AmbiguousTargetError",
@@ -81,6 +83,7 @@ __all__ = [
     "RetrievalRequest",
     "SchemaVersionError",
     "ScopeViolationError",
+    "SemanticCandidate",
     "StaleRevisionError",
     "StepMemoryGrant",
     "StepMemoryRequest",
@@ -91,4 +94,7 @@ __all__ = [
     "EmbeddingIndexWorker",
     "SemanticShadowResult",
     "semantic_shadow_search",
+    "ActivationDecision",
+    "activate_calibrated_profile",
+    "evaluate_activation",
 ]

@@ -53,6 +53,7 @@ from .models import (
     RetentionContext,
     RetentionMode,
     RetrievalRequest,
+    SemanticMode,
     StepMemoryGrant,
     StepMemoryRequest,
     new_id,
@@ -111,6 +112,7 @@ class MemoryService:
         max_auto_history_per_slot: int = 3,
         semantic_embedder: Optional[EmbedderProtocol] = None,
         semantic_search_enabled: bool = False,
+        semantic_default_mode: SemanticMode = "disabled",
     ) -> None:
         self.clock = clock
         self.default_owner_id = owner_id or resolve_local_owner_id()
@@ -135,6 +137,7 @@ class MemoryService:
         self._on_invalidate_callbacks: List[Callable[[str, str, Optional[str], List[str]], None]] = []
         self.semantic_embedder = semantic_embedder
         self.semantic_search_enabled = bool(semantic_search_enabled and semantic_embedder is not None)
+        self.semantic_default_mode: SemanticMode = semantic_default_mode
         self.semantic_worker = (
             EmbeddingIndexWorker(self.store, semantic_embedder) if semantic_embedder is not None else None
         )
@@ -557,12 +560,14 @@ class MemoryService:
         *,
         activate: bool = False,
         enable_search: bool = False,
+        semantic_mode: SemanticMode = "shadow",
         workspace_id: Optional[str] = None,
     ) -> None:
         self.semantic_embedder = embedder
         self.semantic_worker = EmbeddingIndexWorker(self.store, embedder)
         self.semantic_worker.ensure_profile()
         self.semantic_search_enabled = bool(enable_search)
+        self.semantic_default_mode = semantic_mode if enable_search else "disabled"
         if activate:
             ws = workspace_id or self.default_workspace_id
             self.store.set_active_embedding_profile(
