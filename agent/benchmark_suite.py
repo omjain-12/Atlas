@@ -250,11 +250,24 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+def _usage_cache_known(usage: Dict[str, Any]) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    if "cached_tokens_known" in usage and isinstance(usage.get("cached_tokens_known"), bool):
+        return bool(usage["cached_tokens_known"])
+    cached_val = usage.get("cached_tokens")
+    if isinstance(cached_val, (int, float)) and not isinstance(cached_val, bool) and int(cached_val) > 0:
+        return True
+    return False
+
+
 def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
     events, malformed_lines = _load_jsonl_diagnostics(trace_path)
     llm_calls = 0
     prompt_tokens = 0
     cached_tokens = 0
+    cache_write_tokens = 0
+    cached_tokens_known = False
     completion_tokens = 0
     reasoning_tokens = 0
     prompt_chars = 0
@@ -278,6 +291,9 @@ def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
             usage = data.get("usage") or {}
             prompt_tokens += _as_int(usage.get("prompt_tokens"))
             cached_tokens += _as_int(usage.get("cached_tokens"))
+            cache_write_tokens += _as_int(usage.get("cache_write_tokens"))
+            if _usage_cache_known(usage):
+                cached_tokens_known = True
             completion_tokens += _as_int(usage.get("completion_tokens"))
             reasoning_tokens += _as_int(usage.get("reasoning_tokens"))
         elif ph == "TOOL" and nm == "tool_call_completed":
@@ -292,6 +308,8 @@ def _collect_worker_trace_stats(trace_path: Path) -> Dict[str, Any]:
         "llm_calls": llm_calls,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "cached_tokens_known": cached_tokens_known,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": reasoning_tokens,
         "prompt_chars": prompt_chars,
@@ -317,6 +335,8 @@ def extract_run_metrics(
     main_llm_calls = 0
     main_prompt_tokens = 0
     main_cached_tokens = 0
+    main_cache_write_tokens = 0
+    main_cached_known = False
     main_completion_tokens = 0
     main_reasoning_tokens = 0
     main_prompt_chars = 0
@@ -341,6 +361,9 @@ def extract_run_metrics(
             usage = data.get("usage") or {}
             main_prompt_tokens += _as_int(usage.get("prompt_tokens"))
             main_cached_tokens += _as_int(usage.get("cached_tokens"))
+            main_cache_write_tokens += _as_int(usage.get("cache_write_tokens"))
+            if _usage_cache_known(usage):
+                main_cached_known = True
             main_completion_tokens += _as_int(usage.get("completion_tokens"))
             main_reasoning_tokens += _as_int(usage.get("reasoning_tokens"))
         elif ph == "PLANNING" and nm == "replanned":
@@ -364,11 +387,15 @@ def extract_run_metrics(
     if main_prompt_tokens == 0 and getattr(result, "token_usage", None) is not None:
         tu = result.token_usage
         main_prompt_tokens = int(getattr(tu, "prompt_tokens", 0) or 0)
+        main_cached_tokens = int(getattr(tu, "cached_tokens", 0) or 0)
+        if getattr(tu, "cached_tokens_known", False) or main_cached_tokens > 0:
+            main_cached_known = True
         main_completion_tokens = int(getattr(tu, "completion_tokens", 0) or 0)
 
     browser_calls = desktop_calls = 0
     browser_runs = desktop_runs = 0
-    w_prompt_tok = w_cached_tok = w_comp_tok = w_reason_tok = w_prompt_chars = 0
+    w_prompt_tok = w_cached_tok = w_cache_write_tok = w_comp_tok = w_reason_tok = w_prompt_chars = 0
+    w_cached_known = False
     screenshots = tool_failures = 0
     worker_time_sum = 0.0
     worker_trace_malformed = 0
@@ -387,6 +414,9 @@ def extract_run_metrics(
             desktop_calls += st["llm_calls"]
         w_prompt_tok += st["prompt_tokens"]
         w_cached_tok += st["cached_tokens"]
+        w_cache_write_tok += st.get("cache_write_tokens", 0)
+        if st.get("cached_tokens_known"):
+            w_cached_known = True
         w_comp_tok += st["completion_tokens"]
         w_reason_tok += st["reasoning_tokens"]
         w_prompt_chars += st["prompt_chars"]
@@ -399,11 +429,18 @@ def extract_run_metrics(
 
     total_prompt_tokens = main_prompt_tokens + w_prompt_tok
     total_cached_tokens = main_cached_tokens + w_cached_tok
+    total_cache_write_tokens = main_cache_write_tokens + w_cache_write_tok
+    cache_telemetry_known = main_cached_known or w_cached_known or total_cached_tokens > 0
+    cache_status = (
+        "hit"
+        if total_cached_tokens > 0
+        else ("miss" if cache_telemetry_known else "unknown")
+    )
     total_completion_tokens = main_completion_tokens + w_comp_tok
     total_reasoning_tokens = main_reasoning_tokens + w_reason_tok
     cache_hit_pct = (
         round((total_cached_tokens / total_prompt_tokens) * 100.0, 1)
-        if total_prompt_tokens > 0
+        if cache_telemetry_known and total_prompt_tokens > 0
         else 0.0
     )
 
@@ -448,6 +485,9 @@ def extract_run_metrics(
         "desktop_runs": desktop_runs,
         "prompt_tokens": total_prompt_tokens,
         "cached_tokens": total_cached_tokens,
+        "cache_write_tokens": total_cache_write_tokens,
+        "cache_telemetry_known": cache_telemetry_known,
+        "cache_status": cache_status,
         "completion_tokens": total_completion_tokens,
         "reasoning_tokens": total_reasoning_tokens,
         "cache_hit_pct": cache_hit_pct,
@@ -480,10 +520,15 @@ def format_markdown_report(records: List[Dict[str, Any]]) -> str:
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in records:
+        cached_cell = (
+            f"{r['cached_tokens']:,} ({r['cache_hit_pct']}%)"
+            if r.get("cache_telemetry_known", True)
+            else "unknown"
+        )
         lines.append(
             f"| {r['task_id']} | {r['slug']} | `{r['status']}` | {r['failure_class']} | {r['steps_completed']}/{r['steps_total']} | "
             f"{r['wall_time_s']} | {r['llm_calls']} | {r['prompt_tokens']:,} | "
-            f"{r['cached_tokens']:,} ({r['cache_hit_pct']}%) | {r['completion_tokens']:,} | "
+            f"{cached_cell} | {r['completion_tokens']:,} | "
             f"{r['replans']} | {r['retries']} | {r['trace_quality']} |"
         )
     passed = sum(1 for r in records if r["success"])

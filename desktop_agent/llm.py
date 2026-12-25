@@ -9,7 +9,14 @@ from enum import Enum
 from pydantic import BaseModel, Field, ValidationError
 from openai import OpenAI
 from dotenv import load_dotenv
-from agent.rulebook import compiled_trace_metadata, extract_usage_telemetry
+from agent.rulebook import (
+    build_provider_cache_request_options,
+    compiled_trace_metadata,
+    extract_usage_telemetry,
+    is_cache_parameter_rejection,
+    resolve_provider_capabilities,
+    strip_cache_options,
+)
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
 from capabilities.runtime_flags import flag_enabled
 from .models import ToolCall, ExecutionError, ErrorType
@@ -295,15 +302,27 @@ class LLMEngine:
             is_override = False
 
         base_url = os.environ.get("BASE_URL")
-        provider_name = "openai" if (not base_url or "api.openai.com" in base_url.lower()) else "openai_compatible"
+        caps = resolve_provider_capabilities(model_name, base_url, client_kind="openai")
         trace_meta = compiled_trace_metadata(
             compiled,
             dynamic_chars=len(prompt),
             system_chars=len(sys_content),
-            provider=provider_name,
-            cache_capability_state="automatic_or_unknown",
+            provider=caps.provider_name,
+            cache_capability_state=caps.capability_state,
             rulebook_enabled=rb_enabled,
             system_prompt_override=is_override,
+        )
+        plain_messages = [
+            {"role": "system", "content": sys_content},
+            {"role": "user", "content": content},
+        ]
+        cache_kwargs, cache_messages, cache_applied = build_provider_cache_request_options(
+            capabilities=caps,
+            compiled=compiled,
+            agent_role="desktop",
+            phase="execution",
+            model=model_name,
+            messages=plain_messages,
         )
 
         started = time.monotonic()
@@ -317,18 +336,17 @@ class LLMEngine:
             system_chars=len(sys_content),
             prompt_chars=len(prompt),
             total_prompt_chars=len(sys_content) + len(prompt),
+            cache_key_applied=cache_applied,
             **trace_meta,
         )
         try:
-            request = {
+            request: Dict[str, Any] = {
                 "model": model_name,
-                "messages": [
-                    {"role": "system", "content": sys_content},
-                    {"role": "user", "content": content},
-                ],
+                "messages": cache_messages,
                 "temperature": 0.0,
                 "max_tokens": resolved_max_tokens,
                 "response_format": {"type": "json_object"},
+                **cache_kwargs,
             }
             if timeout:
                 request["timeout"] = timeout
@@ -342,25 +360,40 @@ class LLMEngine:
                     raise TimeoutError(f"DesktopAgent LLM call to {model_name} exceeded {timeout}s.") from exc
                 finally:
                     executor.shutdown(wait=False, cancel_futures=True)
-            try:
-                response = _invoke(request)
-            except RunCancelledError:
-                raise
-            except Exception as cap_error:
-                if cls._is_max_tokens_error(cap_error) and resolved_max_tokens > DEFAULT_MAX_TOKENS:
-                    fallback_tokens = 8192 if resolved_max_tokens > 8192 else DEFAULT_MAX_TOKENS
-                    record_event(
-                        "LLM",
-                        "max_tokens_fallback",
-                        model=model_name,
-                        requested_max_tokens=resolved_max_tokens,
-                        fallback_max_tokens=fallback_tokens,
-                        error=str(cap_error),
-                    )
-                    request["max_tokens"] = fallback_tokens
-                    resolved_max_tokens = fallback_tokens
+            for _ in range(3):
+                try:
                     response = _invoke(request)
-                else:
+                    break
+                except RunCancelledError:
+                    raise
+                except Exception as req_error:
+                    if cache_applied and is_cache_parameter_rejection(req_error):
+                        record_event(
+                            "LLM",
+                            "cache_param_fallback",
+                            agent="desktop",
+                            llm_phase="execution",
+                            model=model_name,
+                            provider=caps.provider_name,
+                            error_type=type(req_error).__name__,
+                            error=str(req_error),
+                        )
+                        request = strip_cache_options(request, plain_messages)
+                        cache_applied = False
+                        continue
+                    if cls._is_max_tokens_error(req_error) and resolved_max_tokens > DEFAULT_MAX_TOKENS:
+                        fallback_tokens = 8192 if resolved_max_tokens > 8192 else DEFAULT_MAX_TOKENS
+                        record_event(
+                            "LLM",
+                            "max_tokens_fallback",
+                            model=model_name,
+                            requested_max_tokens=resolved_max_tokens,
+                            fallback_max_tokens=fallback_tokens,
+                            error=str(req_error),
+                        )
+                        request["max_tokens"] = fallback_tokens
+                        resolved_max_tokens = fallback_tokens
+                        continue
                     raise
             choice = response.choices[0]
             raw = choice.message.content

@@ -12,7 +12,15 @@ from dotenv import load_dotenv
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from agent.rulebook import CompiledPrompt, compiled_trace_metadata, extract_usage_telemetry
+from agent.rulebook import (
+    CompiledPrompt,
+    build_provider_cache_request_options,
+    compiled_trace_metadata,
+    extract_usage_telemetry,
+    is_cache_parameter_rejection,
+    resolve_provider_capabilities,
+    strip_cache_options,
+)
 from capabilities.budget import clamp_timeout, remaining_seconds
 from capabilities.cancellation import RunCancelledError, raise_if_cancelled, wait_future_cancellable
 from capabilities.runtime_flags import flag_enabled
@@ -448,16 +456,6 @@ class LLMEngine:
         )
         msg_stats = cls._measure_messages(request_messages, attached_images)
         base_url = os.environ.get("BASE_URL")
-        provider_name = "openai" if (not base_url or "api.openai.com" in base_url.lower()) else "openai_compatible"
-        trace_meta = compiled_trace_metadata(
-            compiled,
-            dynamic_chars=max(0, msg_stats["prompt_chars"] - msg_stats["system_chars"]),
-            system_chars=msg_stats["system_chars"],
-            provider=provider_name,
-            cache_capability_state="automatic_or_unknown",
-            rulebook_enabled=flag_enabled("ATLAS_RULEBOOK_ENABLED", True),
-            system_prompt_override=(compiled is None and msg_stats["system_chars"] > 0),
-        )
         resolved_max_tokens = (
             max_tokens if max_tokens is not None else _default_max_tokens()
         )
@@ -466,6 +464,24 @@ class LLMEngine:
         last_error: Optional[Exception] = None
 
         for model in models:
+            caps = resolve_provider_capabilities(model, base_url, client_kind="litellm")
+            trace_meta = compiled_trace_metadata(
+                compiled,
+                dynamic_chars=max(0, msg_stats["prompt_chars"] - msg_stats["system_chars"]),
+                system_chars=msg_stats["system_chars"],
+                provider=caps.provider_name,
+                cache_capability_state=caps.capability_state,
+                rulebook_enabled=flag_enabled("ATLAS_RULEBOOK_ENABLED", True),
+                system_prompt_override=(compiled is None and msg_stats["system_chars"] > 0),
+            )
+            cache_kwargs, cache_messages, cache_applied = build_provider_cache_request_options(
+                capabilities=caps,
+                compiled=compiled,
+                agent_role="browser",
+                phase=llm_phase,
+                model=model,
+                messages=request_messages,
+            )
             for attempt in range(3):
                 rem_budget = remaining_seconds()
                 if rem_budget is not None and rem_budget <= 1.0:
@@ -476,13 +492,14 @@ class LLMEngine:
                 try:
                     kwargs: Dict[str, Any] = {
                         "model": model,
-                        "messages": request_messages,
+                        "messages": cache_messages,
                         "temperature": 0.0,
                         "max_tokens": resolved_max_tokens,
                         "response_format": {"type": "json_object"},
                         "stream": False,
                         "timeout": bounded_timeout,
                         "num_retries": 0,
+                        **cache_kwargs,
                     }
                     if os.environ.get("BASE_URL"):
                         kwargs["api_base"] = os.environ["BASE_URL"]
@@ -502,6 +519,7 @@ class LLMEngine:
                         max_tokens=kwargs["max_tokens"],
                         response_format=kwargs["response_format"],
                         timeout_seconds=request_timeout,
+                        cache_key_applied=cache_applied,
                         **msg_stats,
                         **trace_meta,
                     )
@@ -513,16 +531,42 @@ class LLMEngine:
                         msg_stats["prompt_chars"],
                     )
                     raise_if_cancelled()
-                    executor = ThreadPoolExecutor(max_workers=1)
-                    future = executor.submit(litellm.completion, **kwargs)
+
+                    def _invoke_browser(req_kwargs: Dict[str, Any]):
+                        executor = ThreadPoolExecutor(max_workers=1)
+                        future = executor.submit(litellm.completion, **req_kwargs)
+                        try:
+                            return wait_future_cancellable(future, timeout=bounded_hard)
+                        except FuturesTimeoutError as exc:
+                            raise TimeoutError(
+                                f"LLM call to {model} exceeded {bounded_hard:g}s wall-clock deadline."
+                            ) from exc
+                        finally:
+                            executor.shutdown(wait=False, cancel_futures=True)
+
                     try:
-                        response = wait_future_cancellable(future, timeout=bounded_hard)
-                    except FuturesTimeoutError as exc:
-                        raise TimeoutError(
-                            f"LLM call to {model} exceeded {bounded_hard:g}s wall-clock deadline."
-                        ) from exc
-                    finally:
-                        executor.shutdown(wait=False, cancel_futures=True)
+                        response = _invoke_browser(kwargs)
+                    except RunCancelledError:
+                        raise
+                    except Exception as req_exc:
+                        if cache_applied and is_cache_parameter_rejection(req_exc):
+                            _record_event(
+                                "LLM",
+                                "cache_param_fallback",
+                                agent="browser",
+                                llm_phase=llm_phase,
+                                model=model,
+                                provider=caps.provider_name,
+                                error_type=type(req_exc).__name__,
+                                error=str(req_exc),
+                            )
+                            kwargs = strip_cache_options(kwargs, request_messages)
+                            cache_kwargs = {}
+                            cache_messages = request_messages
+                            cache_applied = False
+                            response = _invoke_browser(kwargs)
+                        else:
+                            raise
                     choice = response.choices[0]
                     content = choice.message.content or ""
                     reasoning_content = getattr(choice.message, "reasoning_content", None) or ""

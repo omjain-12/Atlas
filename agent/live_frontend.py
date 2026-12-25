@@ -156,10 +156,17 @@ class LiveRunManager:
         self._run_error: Optional[str] = None
         self._started_at: Optional[float] = None
         self._finished_at: Optional[float] = None
+        self._rulebook_meta: Dict[str, Any] = {
+            "version": None,
+            "hash": None,
+            "pack_ids": [],
+        }
         self._totals = {
             "llm_calls": 0,
             "prompt_tokens": 0,
             "cached_tokens": 0,
+            "cached_tokens_known": False,
+            "cache_status": "unknown",
             "completion_tokens": 0,
         }
         self._pending_hitl: Optional[Dict[str, Any]] = None
@@ -350,10 +357,17 @@ class LiveRunManager:
         self._run_error = None
         self._started_at = None
         self._finished_at = None
+        self._rulebook_meta: Dict[str, Any] = {
+            "version": None,
+            "hash": None,
+            "pack_ids": [],
+        }
         self._totals = {
             "llm_calls": 0,
             "prompt_tokens": 0,
             "cached_tokens": 0,
+            "cached_tokens_known": False,
+            "cache_status": "unknown",
             "completion_tokens": 0,
         }
         self._pending_hitl = None
@@ -634,6 +648,7 @@ class LiveRunManager:
                 "pending_hitl": self._pending_hitl,
                 "last_seq": self._next_seq,
                 "memory_status": mem_status,
+                "rulebook": dict(self._rulebook_meta),
             }
 
     def is_allowed_artifact(self, path_str: str) -> Optional[Path]:
@@ -854,14 +869,36 @@ class LiveRunManager:
                 if cid in self._channels and new_status:
                     self._channels[cid]["status"] = new_status
 
+        if phase == "LLM" and event in {"request_started", "response_received"}:
+            rb_ver = data.get("rulebook_version")
+            rb_hash = data.get("rulebook_hash")
+            if rb_ver:
+                self._rulebook_meta["version"] = rb_ver
+            if rb_hash:
+                self._rulebook_meta["hash"] = rb_hash
+            if data.get("pack_ids"):
+                self._rulebook_meta["pack_ids"] = list(data.get("pack_ids") or [])
+
         if phase == "LLM" and event == "response_received":
             usage = data.get("usage") or {}
             pt = int(usage.get("prompt_tokens") or 0)
             ct = int(usage.get("completion_tokens") or 0)
             cached = int(usage.get("cached_tokens") or 0)
+            known = (
+                bool(usage["cached_tokens_known"])
+                if isinstance(usage.get("cached_tokens_known"), bool)
+                else cached > 0
+            )
             self._totals["llm_calls"] += 1
             self._totals["prompt_tokens"] += pt
             self._totals["cached_tokens"] += cached
+            if known:
+                self._totals["cached_tokens_known"] = True
+            self._totals["cache_status"] = (
+                "hit"
+                if self._totals["cached_tokens"] > 0
+                else ("miss" if self._totals["cached_tokens_known"] else "unknown")
+            )
             self._totals["completion_tokens"] += ct
             channel["llm_calls"] += 1
             channel["prompt_tokens"] += pt

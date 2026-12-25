@@ -1,5 +1,13 @@
 """Trusted versioned rulebook package for Atlas."""
 
+from .cache_policy import (
+    ProviderCapabilities,
+    build_explicit_cache_key,
+    build_provider_cache_request_options,
+    is_cache_parameter_rejection,
+    resolve_provider_capabilities,
+    strip_cache_options,
+)
 from .compiler import clear_compile_cache, compile_prompt
 from .loader import get_rulebook, load_rulebook_from_root, reload_rulebook, reset_rulebook_cache
 from .telemetry import compiled_trace_metadata, extract_usage_telemetry
@@ -35,6 +43,7 @@ __all__ = [
     "LoadedSkill",
     "PackManifestEntry",
     "ParsedRuleBlock",
+    "ProviderCapabilities",
     "RuleCategory",
     "RuleManifestEntry",
     "RulePhase",
@@ -45,12 +54,17 @@ __all__ = [
     "RulebookValidationError",
     "SkillManifestEntry",
     "SkillsRegistry",
+    "build_explicit_cache_key",
+    "build_provider_cache_request_options",
     "clear_compile_cache",
     "compile_prompt",
     "compiled_trace_metadata",
     "extract_usage_telemetry",
     "get_rulebook",
+    "is_cache_parameter_rejection",
     "load_rulebook_from_root",
     "reload_rulebook",
     "reset_rulebook_cache",
+    "resolve_provider_capabilities",
+    "strip_cache_options",
 ]

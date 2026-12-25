@@ -21,9 +21,13 @@ from .rulebook import (
     CompiledPrompt,
     RulebookError,
     RulePhase,
+    build_provider_cache_request_options,
     compile_prompt,
     compiled_trace_metadata,
     extract_usage_telemetry,
+    is_cache_parameter_rejection,
+    resolve_provider_capabilities,
+    strip_cache_options,
 )
 from .tracer import record_event
 
@@ -379,19 +383,31 @@ class MainLLMEngine:
         hard_timeout = request_timeout + 15.0
         max_tokens = cls._max_tokens()
         base_url = os.environ.get("BASE_URL")
-        provider_name = "openai" if (not base_url or "api.openai.com" in base_url.lower()) else "openai_compatible"
-        trace_meta = compiled_trace_metadata(
-            compiled,
-            dynamic_chars=len(prompt),
-            system_chars=len(sys_content),
-            provider=provider_name,
-            cache_capability_state="automatic_or_unknown",
-            rulebook_enabled=rb_enabled,
-            system_prompt_override=is_override,
-        )
+        plain_messages = [
+            {"role": "system", "content": sys_content},
+            {"role": "user", "content": prompt},
+        ]
         last_error: Optional[Exception] = None
 
         for model_name in models:
+            caps = resolve_provider_capabilities(model_name, base_url, client_kind="openai")
+            trace_meta = compiled_trace_metadata(
+                compiled,
+                dynamic_chars=len(prompt),
+                system_chars=len(sys_content),
+                provider=caps.provider_name,
+                cache_capability_state=caps.capability_state,
+                rulebook_enabled=rb_enabled,
+                system_prompt_override=is_override,
+            )
+            cache_kwargs, cache_messages, cache_applied = build_provider_cache_request_options(
+                capabilities=caps,
+                compiled=compiled,
+                agent_role="main",
+                phase=phase_str,
+                model=model_name,
+                messages=plain_messages,
+            )
             for attempt in range(2):
                 raise_if_cancelled()
                 rem_budget = remaining_seconds()
@@ -417,30 +433,56 @@ class MainLLMEngine:
                     max_tokens=max_tokens,
                     response_format={"type": "json_object"},
                     timeout_seconds=bounded_timeout,
+                    cache_key_applied=cache_applied,
                     **trace_meta,
                 )
                 try:
-                    request = {
+                    request: Dict[str, Any] = {
                         "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": sys_content},
-                            {"role": "user", "content": prompt},
-                        ],
+                        "messages": cache_messages,
                         "temperature": 0.0,
                         "max_tokens": max_tokens,
                         "response_format": {"type": "json_object"},
                         "timeout": bounded_timeout,
+                        **cache_kwargs,
                     }
-                    executor = ThreadPoolExecutor(max_workers=1)
-                    future = executor.submit(client.chat.completions.create, **request)
+
+                    def _invoke_main(req_kwargs: Dict[str, Any]):
+                        executor = ThreadPoolExecutor(max_workers=1)
+                        future = executor.submit(client.chat.completions.create, **req_kwargs)
+                        try:
+                            return wait_future_cancellable(future, timeout=bounded_hard)
+                        except FuturesTimeoutError as exc:
+                            raise TimeoutError(
+                                f"MainAgent LLM call to {model_name} exceeded {bounded_hard:g}s."
+                            ) from exc
+                        finally:
+                            executor.shutdown(wait=False, cancel_futures=True)
+
                     try:
-                        response = wait_future_cancellable(future, timeout=bounded_hard)
-                    except FuturesTimeoutError as exc:
-                        raise TimeoutError(
-                            f"MainAgent LLM call to {model_name} exceeded {bounded_hard:g}s."
-                        ) from exc
-                    finally:
-                        executor.shutdown(wait=False, cancel_futures=True)
+                        response = _invoke_main(request)
+                    except RunCancelledError:
+                        raise
+                    except Exception as req_exc:
+                        if cache_applied and is_cache_parameter_rejection(req_exc):
+                            record_event(
+                                "LLM",
+                                "cache_param_fallback",
+                                agent="main",
+                                llm_phase=phase_str,
+                                role=role,
+                                model=model_name,
+                                provider=caps.provider_name,
+                                error_type=type(req_exc).__name__,
+                                error=str(req_exc),
+                            )
+                            request = strip_cache_options(request, plain_messages)
+                            cache_kwargs = {}
+                            cache_messages = plain_messages
+                            cache_applied = False
+                            response = _invoke_main(request)
+                        else:
+                            raise
 
                     choice = response.choices[0]
                     raw = (choice.message.content or "").strip()

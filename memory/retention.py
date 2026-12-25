@@ -127,6 +127,7 @@ _MINIMIZED_ALLOWED_FIELDS = {
     "cached_tokens_known",
     "cache_status",
     "cache_write_tokens",
+    "cache_key_applied",
     "system_prompt_override",
 }
 _NEVER_PERSIST_FIELDS = {
