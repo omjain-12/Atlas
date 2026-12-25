@@ -95,7 +95,7 @@ def test_real_package_loads_and_compiles_deterministically():
         assert c1.system_text == c2.system_text
         assert c1.cache_prefix_key == c2.cache_prefix_key
         assert c1.rulebook_hash == rb.rulebook_hash
-        assert c1.pack_ids == ("core",)
+        assert "core" in c1.pack_ids
         assert "CORE-001" in c1.rule_ids
         assert c1.static_chars == len(c1.system_text)
         assert c1.estimated_tokens > 0

@@ -18,7 +18,7 @@
           "severity": "critical",
           "category": "format",
           "runtime_owner": "agent/llm.py:MainLLMEngine.parse_response;browser_agent/tools/registry.py:BrowserToolRegistry.execute;desktop_agent/tools/registry.py:ToolRegistry.execute",
-          "test_ids": ["test_rulebook_core"]
+          "test_ids": ["test_rulebook_core", "test_tool_contracts", "test_phase01_contracts"]
         },
         {
           "id": "CORE-002",
@@ -28,7 +28,7 @@
           "category": "security",
           "security": true,
           "runtime_owner": "agent/execution.py:MainExecutionController;agent/worker_adapter.py:WorkerAdapter;agent/run_storage.py:RunStorage",
-          "test_ids": ["test_rulebook_core"]
+          "test_ids": ["test_rulebook_core", "test_rulebook_integration"]
         },
         {
           "id": "CORE-003",
@@ -37,7 +37,7 @@
           "severity": "critical",
           "category": "grounding",
           "runtime_owner": "agent/verification.py:MainVerifier;browser_agent/verification.py:verify_completion;desktop_agent/verifier.py:VerificationManager",
-          "test_ids": ["test_rulebook_core"]
+          "test_ids": ["test_rulebook_core", "test_phase01_contracts"]
         },
         {
           "id": "CORE-004",
@@ -47,7 +47,7 @@
           "category": "permission",
           "security": true,
           "runtime_owner": "agent/execution.py:MainExecutionController;agent/agent_state.py:HumanInterventionRequest",
-          "test_ids": ["test_rulebook_core"]
+          "test_ids": ["test_login_policy", "test_rulebook_integration"]
         },
         {
           "id": "CORE-005",
@@ -57,7 +57,282 @@
           "category": "authorization",
           "security": true,
           "runtime_owner": "memory/service.py:MemoryService;agent/worker_adapter.py:WorkerAdapter.prepare_step_memory_grant",
-          "test_ids": ["test_rulebook_core"]
+          "test_ids": ["test_retrieval_and_grants", "test_agent_memory_e2e"]
+        }
+      ]
+    },
+    {
+      "pack_id": "main",
+      "path": "packs/main.md",
+      "order": 20,
+      "agent_types": ["main"],
+      "phases": ["*"],
+      "cache_stable": true,
+      "required": false,
+      "rules": [
+        {
+          "id": "MAIN-001",
+          "title": "MainAgent Orchestrator Role and JSON Discipline",
+          "enforcement": "tool_guardrail",
+          "severity": "critical",
+          "category": "format",
+          "phases": ["*"],
+          "runtime_owner": "agent/llm.py:MainLLMEngine.parse_response",
+          "test_ids": ["test_phase01_contracts", "test_rulebook_packs"]
+        },
+        {
+          "id": "MAIN-002",
+          "title": "Available Agents and Capability Boundaries",
+          "enforcement": "prompt",
+          "severity": "important",
+          "category": "orchestration",
+          "phases": ["planning", "continuation", "replanning"],
+          "test_ids": ["test_batch1_fixes", "test_batch2_pass_a", "test_rulebook_packs"]
+        },
+        {
+          "id": "MAIN-003",
+          "title": "Single-Domain Step Isolation and DAG Dependencies",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "orchestration",
+          "phases": ["planning", "continuation", "replanning"],
+          "runtime_owner": "agent/planner.py:MainPlanner.validate_plan",
+          "test_ids": ["test_plan_validation", "test_batch3_fixes"]
+        },
+        {
+          "id": "MAIN-004",
+          "title": "Human Approval, Pause Checkpoints, and Clarifications",
+          "enforcement": "approval",
+          "severity": "critical",
+          "category": "permission",
+          "security": true,
+          "phases": ["planning", "continuation", "replanning"],
+          "runtime_owner": "agent/execution.py:MainExecutionController;agent/planner.py:MainPlanner._needs_pre_parse_clarification",
+          "test_ids": ["test_batch3_fixes", "test_phase01_contracts"]
+        },
+        {
+          "id": "MAIN-005",
+          "title": "Atomic Steps, Web Downloads, and Deliverable Routing",
+          "enforcement": "prompt",
+          "severity": "important",
+          "category": "orchestration",
+          "phases": ["planning", "continuation", "replanning"],
+          "test_ids": ["test_batch2_pass_a", "test_batch2_pass_b", "test_batch4_fixes"]
+        },
+        {
+          "id": "MAIN-006",
+          "title": "Memory Grants and Explicit Memory-Save Planning",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "authorization",
+          "security": true,
+          "phases": ["planning", "continuation", "replanning"],
+          "runtime_owner": "agent/planner.py:MainPlanner._attach_memory_refs_from_bundle;agent/worker_adapter.py:WorkerAdapter.prepare_step_memory_grant",
+          "test_ids": ["test_agent_memory_e2e", "test_retrieval_and_grants"]
+        },
+        {
+          "id": "MAIN-007",
+          "title": "Main Synthesis Grounding",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "grounding",
+          "phases": ["synthesis"],
+          "runtime_owner": "agent/execution.py:MainExecutionController._execute_main_step",
+          "test_ids": ["test_retrieval_and_grants"]
+        },
+        {
+          "id": "MAIN-008",
+          "title": "Interpretation and Compression Discipline",
+          "enforcement": "tool_guardrail",
+          "severity": "critical",
+          "category": "format",
+          "phases": ["task_interpretation", "human_interpretation", "compression"],
+          "runtime_owner": "agent/task_interpreter.py:TaskInterpreter;agent/llm.py:MainLLMEngine.parse_response",
+          "test_ids": ["test_phase01_contracts", "test_main_agent"]
+        }
+      ]
+    },
+    {
+      "pack_id": "browser",
+      "path": "packs/browser.md",
+      "order": 30,
+      "agent_types": ["browser"],
+      "phases": ["execution", "extraction"],
+      "cache_stable": true,
+      "required": false,
+      "rules": [
+        {
+          "id": "BROWSER-001",
+          "title": "Hybrid Browser Role and Response Schema",
+          "enforcement": "tool_guardrail",
+          "severity": "critical",
+          "category": "format",
+          "phases": ["execution"],
+          "runtime_owner": "browser_agent/llm.py:LLMEngine.parse_response;browser_agent/tools/registry.py:BrowserToolRegistry.execute",
+          "test_ids": ["test_batch1_fixes", "test_tool_contracts"]
+        },
+        {
+          "id": "BROWSER-002",
+          "title": "Interaction Fallback Order and Long-Page Lookup",
+          "enforcement": "prompt",
+          "severity": "important",
+          "category": "workflow",
+          "phases": ["execution"],
+          "test_ids": ["test_hybrid_agent", "test_release_b_reliability"]
+        },
+        {
+          "id": "BROWSER-003",
+          "title": "Observation References, Coordinates, and Batch Boundary",
+          "enforcement": "tool_guardrail",
+          "severity": "critical",
+          "category": "safety",
+          "phases": ["execution"],
+          "runtime_owner": "browser_agent/tools/base.py:ToolRuntime;browser_agent/execution.py:BrowserExecutionController._check_batch_assumptions",
+          "test_ids": ["test_tool_contracts", "test_batch_a_general_fixes"]
+        },
+        {
+          "id": "BROWSER-004",
+          "title": "Editors, Retained Content, and Workspace Grants",
+          "enforcement": "tool_guardrail",
+          "severity": "critical",
+          "category": "security",
+          "security": true,
+          "phases": ["execution"],
+          "runtime_owner": "browser_agent/tools/base.py:ToolRuntime.resolve_read;browser_agent/tools/base.py:ToolRuntime.resolve_write",
+          "test_ids": ["test_file_access_isolation", "test_tool_contracts"]
+        },
+        {
+          "id": "BROWSER-005",
+          "title": "Login and Human-Help Policy",
+          "enforcement": "approval",
+          "severity": "critical",
+          "category": "permission",
+          "security": true,
+          "phases": ["execution"],
+          "runtime_owner": "browser_agent/execution.py:BrowserExecutionController;agent/execution.py:MainExecutionController",
+          "test_ids": ["test_login_policy"]
+        },
+        {
+          "id": "BROWSER-006",
+          "title": "Web Downloads and Completion Verification",
+          "enforcement": "tool_guardrail",
+          "severity": "important",
+          "category": "workflow",
+          "phases": ["execution"],
+          "runtime_owner": "browser_agent/tools/artifact_tools.py:ArtifactTools.download_url;browser_agent/tools/core_tools.py:CoreTools.done",
+          "test_ids": ["test_batch1_fixes", "test_batch2_pass_a", "test_batch4_fixes"]
+        },
+        {
+          "id": "BROWSER-007",
+          "title": "Isolated Page Fact Extraction Contract",
+          "enforcement": "tool_guardrail",
+          "severity": "important",
+          "category": "grounding",
+          "phases": ["extraction"],
+          "runtime_owner": "browser_agent/tools/inspection_tools.py:InspectionTools.extract",
+          "test_ids": ["test_hybrid_agent"]
+        }
+      ]
+    },
+    {
+      "pack_id": "desktop",
+      "path": "packs/desktop.md",
+      "order": 40,
+      "agent_types": ["desktop"],
+      "phases": ["*"],
+      "cache_stable": true,
+      "required": false,
+      "rules": [
+        {
+          "id": "DESKTOP-001",
+          "title": "Responsibilities and Runtime Contract",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "orchestration",
+          "phases": ["*"],
+          "runtime_owner": "desktop_agent/executor.py:ExecutionController;desktop_agent/tools/registry.py:ToolRegistry",
+          "test_ids": ["test_regression::PromptContractTests"]
+        },
+        {
+          "id": "DESKTOP-002",
+          "title": "Evidence and Completion Discipline",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "verification",
+          "phases": ["*"],
+          "runtime_owner": "desktop_agent/verifier.py:VerificationManager",
+          "test_ids": ["test_regression::VerificationRegressionTests"]
+        },
+        {
+          "id": "DESKTOP-003",
+          "title": "Desktop Login and Credential Policy",
+          "enforcement": "approval",
+          "severity": "critical",
+          "category": "permission",
+          "security": true,
+          "phases": ["*"],
+          "runtime_owner": "desktop_agent/executor.py:ExecutionController;agent/execution.py:MainExecutionController",
+          "test_ids": ["test_login_policy::test_desktop_system_prompt_has_login_policy"]
+        },
+        {
+          "id": "DESKTOP-004",
+          "title": "Default Instructions",
+          "enforcement": "prompt",
+          "severity": "important",
+          "category": "workflow",
+          "phases": ["*"],
+          "test_ids": ["test_regression::PromptContractTests", "test_batch2_pass_a"]
+        },
+        {
+          "id": "DESKTOP-005",
+          "title": "Default Constraints",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "safety",
+          "phases": ["*"],
+          "runtime_owner": "desktop_agent/executor.py:ExecutionController._execute_calls;desktop_agent/tools/system.py",
+          "test_ids": ["test_regression::PromptContractTests", "test_staged_inputs"]
+        }
+      ]
+    },
+    {
+      "pack_id": "verification",
+      "path": "packs/verification.md",
+      "order": 50,
+      "agent_types": ["main", "browser"],
+      "phases": ["verification", "evaluation"],
+      "cache_stable": true,
+      "required": false,
+      "rules": [
+        {
+          "id": "VERIFY-001",
+          "title": "Evidence-Based Evaluation and No Hollow Completion",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "verification",
+          "phases": ["evaluation", "verification"],
+          "runtime_owner": "agent/verification.py:MainVerifier;agent/execution.py:MainExecutionController._evaluate_result",
+          "test_ids": ["test_phase01_contracts", "test_batch4_fixes"]
+        },
+        {
+          "id": "VERIFY-002",
+          "title": "Disk Artifact and Semantic Parity Verification",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "verification",
+          "phases": ["verification"],
+          "runtime_owner": "agent/verification.py:MainVerifier._verify_files_on_disk;agent/data_contract.py:semantic_contract_errors",
+          "test_ids": ["test_phase02_evidence", "test_phase04_artifacts", "test_batch4_fixes"]
+        },
+        {
+          "id": "VERIFY-003",
+          "title": "Browser Task Completion Verification",
+          "enforcement": "runtime",
+          "severity": "critical",
+          "category": "verification",
+          "phases": ["verification"],
+          "runtime_owner": "browser_agent/verification.py:verify_completion",
+          "test_ids": ["test_batch3_fixes", "test_tool_contracts"]
         }
       ]
     }
