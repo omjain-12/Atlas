@@ -542,14 +542,31 @@ class MemoryService:
 
     def retrieve(self, request: RetrievalRequest) -> MemoryContextBundle:
         try:
-            return retrieve_memory_bundle(
+            bundle = retrieve_memory_bundle(
                 self.store,
                 request,
-                cache=self.bundle_cache,
+                cache=None if request.include_procedures else self.bundle_cache,
                 metrics=self.metrics,
                 semantic_embedder=self.semantic_embedder,
                 semantic_search_enabled=self.semantic_search_enabled,
             )
+            if request.include_procedures and request.procedure_query:
+                records = self.search_procedures(request.principal, request.procedure_query)
+                bundle.procedures = [
+                    {
+                        "procedure_id": item.procedure_id,
+                        "revision": item.revision,
+                        "procedure_kind": item.procedure_kind,
+                        "site_origin": item.site_origin,
+                        "title": item.title,
+                        "trigger_text": item.trigger_text,
+                        "steps": list(item.steps),
+                        "constraints": list(item.constraints),
+                        "status": item.status,
+                    }
+                    for item in records
+                ]
+            return bundle
         except MemoryUnavailableError:
             return MemoryContextBundle(
                 owner_id=request.principal.owner_id,

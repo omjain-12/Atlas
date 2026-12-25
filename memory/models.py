@@ -722,6 +722,8 @@ class RetrievalRequest(BaseModel):
     lexical_query: Optional[str] = None
     semantic_query: Optional[str] = None
     semantic_mode: SemanticMode = "disabled"
+    procedure_query: Optional[str] = None
+    include_procedures: bool = False
     required_slots: List[Union[RequiredSlot, str]] = Field(default_factory=list)
     allowed_context_kinds: List[ContextKind] = Field(
         default_factory=lambda: ["real_world", "general_reference"]
@@ -826,6 +828,7 @@ class MemoryContextBundle(BaseModel):
     query_plan: Optional[MemoryQueryPlan] = None
     semantic_candidates: List[SemanticCandidate] = Field(default_factory=list)
     semantic_injected: bool = False
+    procedures: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class StepMemoryRequest(BaseModel):

@@ -11,6 +11,7 @@ from memory import (
     MemorySettingsUpdate,
     PrincipalScope,
     ProcedureCandidate,
+    RetrievalRequest,
     normalize_site_origin,
     propose_failure_playbook,
 )
@@ -142,6 +143,28 @@ def test_full_scope_forget_retracts_procedures(tmp_path: Path) -> None:
         assert receipt.status == "committed"
         assert record.procedure_id in receipt.affected_ids
         assert service.search_procedures(principal, "export") == []
+    finally:
+        service.store.close()
+
+
+def test_approved_procedure_can_be_requested_as_bounded_context(tmp_path: Path) -> None:
+    service, principal = _service(tmp_path)
+    try:
+        saved = service.save_procedure(
+            principal,
+            propose_failure_playbook("Recover an export", "Export stalls", ["Retry once"]),
+        )
+        assert saved is not None
+        bundle = service.retrieve(
+            RetrievalRequest(
+                principal=principal,
+                topic_query="unrelated personal fact",
+                include_procedures=True,
+                procedure_query="export",
+            )
+        )
+        assert [item["procedure_id"] for item in bundle.procedures] == [saved.procedure_id]
+        assert bundle.procedures[0]["steps"] == ["Retry once"]
     finally:
         service.store.close()
 
