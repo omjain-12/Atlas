@@ -319,7 +319,6 @@
         '    <button class="icon-btn mobile-menu-btn" type="button" data-toggle-chat-list aria-label="Show chats" title="Chats">☰</button>' +
         '    <strong style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(activeChat.title || "New Chat") + "</strong>" +
         (activeChat.no_save ? UI.Badge("Temporary (no-save)", "warn") : "") +
-        gwPillHtml +
         "  </div>" +
         '  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">' +
         UI.TokenIndicator({
