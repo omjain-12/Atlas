@@ -3,6 +3,7 @@ import time
 
 from loguru import logger
 
+from agent.rulebook import AgentScope, RulePhase, select_trusted_skills
 from capabilities.budget import bind_budget, get_budget
 from capabilities.cancellation import RunCancelledError
 
@@ -135,6 +136,20 @@ class BrowserTaskManager:
                 registry.runtime.directory,
                 task=task,
             ) as recorder:
+                task_skill_ids = select_trusted_skills(
+                    AgentScope.BROWSER,
+                    RulePhase.EXECUTION,
+                    explicit_skill_ids=(
+                        task_context.get("skill_ids")
+                        if isinstance(task_context.get("skill_ids"), (list, tuple))
+                        else ()
+                    ),
+                    task_text=" ".join(
+                        part for part in (task.objective, getattr(task, "expected_outcome", "") or "") if part
+                    ),
+                    context=task_context,
+                )
+                message_manager.skill_ids = task_skill_ids
                 try:
                     with ExitStack() as budget_stack:
                         if get_budget() is None:

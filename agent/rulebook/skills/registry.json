@@ -1,4 +1,146 @@
 {
   "schema_version": 1,
-  "skills": []
+  "skills": [
+    {
+      "skill_id": "browser_tabular_extraction",
+      "title": "Browser Tabular Extraction",
+      "path": "skills/browser/tabular_extraction.md",
+      "agent_types": ["browser"],
+      "phases": ["execution", "extraction"],
+      "order": 10,
+      "cache_stable": true,
+      "applicability_keywords": [
+        "extract table",
+        "tabular",
+        "comparison table",
+        "compare prices",
+        "columns",
+        "csv",
+        "excel",
+        "datatable",
+        "pricing table",
+        "scrape table",
+        "extract rows",
+        "table from"
+      ],
+      "required_evidence": "Exact column headers, verified row count, scratch or report file path, and observed evidence_ids.",
+      "failure_signs": [
+        "Repeated start=0 full-page reads without using search_page or section offsets",
+        "Guessed or rounded cells not observed in extracted page text",
+        "Completion declared without saved report path or valid evidence_ids"
+      ],
+      "rules": [
+        {
+          "id": "SKILL-001",
+          "title": "Structured Page Search And Incremental Row Capture",
+          "enforcement": "skill",
+          "severity": "important",
+          "category": "workflow",
+          "cache_stable": true,
+          "phases": ["execution", "extraction"]
+        },
+        {
+          "id": "SKILL-002",
+          "title": "Structured Table Deliverable Handoff",
+          "enforcement": "skill",
+          "severity": "important",
+          "category": "grounding",
+          "cache_stable": true,
+          "phases": ["execution"]
+        }
+      ]
+    },
+    {
+      "skill_id": "browser_file_download_handoff",
+      "title": "Browser File Download Handoff",
+      "path": "skills/browser/file_download_handoff.md",
+      "agent_types": ["browser"],
+      "phases": ["execution"],
+      "order": 20,
+      "cache_stable": true,
+      "applicability_keywords": [
+        "download",
+        "save pdf",
+        "download pdf",
+        "download image",
+        "download file",
+        "recent_downloads",
+        "download_url"
+      ],
+      "required_evidence": "Confirmed non-zero downloaded filename in recent_downloads or workspace_files with observed evidence_ids.",
+      "failure_signs": [
+        "Retrying identical download_url after HTTP 401/403/429 failure",
+        "Saving data:image or small thumbnail instead of full source asset",
+        "Reporting done when file size is zero or unconfirmed"
+      ],
+      "rules": [
+        {
+          "id": "SKILL-003",
+          "title": "Direct Asset Download And HTTP Retry Hygiene",
+          "enforcement": "skill",
+          "severity": "important",
+          "category": "workflow",
+          "cache_stable": true,
+          "phases": ["execution"]
+        },
+        {
+          "id": "SKILL-004",
+          "title": "Non-Zero Byte Download Verification",
+          "enforcement": "skill",
+          "severity": "important",
+          "category": "verification",
+          "cache_stable": true,
+          "phases": ["execution"]
+        }
+      ]
+    },
+    {
+      "skill_id": "desktop_office_deliverable",
+      "title": "Desktop Office Deliverable Generation",
+      "path": "skills/desktop/office_deliverable_generation.md",
+      "agent_types": ["desktop"],
+      "phases": ["execution"],
+      "order": 30,
+      "cache_stable": true,
+      "applicability_keywords": [
+        "xlsx",
+        "excel",
+        "workbook",
+        "create_excel_workbook",
+        "pdf",
+        "create_pdf_from_html",
+        "csv",
+        "docx",
+        "word document",
+        "spreadsheet",
+        "report.md"
+      ],
+      "required_evidence": "Created deliverable file path, non-empty size, verbatim upstream contract alignment, and readback check.",
+      "failure_signs": [
+        "Launching Excel or Word GUI for cell-by-cell typing",
+        "Creating a 0-byte placeholder file",
+        "Altering or fabricating upstream contract column names or values"
+      ],
+      "rules": [
+        {
+          "id": "SKILL-005",
+          "title": "Direct Scripted Workbook And PDF Generation",
+          "enforcement": "skill",
+          "severity": "important",
+          "category": "workflow",
+          "cache_stable": true,
+          "phases": ["execution"]
+        },
+        {
+          "id": "SKILL-006",
+          "title": "Upstream Contract Fidelity And Deliverable Readback",
+          "enforcement": "skill",
+          "severity": "important",
+          "category": "grounding",
+          "cache_stable": true,
+          "phases": ["execution"]
+        }
+      ]
+    }
+  ]
 }

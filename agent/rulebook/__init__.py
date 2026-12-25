@@ -10,6 +10,7 @@ from .cache_policy import (
 )
 from .compiler import clear_compile_cache, compile_prompt
 from .loader import get_rulebook, load_rulebook_from_root, reload_rulebook, reset_rulebook_cache
+from .skills import MAX_SELECTED_SKILLS_HARD_CAP, select_trusted_skills
 from .telemetry import compiled_trace_metadata, extract_usage_telemetry
 from .models import (
     AgentScope,
@@ -41,6 +42,7 @@ __all__ = [
     "LoadedPack",
     "LoadedRulebook",
     "LoadedSkill",
+    "MAX_SELECTED_SKILLS_HARD_CAP",
     "PackManifestEntry",
     "ParsedRuleBlock",
     "ProviderCapabilities",
@@ -66,5 +68,6 @@ __all__ = [
     "reload_rulebook",
     "reset_rulebook_cache",
     "resolve_provider_capabilities",
+    "select_trusted_skills",
     "strip_cache_options",
 ]

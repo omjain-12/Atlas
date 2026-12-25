@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
 from openai import APIConnectionError, APITimeoutError
 
+from agent.rulebook import AgentScope, RulePhase, select_trusted_skills
 from capabilities.cancellation import RunCancelledError
 
 from .com_context import com_initialized
+from .llm import LLMEngine
 from .models import (
     AgentStatus,
     Artifact,
@@ -88,38 +90,54 @@ class TaskManager:
                 context=task.context,
             )
 
+            task_context = task.context if isinstance(task.context, dict) else {}
+            selected_skills = select_trusted_skills(
+                AgentScope.DESKTOP,
+                RulePhase.EXECUTION,
+                explicit_skill_ids=(
+                    task_context.get("skill_ids")
+                    if isinstance(task_context.get("skill_ids"), (list, tuple))
+                    else ()
+                ),
+                task_text=" ".join(
+                    part for part in (task.objective, getattr(task, "expected_outcome", "") or "") if part
+                ),
+                context=task_context,
+            )
+
             try:
-                state.status = AgentStatus.PLANNING
-                recorder.emit("PLANNING", "planning_started")
-                state.trajectory = LocalPlanner.create_trajectory(task)
-                recorder.emit(
-                    "PLANNING",
-                    "planning_completed",
-                    trajectory=state.trajectory,
-                )
+                with LLMEngine.bind_active_skills(selected_skills):
+                    state.status = AgentStatus.PLANNING
+                    recorder.emit("PLANNING", "planning_started")
+                    state.trajectory = LocalPlanner.create_trajectory(task)
+                    recorder.emit(
+                        "PLANNING",
+                        "planning_completed",
+                        trajectory=state.trajectory,
+                    )
 
-                observation_manager = ObservationManager()
-                req_scope = observation_manager.determine_required_scope(state)
-                state.current_observation = (
-                    observation_manager.acquire()
-                    if req_scope == ObservationScope.UI_TREE
-                    else observation_manager.acquire(req_scope)
-                )
-                state.initial_observation = state.current_observation
-                if req_scope != ObservationScope.WINDOW_LIST:
-                    MilestoneEvaluator.scan_and_skip_satisfied_milestones(state)
-                recorder.emit(
-                    "OBSERVATION",
-                    "initial_environment_scan_completed",
-                    observation=state.current_observation,
-                    trajectory=state.trajectory,
-                )
+                    observation_manager = ObservationManager()
+                    req_scope = observation_manager.determine_required_scope(state)
+                    state.current_observation = (
+                        observation_manager.acquire()
+                        if req_scope == ObservationScope.UI_TREE
+                        else observation_manager.acquire(req_scope)
+                    )
+                    state.initial_observation = state.current_observation
+                    if req_scope != ObservationScope.WINDOW_LIST:
+                        MilestoneEvaluator.scan_and_skip_satisfied_milestones(state)
+                    recorder.emit(
+                        "OBSERVATION",
+                        "initial_environment_scan_completed",
+                        observation=state.current_observation,
+                        trajectory=state.trajectory,
+                    )
 
-                state.status = AgentStatus.EXECUTING
-                recorder.emit("STATE", "status_changed", status=state.status)
-                with bind_desktop_attempt_context(task.context) as attempt_ctx:
-                    ExecutionController.run(state)
-                    state.produced_artifacts = list(attempt_ctx["produced_files"])
+                    state.status = AgentStatus.EXECUTING
+                    recorder.emit("STATE", "status_changed", status=state.status)
+                    with bind_desktop_attempt_context(task.context) as attempt_ctx:
+                        ExecutionController.run(state)
+                        state.produced_artifacts = list(attempt_ctx["produced_files"])
 
                 result = ResultManager.build(state)
                 recorder.emit(

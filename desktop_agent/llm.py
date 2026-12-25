@@ -2,9 +2,11 @@ import os
 import json
 import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
+from contextvars import ContextVar
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from enum import Enum
 from pydantic import BaseModel, Field, ValidationError
 from openai import OpenAI
@@ -24,6 +26,9 @@ from .tracer import record_event
 from .prompts import SYSTEM_PROMPT, get_desktop_system_prompt
 
 _INITIAL_SYSTEM_PROMPT = SYSTEM_PROMPT
+_ACTIVE_SKILLS: ContextVar[Tuple[str, ...]] = ContextVar(
+    "desktop_active_skills", default=()
+)
 
 
 load_dotenv()
@@ -76,6 +81,19 @@ class LLMResponse(BaseModel):
 
 class LLMEngine:
     _client: Optional[OpenAI] = None
+
+    @classmethod
+    def get_active_skills(cls) -> Tuple[str, ...]:
+        return _ACTIVE_SKILLS.get()
+
+    @classmethod
+    @contextmanager
+    def bind_active_skills(cls, skill_ids: Tuple[str, ...]) -> Iterator[None]:
+        token = _ACTIVE_SKILLS.set(tuple(skill_ids or ()))
+        try:
+            yield
+        finally:
+            _ACTIVE_SKILLS.reset(token)
 
     @classmethod
     def get_client(cls) -> OpenAI:
@@ -297,7 +315,7 @@ class LLMEngine:
             rb_enabled = flag_enabled("ATLAS_RULEBOOK_ENABLED", True)
             is_override = True
         else:
-            sys_content, compiled = get_desktop_system_prompt()
+            sys_content, compiled = get_desktop_system_prompt(skill_ids=cls.get_active_skills())
             rb_enabled = flag_enabled("ATLAS_RULEBOOK_ENABLED", True)
             is_override = False
 
