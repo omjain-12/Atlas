@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..models import SchemaVersionError, utc_now_iso
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 
 class StorageCapabilities(BaseModel):
@@ -402,6 +402,67 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
 );
 """
 
+_MIGRATION_V2_INDEXING = """
+ALTER TABLE memory_scopes ADD COLUMN search_generation INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS embedding_profiles (
+    profile_id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (dimensions > 0),
+    distance_metric TEXT NOT NULL DEFAULT 'cosine' CHECK (distance_metric IN ('cosine')),
+    status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready', 'retired')),
+    created_at TEXT NOT NULL,
+    retired_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS search_vectors (
+    owner_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    source_revision INTEGER NOT NULL CHECK (source_revision >= 1),
+    profile_id TEXT NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (dimensions > 0),
+    vector_blob BLOB NOT NULL,
+    vector_norm REAL NOT NULL CHECK (vector_norm > 0.0),
+    content_hash TEXT NOT NULL,
+    search_generation INTEGER NOT NULL,
+    attached_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, workspace_id, memory_id, source_revision, profile_id),
+    FOREIGN KEY (owner_id, workspace_id, memory_id)
+        REFERENCES memories(owner_id, workspace_id, memory_id) ON DELETE CASCADE,
+    FOREIGN KEY (profile_id) REFERENCES embedding_profiles(profile_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_search_vectors_scope_profile
+    ON search_vectors(owner_id, workspace_id, profile_id, search_generation);
+
+CREATE TABLE IF NOT EXISTS embedding_jobs (
+    job_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    source_revision INTEGER NOT NULL CHECK (source_revision >= 1),
+    profile_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    available_at TEXT NOT NULL,
+    lease_until TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (owner_id, workspace_id, memory_id, source_revision, profile_id),
+    FOREIGN KEY (owner_id, workspace_id, memory_id)
+        REFERENCES memories(owner_id, workspace_id, memory_id) ON DELETE CASCADE,
+    FOREIGN KEY (profile_id) REFERENCES embedding_profiles(profile_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_embedding_jobs_claim
+    ON embedding_jobs(status, available_at, lease_until);
+CREATE INDEX IF NOT EXISTS idx_embedding_jobs_scope
+    ON embedding_jobs(owner_id, workspace_id, profile_id, status);
+"""
+
 
 def _execute_sql_batch(con: sqlite3.Connection, sql_text: str) -> None:
     """Execute semicolon-separated DDL statements without implicit executescript commits."""
@@ -434,8 +495,21 @@ def _apply_v1(con: sqlite3.Connection) -> Tuple[bool, bool]:
     return fts_ok, fts_secure_delete
 
 
+def _apply_v2(con: sqlite3.Connection) -> None:
+    # The column is intentionally additive. Fresh v2 databases receive it here
+    # after the v1 core has created memory_scopes.
+    columns = {str(row[1]) for row in con.execute("PRAGMA table_info(memory_scopes);").fetchall()}
+    if "search_generation" not in columns:
+        con.execute("ALTER TABLE memory_scopes ADD COLUMN search_generation INTEGER NOT NULL DEFAULT 0;")
+    table_ddl = _MIGRATION_V2_INDEXING.replace(
+        "ALTER TABLE memory_scopes ADD COLUMN search_generation INTEGER NOT NULL DEFAULT 0;", "", 1
+    )
+    _execute_sql_batch(con, table_ddl)
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], Optional[Tuple[bool, bool]]]]] = [
     (1, "Initial Atlas Stage 1-2 personal memory schema", _apply_v1),
+    (2, "Durable embedding profiles, vectors, jobs, and search generations", _apply_v2),
 ]
 
 

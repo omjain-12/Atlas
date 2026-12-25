@@ -43,13 +43,19 @@ def _render_assertion_body(
     memory: MemoryRecord,
     subject_name: str,
     object_name: Optional[str],
+    entity_names: Optional[Dict[str, Tuple[str, int]]] = None,
 ) -> str:
     pred = memory.predicate or ""
     val = memory.value_text or ""
     qualifiers = json.loads(memory.qualifiers_json or "{}")
     scope = qualifiers.get("domain_scope")
     scope_suffix = f" (for {scope})" if scope else ""
-    org_name = qualifiers.get("organization_name") or qualifiers.get("organization_id")
+    org_id = qualifiers.get("organization_id")
+    org_name = (
+        entity_names.get(org_id, (qualifiers.get("organization_name") or org_id, 0))[0]
+        if (org_id and entity_names)
+        else (qualifiers.get("organization_name") or org_id)
+    )
 
     if pred == "person.name":
         return f"{subject_name} is named {val}"
@@ -147,6 +153,26 @@ def _render_assertion_body(
         closed_txt = f" (closed {', '.join(closed)})" if closed else ""
         tz = f" [{sched['timezone']}]" if sched.get("timezone") else ""
         return f"{subject_name} hours: {sched.get('schedule', val)}{closed_txt}{tz}"
+    if pred == "education.institution" and object_name:
+        ep = qualifiers.get("education_episode_id")
+        ep_txt = f" ({ep})" if ep else ""
+        return (
+            f"{subject_name} studies at {object_name}{ep_txt}{scope_suffix}"
+            if memory.lifecycle != "historical"
+            else f"{subject_name} studied at {object_name}{ep_txt}{scope_suffix}"
+        )
+    if pred == "education.degree":
+        org_txt = f" at {org_name}" if org_name else ""
+        ep = qualifiers.get("education_episode_id")
+        ep_txt = f" ({ep})" if ep else ""
+        return f"{subject_name} earned/pursues degree {val}{org_txt}{ep_txt}{scope_suffix}"
+    if pred == "skill.technical":
+        org_txt = f" at {org_name}" if org_name else ""
+        return f"{subject_name} has technical skill {val}{org_txt}{scope_suffix}"
+    if pred == "hobby.interest":
+        stance = qualifiers.get("like_or_avoid")
+        verb = "avoids" if stance == "avoid" else "enjoys"
+        return f"{subject_name} {verb} {val}{scope_suffix}"
     if pred == "fiction.character_in" and object_name:
         return f"{subject_name} is a character in {object_name}"
     if pred == "fiction.condition":
@@ -205,7 +231,13 @@ def render_memory_text(
             if memory.object_entity_id
             else None
         )
-        body = _render_assertion_body(memory, subject_name, object_name)
+        quals = json.loads(memory.qualifiers_json or "{}")
+        q_org_id = quals.get("organization_id")
+        if q_org_id and q_org_id in entity_names:
+            _, q_rev = entity_names[q_org_id]
+            if q_rev > 0:
+                used_entity_revs[q_org_id] = q_rev
+        body = _render_assertion_body(memory, subject_name, object_name, entity_names)
     else:
         raw_note = memory.note_text or ""
 
@@ -290,6 +322,11 @@ def sync_search_for_memory(
             "DELETE FROM search_entries WHERE owner_id = ? AND workspace_id = ? AND memory_id = ?;",
             (owner_id, workspace_id, memory.memory_id),
         )
+        con.execute(
+            "UPDATE memory_scopes SET search_generation = search_generation + 1 "
+            "WHERE owner_id = ? AND workspace_id = ?;",
+            (owner_id, workspace_id),
+        )
         return
 
     dep_rows = con.execute(
@@ -364,4 +401,9 @@ def sync_search_for_memory(
             fts_rowid,
             now_iso,
         ),
+    )
+    con.execute(
+        "UPDATE memory_scopes SET search_generation = search_generation + 1 "
+        "WHERE owner_id = ? AND workspace_id = ?;",
+        (owner_id, workspace_id),
     )

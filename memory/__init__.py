@@ -15,6 +15,7 @@ from .models import (
     MemoryContextBundle,
     MemoryError,
     MemoryPage,
+    MemoryQueryPlan,
     MemorySettingsUpdate,
     MemoryUnavailableError,
     MutationReceipt,
@@ -29,6 +30,7 @@ from .models import (
     Qualifiers,
     ReconcileOutput,
     ReconciliationDecision,
+    RequiredSlot,
     RetentionContext,
     RetrievalRequest,
     SchemaVersionError,
@@ -36,8 +38,12 @@ from .models import (
     StaleRevisionError,
     StepMemoryGrant,
     StepMemoryRequest,
+    TemporalFilter,
 )
 from .service import MemoryService
+from .embeddings import EmbedderProtocol, HashEmbedder, LocalE5Embedder
+from .index_worker import EmbeddingIndexWorker
+from .semantic import SemanticShadowResult, semantic_shadow_search
 
 __all__ = [
     "AmbiguousTargetError",
@@ -54,6 +60,7 @@ __all__ = [
     "MemoryContextBundle",
     "MemoryError",
     "MemoryPage",
+    "MemoryQueryPlan",
     "MemoryService",
     "MemorySettingsUpdate",
     "MemoryUnavailableError",
@@ -69,6 +76,7 @@ __all__ = [
     "Qualifiers",
     "ReconcileOutput",
     "ReconciliationDecision",
+    "RequiredSlot",
     "RetentionContext",
     "RetrievalRequest",
     "SchemaVersionError",
@@ -76,4 +84,11 @@ __all__ = [
     "StaleRevisionError",
     "StepMemoryGrant",
     "StepMemoryRequest",
+    "TemporalFilter",
+    "EmbedderProtocol",
+    "HashEmbedder",
+    "LocalE5Embedder",
+    "EmbeddingIndexWorker",
+    "SemanticShadowResult",
+    "semantic_shadow_search",
 ]

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from ..models import (
@@ -670,6 +671,182 @@ class SQLiteMemoryStore:
                 )
             return len(surviving)
 
+    # --- Durable semantic indexing (M3/M4) ---
+
+    def create_embedding_profile(
+        self,
+        profile_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        *,
+        now_iso: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not profile_id or dimensions <= 0:
+            raise ValueError("A profile id and positive dimensions are required.")
+        stamp = now_iso or self.clock()
+        with self.write_transaction() as con:
+            con.execute(
+                """
+                INSERT INTO embedding_profiles (profile_id, provider_id, model_id, dimensions, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET provider_id = excluded.provider_id,
+                    model_id = excluded.model_id, dimensions = excluded.dimensions,
+                    status = 'ready', retired_at = NULL;
+                """,
+                (profile_id, provider_id, model_id, int(dimensions), stamp),
+            )
+            row = con.execute(
+                "SELECT * FROM embedding_profiles WHERE profile_id = ?;", (profile_id,)
+            ).fetchone()
+            return dict(row)
+
+    def retire_embedding_profile(self, profile_id: str, *, now_iso: Optional[str] = None) -> None:
+        with self.write_transaction() as con:
+            con.execute(
+                "UPDATE embedding_profiles SET status = 'retired', retired_at = ? WHERE profile_id = ?;",
+                (now_iso or self.clock(), profile_id),
+            )
+
+    def get_search_generation(self, owner_id: str, workspace_id: str) -> int:
+        with self.read_connection() as con:
+            row = con.execute(
+                "SELECT search_generation FROM memory_scopes WHERE owner_id = ? AND workspace_id = ?;",
+                (owner_id, workspace_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def enqueue_embedding_jobs(
+        self,
+        owner_id: str,
+        workspace_id: str,
+        profile_id: str,
+        *,
+        memory_ids: Optional[Set[str]] = None,
+        now_iso: Optional[str] = None,
+    ) -> int:
+        stamp = now_iso or self.clock()
+        with self.write_transaction() as con:
+            profile = con.execute(
+                "SELECT status FROM embedding_profiles WHERE profile_id = ?;", (profile_id,)
+            ).fetchone()
+            if profile is None or profile["status"] != "ready":
+                raise ValueError(f"Embedding profile is not ready: {profile_id}")
+            params: List[Any] = [owner_id, workspace_id]
+            extra = ""
+            if memory_ids:
+                extra = f" AND memory_id IN ({_placeholders(len(memory_ids))})"
+                params.extend(sorted(memory_ids))
+            rows = con.execute(
+                f"""
+                SELECT memory_id, revision FROM memories
+                WHERE owner_id = ? AND workspace_id = ? AND index_policy = 'normal'
+                  AND lifecycle IN ('current', 'historical'){extra};
+                """,
+                params,
+            ).fetchall()
+            generation_row = con.execute(
+                "SELECT search_generation FROM memory_scopes WHERE owner_id = ? AND workspace_id = ?;",
+                (owner_id, workspace_id),
+            ).fetchone()
+            generation = int(generation_row[0]) if generation_row else 0
+            created = 0
+            for row in rows:
+                cur = con.execute(
+                    """
+                    INSERT INTO embedding_jobs (
+                        job_id, owner_id, workspace_id, memory_id, source_revision, profile_id,
+                        status, attempts, available_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                    ON CONFLICT(owner_id, workspace_id, memory_id, source_revision, profile_id)
+                    DO UPDATE SET status = CASE WHEN embedding_jobs.status = 'succeeded'
+                        THEN embedding_jobs.status ELSE 'pending' END,
+                        available_at = excluded.available_at, updated_at = excluded.updated_at,
+                        last_error = NULL;
+                    """,
+                    (str(uuid.uuid4()), owner_id, workspace_id, row["memory_id"], int(row["revision"]), profile_id, stamp, stamp, stamp),
+                )
+                created += int(cur.rowcount > 0)
+            return created
+
+    def claim_embedding_jobs(
+        self,
+        *,
+        profile_id: str,
+        limit: int = 16,
+        lease_seconds: int = 120,
+        now_iso: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        stamp = now_iso or self.clock()
+        # Lease timestamps are ISO strings generated by the store clock.  The
+        # worker's normal clock is UTC and the bounded lease is also represented
+        # by a simple numeric epoch in the query to avoid date arithmetic in SQL.
+        import datetime as _dt
+        now_dt = _dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        lease_until = (now_dt + _dt.timedelta(seconds=max(1, int(lease_seconds)))).isoformat().replace("+00:00", "Z")
+        with self.write_transaction() as con:
+            rows = con.execute(
+                """
+                SELECT * FROM embedding_jobs
+                WHERE profile_id = ? AND (
+                    (status = 'pending' AND available_at <= ?)
+                    OR (status = 'running' AND lease_until IS NOT NULL AND lease_until <= ?)
+                )
+                ORDER BY created_at, job_id LIMIT ?;
+                """,
+                (profile_id, stamp, stamp, max(1, int(limit))),
+            ).fetchall()
+            claimed: List[Dict[str, Any]] = []
+            for row in rows:
+                cur = con.execute(
+                    """
+                    UPDATE embedding_jobs SET status = 'running', attempts = attempts + 1,
+                        lease_until = ?, updated_at = ?
+                    WHERE job_id = ? AND (
+                        status = 'pending' OR (status = 'running' AND lease_until <= ?)
+                    );
+                    """,
+                    (lease_until, stamp, row["job_id"], stamp),
+                )
+                if cur.rowcount:
+                    item = dict(row)
+                    item.update(status="running", attempts=int(row["attempts"]) + 1, lease_until=lease_until)
+                    claimed.append(item)
+            return claimed
+
+    def fail_embedding_job(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        retry: bool = True,
+        now_iso: Optional[str] = None,
+    ) -> None:
+        stamp = now_iso or self.clock()
+        status = "pending" if retry else "failed"
+        with self.write_transaction() as con:
+            con.execute(
+                "UPDATE embedding_jobs SET status = ?, lease_until = NULL, last_error = ?, "
+                "available_at = ?, updated_at = ? WHERE job_id = ?;",
+                (status, str(error)[:2000], stamp, stamp, job_id),
+            )
+
+    def reconcile_embedding_jobs(self, *, profile_id: Optional[str] = None) -> int:
+        """Return expired running leases to pending after a worker restart."""
+        stamp = self.clock()
+        with self.write_transaction() as con:
+            params: List[Any] = [stamp]
+            extra = ""
+            if profile_id:
+                extra = " AND profile_id = ?"
+                params.append(profile_id)
+            cur = con.execute(
+                f"UPDATE embedding_jobs SET status = 'pending', lease_until = NULL, updated_at = ? "
+                f"WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until <= ?{extra};",
+                [stamp, stamp, *params[1:]],
+            )
+            return int(cur.rowcount)
+
     # --- Receipts, Ledger, and Deletion Barriers ---
 
     def find_receipt_by_operation(
@@ -872,10 +1049,12 @@ class SQLiteMemoryStore:
             con.execute(
                 """
                 UPDATE memory_scopes
-                SET mutation_generation = mutation_generation + 1, updated_at = ?
+                SET mutation_generation = mutation_generation + 1,
+                    deletion_generation = deletion_generation + ?,
+                    updated_at = ?
                 WHERE owner_id = ? AND workspace_id = ?;
                 """,
-                (now_iso, owner_id, workspace_id),
+                (1 if purge_ids else 0, now_iso, owner_id, workspace_id),
             )
             return count
 
