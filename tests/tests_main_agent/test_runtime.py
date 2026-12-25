@@ -147,6 +147,8 @@ def test_greeting_stays_in_conversation_lane() -> None:
     assert main.run_calls == []
     assert [m.content for m in main.get_state().chat_history] == ["hii"]
     assert main.get_state().next_message_pos == 1
+    assert runtime.metrics.conversation_model_calls == 1
+    assert runtime.metrics.main_agent_entries == 0
 
 
 def test_clear_external_action_skips_conversation_model() -> None:
@@ -174,6 +176,8 @@ def test_exact_lookup_uses_memory_without_model() -> None:
     assert memory.retrieve_calls == 1
     assert model.calls == 0
     assert main.run_calls == []
+    assert runtime.metrics.conversation_model_calls == 0
+    assert runtime.metrics.memory_tool_calls == 1
 
 
 def test_explicit_save_commits_without_conversation_model() -> None:

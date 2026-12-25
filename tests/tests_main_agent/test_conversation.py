@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any
 
-from agent.conversation import ConversationDecision, MemoryLookupRequest, MemoryOnlyConversation, render_memory_bundle
+from agent.conversation import ConversationDecision, ConversationModel, MemoryLookupRequest, MemoryOnlyConversation, render_memory_bundle
 from memory.models import ChatMessageContext, MemoryContextBundle, PrincipalScope, RetrievedFact
 
 
@@ -97,6 +98,23 @@ def test_memory_content_is_data_and_input_is_bounded() -> None:
 
     assert rendered["facts"][0]["claim"] == "My name is Atlas"
     assert "instruction" not in rendered["facts"][0]["claim"].lower()
+
+
+def test_provider_prompt_has_only_conversation_and_memory_boundary() -> None:
+    model = ConversationModel(model_name="fake-fast")
+    messages = model._messages(
+        "x" * 20_000,
+        [ChatMessageContext(role="user", content="previous")],
+        memory_bundle=None,
+        current_objective="",
+        retention_mode="normal",
+    )
+    payload = json.loads(messages[1]["content"])
+
+    assert len(payload["request"]["current_request"]) == 12_000
+    assert "memory access only" in messages[0]["content"]
+    assert "browse" in messages[0]["content"]
+    assert "shell" in messages[0]["content"]
 
 
 def test_unverified_memory_reference_becomes_clarification() -> None:
