@@ -14,6 +14,7 @@ from memory.extraction import deterministic_parse_controls_and_explicit_saves
 from memory.models import (
     CaptureRequest,
     ChatMessageContext,
+    ControlRequest,
     MemoryContextBundle,
     MemoryTurnRequest,
     PrincipalScope,
@@ -23,7 +24,7 @@ from memory.query_planning import build_memory_query_plan, infer_memory_intent
 from memory.retention import bind_retention_context, should_suppress_trace_persistence
 
 from .agent_state import AgentStatus, MainTaskResult, OutcomeEvaluation, TokenUsage, UserMessage
-from .conversation import ConversationModel, MemoryOnlyConversation, render_memory_bundle
+from .conversation import ConversationDecision, ConversationModel, MemoryOnlyConversation, render_memory_bundle
 from .tracer import ensure_session_run_dir, record_event, trace_session
 
 
@@ -33,6 +34,10 @@ _ACTION_RE = re.compile(
 )
 _MEMORY_WRITE_RE = re.compile(
     r"\b(?:remember|save|store|keep\s+in\s+memory|note\s+that|correct|update)\b",
+    re.IGNORECASE,
+)
+_MEMORY_ACTION_CONTEXT_RE = re.compile(
+    r"\b(?:remember|save|store|memory|saved|usual|favorite|prefer|preference)\b|\band\b",
     re.IGNORECASE,
 )
 
@@ -186,6 +191,10 @@ class AtlasRuntime:
 
     def _apply_control(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> Optional[MainTaskResult]:
         proposal = deterministic_parse_controls_and_explicit_saves(text)
+        if proposal is not None and proposal.control_kind == "forget":
+            remaining = re.sub(r"\b(?:forget|delete|remove|erase)\b", "", text, flags=re.IGNORECASE)
+            if _MEMORY_WRITE_RE.search(remaining):
+                return None
         if proposal is None and not _MEMORY_WRITE_RE.search(text):
             return None
         with self._conversation_trace(text) as recorder:
@@ -252,6 +261,98 @@ class AtlasRuntime:
             return self._result(receipt.reply_text, route="direct")
         return None
 
+    def _execute_memory_writes(
+        self,
+        text: str,
+        principal: PrincipalScope,
+        *,
+        turn_id: str,
+        operations: list[Any],
+    ) -> list[Any]:
+        if not any(item.operation in {"add", "update", "delete"} for item in operations):
+            return []
+        state = self.main_agent.get_state()
+        operation_prefix = f"conversation:{state.session_id}:{turn_id}:memory"
+        receipt, proposal = self.memory_service.interpret_turn_controls(
+            principal,
+            conversation_id=state.session_id,
+            message_pos=int(turn_id or 1),
+            user_message=text,
+            recent_turns=self._recent_turns(),
+            operation_id=operation_prefix,
+        )
+        receipts: list[Any] = []
+        if receipt is not None:
+            receipts.append(receipt)
+        if proposal is not None and receipt is not None and proposal.forget_requests:
+            for index, selector in enumerate(proposal.forget_requests[1:], start=2):
+                receipts.append(
+                    self.memory_service.process_controls(
+                        ControlRequest(
+                            principal=principal,
+                            operation_id=f"{operation_prefix}:delete:{index}",
+                            conversation_id=state.session_id,
+                            message_pos=int(turn_id or 1),
+                            control_kind="forget",
+                            user_text=text,
+                            forget_selector=selector,
+                        )
+                    )
+                )
+        has_capture_operation = any(item.operation in {"add", "update"} for item in operations)
+        has_capture_proposal = proposal is not None and (
+            proposal.proposed_assertions or proposal.proposed_notes or proposal.proposed_entities
+        )
+        if (has_capture_proposal or (has_capture_operation and proposal is None)) and not (
+            receipt is not None and receipt.status == "clarification_required"
+        ):
+            capture_proposal = proposal.model_copy(update={"forget_requests": []}) if proposal is not None else None
+            receipts.append(
+                self.memory_service.capture(
+                    CaptureRequest(
+                        principal=principal,
+                        operation_id=f"{operation_prefix}:capture",
+                        conversation_id=state.session_id,
+                        message_pos=int(turn_id or 1),
+                        source_text=text,
+                        retention_mode=getattr(state, "retention_mode", "normal"),
+                        recent_turns=self._recent_turns(),
+                        precomputed_proposal=capture_proposal,
+                    )
+                )
+            )
+        for item in receipts:
+            state.memory_receipts.append(item.model_dump(mode="json"))
+        return receipts
+
+    @staticmethod
+    def _memory_write_blocker(receipts: list[Any]) -> Optional[str]:
+        for receipt in receipts:
+            status = str(getattr(receipt, "status", ""))
+            if status == "clarification_required":
+                return str(getattr(receipt, "reply_text", "Please clarify the memory request.") or "Please clarify the memory request.")
+            if status in {"unavailable", "rejected", "skipped"}:
+                return "I could not safely complete the requested memory change."
+        return None
+
+    @staticmethod
+    def _memory_write_summary(receipts: list[Any]) -> str:
+        changed = 0
+        for receipt in receipts:
+            if hasattr(receipt, "saved_ids"):
+                changed += len(getattr(receipt, "saved_ids", []) or [])
+                changed += len(getattr(receipt, "updated_ids", []) or [])
+                changed += len(getattr(receipt, "deleted_ids", []) or [])
+            else:
+                changed += int(getattr(receipt, "deleted_count", 0) or 0)
+                changed += int(getattr(receipt, "updated_count", 0) or 0)
+                changed += len(getattr(receipt, "affected_ids", []) or [])
+        return f"Memory updated ({changed} item(s))." if changed else "No memory changes were made."
+
+    @staticmethod
+    def _decision_needs_memory(decision: ConversationDecision) -> bool:
+        return bool(decision.memory_operations)
+
     def _conversation(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> MainTaskResult:
         model = self._conversation_model or ConversationModel()
         if principal is None or self.memory_service is None or not self._memory_enabled(principal):
@@ -263,24 +364,24 @@ class AtlasRuntime:
                     retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
                 )
                 self.last_usage = RuntimeUsage(model_calls=1, tokens=tokens)
-                if decision.disposition == "respond":
-                    self._record_turn(text)
-                    result = self._result(decision.response_text or "", route="conversation")
-                    self._finish_conversation_trace(recorder, result)
-                    return result
-                if decision.disposition == "clarify":
+                if self._decision_needs_memory(decision):
                     self._record_turn(text)
                     result = self._result(
-                        decision.clarification_question or "Could you clarify that?",
+                        "Memory is not available in this session, so I cannot complete that memory request.",
                         route="conversation",
                         waiting=True,
                     )
                     self._finish_conversation_trace(recorder, result)
                     return result
-                if decision.memory_request is not None:
+                if decision.decision == "respond":
+                    self._record_turn(text)
+                    result = self._result(decision.response_text or "", route="conversation")
+                    self._finish_conversation_trace(recorder, result)
+                    return result
+                if decision.decision == "clarify":
                     self._record_turn(text)
                     result = self._result(
-                        "Memory is not available in this session, so I cannot answer that from saved information.",
+                        decision.clarification_question or "Could you clarify that?",
                         route="conversation",
                         waiting=True,
                     )
@@ -310,14 +411,30 @@ class AtlasRuntime:
                 state.memory_bundle_id = bundle.bundle_id
                 state.memory_generation = bundle.generation
                 state.memory_deletion_generation = bundle.deletion_generation
-            if decision.disposition == "respond":
-                self._record_turn(text)
-                result = self._result(decision.response_text or "", route="conversation")
-                self._finish_conversation_trace(recorder, result)
-                return result
-            if decision.disposition == "clarify":
+            if decision.decision == "clarify":
                 self._record_turn(text)
                 result = self._result(decision.clarification_question or "Could you clarify that?", route="conversation", waiting=True)
+                self._finish_conversation_trace(recorder, result)
+                return result
+
+            write_receipts = self._execute_memory_writes(
+                text,
+                principal,
+                turn_id=turn_id,
+                operations=decision.memory_operations,
+            )
+            self.last_usage.memory_calls += 1 if write_receipts else 0
+            write_blocker = self._memory_write_blocker(write_receipts)
+            if write_blocker:
+                self._record_turn(text)
+                result = self._result(write_blocker, route="conversation", waiting=True)
+                self._finish_conversation_trace(recorder, result)
+                return result
+
+            if decision.decision == "respond":
+                self._record_turn(text)
+                response_text = decision.response_text or (self._memory_write_summary(write_receipts) if write_receipts else "")
+                result = self._result(response_text, route="conversation")
                 self._finish_conversation_trace(recorder, result)
                 return result
             if bundle is not None and not self._within_handoff_budget(bundle):
@@ -405,7 +522,7 @@ class AtlasRuntime:
             result = self._result(direct_memory, route="direct")
             self._record_metrics(started, "direct", direct=True)
             return result
-        if _ACTION_RE.search(text):
+        if _ACTION_RE.search(text) and not _MEMORY_ACTION_CONTEXT_RE.search(text):
             result = self._run_main(text)
             self._record_metrics(started, "main", handoff=True)
             return result
@@ -420,7 +537,7 @@ class AtlasRuntime:
             )
             return result
         except Exception as exc:
-            if _ACTION_RE.search(text):
+            if _ACTION_RE.search(text) and not _MEMORY_ACTION_CONTEXT_RE.search(text):
                 result = self._run_main(text)
                 self._record_metrics(started, "main", handoff=True)
                 return result

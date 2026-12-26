@@ -37,7 +37,7 @@ class _Agent:
 
 def test_handoff_preserves_exact_request() -> None:
     agent = _Agent()
-    model = _Model(ConversationDecision(disposition="handoff", handoff_reason="needs action"))
+    model = _Model(ConversationDecision(decision="handoff", handoff_reason="needs action"))
     runtime = AtlasRuntime(agent, conversation_model=model)
 
     runtime.handle_turn("Please search the web for today's Atlas release notes")
@@ -48,7 +48,7 @@ def test_handoff_preserves_exact_request() -> None:
 
 def test_ambiguous_conversation_is_one_clarification() -> None:
     agent = _Agent()
-    model = _Model(ConversationDecision(disposition="clarify", clarification_question="Which project do you mean?"))
+    model = _Model(ConversationDecision(decision="clarify", clarification_question="Which project do you mean?"))
     runtime = AtlasRuntime(agent, conversation_model=model)
 
     result = runtime.handle_turn("Tell me about that")

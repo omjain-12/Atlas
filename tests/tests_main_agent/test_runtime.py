@@ -7,7 +7,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 from agent.agent_state import AgentState, AgentStatus, MainTaskResult, UserMessage
-from agent.conversation import ConversationDecision, ConversationModel, MemoryLookupRequest
+from agent.conversation import ConversationDecision, ConversationModel, MemoryOperation
 from agent.runtime import AtlasRuntime
 from memory.extraction import deterministic_parse_controls_and_explicit_saves
 from memory.models import (
@@ -88,14 +88,53 @@ class FakeMemoryService:
         )
 
     def interpret_turn_controls(self, principal: PrincipalScope, **kwargs: Any):
-        proposal = deterministic_parse_controls_and_explicit_saves(kwargs["user_message"])
-        if proposal is None and "note that" in kwargs["user_message"].lower():
+        text = kwargs["user_message"]
+        low = text.lower()
+        proposal = deterministic_parse_controls_and_explicit_saves(text)
+        if "forget" in low and "remember" in low:
+            proposal = ExtractionProposal(
+                proposed_notes=[
+                    {
+                        "subject_ref": "self",
+                        "note_text": text,
+                        "capture_mode": "automatic",
+                        "retention_intent": "keep",
+                    }
+                ],
+                forget_requests=[
+                    {
+                        "scope_kind": "topic",
+                        "target_description": "old favorite color",
+                    }
+                ],
+            )
+            receipt = ControlReceipt(
+                receipt_id="rcpt_delete",
+                operation_id="op_delete",
+                control_kind="forget",
+                status="committed",
+                reply_text="Memory control applied.",
+                deleted_count=1,
+            )
+            return receipt, proposal
+        if proposal is None and "schedule" not in low and ("note that" in low or "favorite color" in low or "morning meetings" in low):
+            proposal = ExtractionProposal(
+                proposed_notes=[
+                    {
+                        "subject_ref": "self",
+                        "note_text": text,
+                        "capture_mode": "explicit",
+                        "retention_intent": "keep",
+                    }
+                ]
+            )
+        if proposal is None and "favorite color" in kwargs["user_message"].lower():
             proposal = ExtractionProposal(
                 proposed_notes=[
                     {
                         "subject_ref": "self",
                         "note_text": kwargs["user_message"],
-                        "capture_mode": "explicit",
+                        "capture_mode": "automatic",
                         "retention_intent": "keep",
                     }
                 ]
@@ -150,7 +189,7 @@ class FakeMainAgent:
 
 
 def test_greeting_stays_in_conversation_lane() -> None:
-    model = FakeConversationModel([ConversationDecision(disposition="respond", response_text="Hi there!")])
+    model = FakeConversationModel([ConversationDecision(decision="respond", response_text="Hi there!")])
     main = FakeMainAgent()
     runtime = AtlasRuntime(main, conversation_model=model)
 
@@ -214,7 +253,7 @@ def test_first_conversation_model_call_is_traced(tmp_path: Path) -> None:
         @staticmethod
         def create(**kwargs: Any) -> Any:
             class _Message:
-                content = ' \n{"disposition":"respond","response_text":"Hi there"}\n '
+                content = ' \n{"decision":"respond","response_text":"Hi there"}\n '
 
             class _Choice:
                 message = _Message()
@@ -245,7 +284,7 @@ def test_first_conversation_model_call_is_traced(tmp_path: Path) -> None:
         {"role": "system", "content": request["data"]["system_prompt"]},
         {"role": "user", "content": request["data"]["prompt"]},
     ]
-    assert response["data"]["raw"] == ' \n{"disposition":"respond","response_text":"Hi there"}\n '
+    assert response["data"]["raw"] == ' \n{"decision":"respond","response_text":"Hi there"}\n '
 
 
 def test_unstructured_note_uses_memory_capture_before_conversation() -> None:
@@ -259,3 +298,69 @@ def test_unstructured_note_uses_memory_capture_before_conversation() -> None:
     assert result.answer.startswith("Saved to memory")
     assert memory.capture_calls == 1
     assert model.calls == 0
+
+
+def test_natural_memory_statement_routes_to_memory_plan() -> None:
+    memory = FakeMemoryService()
+    model = FakeConversationModel([
+        ConversationDecision(
+            decision="respond",
+            memory_operations=[MemoryOperation(operation_id="m1", operation="add")],
+        )
+    ])
+    main = FakeMainAgent(memory)
+    runtime = AtlasRuntime(main, memory_service=memory, conversation_model=model)
+
+    result = runtime.handle_turn("My favorite color is blue")
+
+    assert result.answer == "Memory updated (1 item(s))."
+    assert runtime.last_route == "conversation"
+    assert memory.capture_calls == 1
+    assert model.calls == 1
+    assert main.run_calls == []
+
+
+def test_multiple_memory_operations_use_original_request_once() -> None:
+    memory = FakeMemoryService()
+    model = FakeConversationModel([
+        ConversationDecision(
+            decision="respond",
+            memory_operations=[
+                MemoryOperation(operation_id="m1", operation="delete"),
+                MemoryOperation(operation_id="m2", operation="add", depends_on=["m1"]),
+            ],
+        )
+    ])
+    main = FakeMainAgent(memory)
+    runtime = AtlasRuntime(main, memory_service=memory, conversation_model=model)
+
+    result = runtime.handle_turn("Forget my old favorite color and remember that my favorite color is green")
+
+    assert result.answer == "Memory updated (2 item(s))."
+    assert memory.capture_calls == 1
+    assert len(main.get_state().memory_receipts) == 2
+    assert model.calls == 1
+
+
+def test_memory_and_action_preserve_original_request_for_main_agent() -> None:
+    memory = FakeMemoryService()
+    model = FakeConversationModel([
+        ConversationDecision(
+            decision="handoff",
+            memory_operations=[MemoryOperation(operation_id="m1", operation="add")],
+            task={
+                "objective": "Schedule a meeting using the preference",
+                "required_capabilities": ["calendar"],
+                "depends_on": ["m1"],
+            },
+        )
+    ])
+    main = FakeMainAgent(memory)
+    runtime = AtlasRuntime(main, memory_service=memory, conversation_model=model)
+
+    request = "Remember that I prefer morning meetings and schedule one with Sarah next week"
+    runtime.handle_turn(request)
+
+    assert model.calls == 1
+    assert memory.capture_calls == 1
+    assert main.run_calls == [request]
