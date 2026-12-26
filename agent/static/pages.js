@@ -165,6 +165,28 @@
         "</div>"
       : "";
 
+    const attentionItems = (state.attention && state.attention.items) || [];
+    const attentionHtml = attentionItems.length
+      ? UI.Card(
+          "Needs your attention (" + attentionItems.length + ")",
+          '<div class="list-stack">' +
+            attentionItems.slice(0, 5).map(function (item) {
+              const badgeKind = item.severity === "error" ? "err" : "wait";
+              return '<div class="row-item">' +
+                '<div class="row-main">' +
+                '  <div class="row-title">' + esc(item.title) + " " + UI.Badge(item.kind.replace(/_/g, " "), badgeKind) + "</div>" +
+                '  <div class="row-meta"><span>' + esc(item.message || "") + "</span></div>" +
+                "</div>" +
+                '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+                (item.route ? '<button class="btn btn-primary btn-sm" type="button" data-nav="' + esc(item.route) + '">' + esc(item.action_label || "Open") + "</button>" : "") +
+                (item.dismissible ? '<button class="btn btn-ghost btn-sm" type="button" data-dismiss-attention="' + esc(item.id) + '">Dismiss</button>' : "") +
+                "</div>" +
+                "</div>";
+            }).join("") +
+          "</div>"
+        )
+      : "";
+
     return '<div class="page-container">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">' +
       '  <div><h2 style="margin:0;font-size:20px;">Good day, ' + esc(user.display_name || "Atlas User") + "</h2>" +
@@ -176,6 +198,7 @@
       "  </div>" +
       "</div>" +
       calCallout +
+      attentionHtml +
       '<div class="grid-2">' +
       UI.Card("Today’s agenda", agendaHtml, '<a class="btn btn-ghost btn-sm" href="/calendar" data-nav="/calendar">View all</a>') +
       UI.Card("Open tasks (" + (tasksSummary.open_count || 0) + ")", tasksHtml, '<a class="btn btn-ghost btn-sm" href="/tasks" data-nav="/tasks">View all</a>') +
@@ -229,19 +252,32 @@
         const cls = "msg-row " + (isUser ? "user" : "assistant") + (m.kind === "error" ? " error" : "");
         const steps = m.steps || [];
         const stepsHtml = steps.length
-          ? '<details style="margin-bottom:8px;font-size:12.5px;color:var(--text-2);"><summary style="cursor:pointer;font-weight:600;">Activity (' +
-            steps.length + " steps)</summary><ul style=\"margin:6px 0 0;padding-left:18px;\">" +
-            steps.map(function (s) {
-              return "<li>" + esc(s.description || s.step_id) + " — <em>" + esc(s.status || "") + "</em></li>";
-            }).join("") +
-            "</ul></details>"
+          ? '<details style="margin-bottom:8px;font-size:12.5px;color:var(--text-2);"' + (m.status === "RUNNING" ? " open" : "") + '>' +
+            '<summary style="cursor:pointer;font-weight:600;">Progress (' + steps.length + " steps)</summary>" +
+            UI.RunTimeline(steps, true) +
+            "</details>"
           : "";
 
-        const hitlHtml = m.kind === "hitl_question" && m.hitl && !m.hitl.resolved && (m.hitl.options || []).length
+        const hitlHtml = m.kind === "hitl_question" && m.hitl && !m.hitl.resolved
+          ? '<div class="hitl-card" style="margin-top:8px;">' +
+            '  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+            '    <strong style="font-size:13px;">Checkpoint · Action required</strong>' +
+            UI.Badge("Waiting for you", "wait") +
+            "  </div>" +
+            ((m.hitl.options || []).length
+              ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                m.hitl.options.map(function (opt) {
+                  return '<button class="btn btn-primary btn-sm" type="button" data-hitl-reply="' + esc(opt) + '">' + esc(opt) + "</button>";
+                }).join("") +
+                "</div>"
+              : '<div style="font-size:12.5px;color:var(--text-2);">Reply in the box below to continue.</div>') +
+            "</div>"
+          : "";
+
+        const outcomeActionsHtml = !isUser && m.status === "COMPLETED"
           ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">' +
-            m.hitl.options.map(function (opt) {
-              return '<button class="btn btn-ghost btn-sm" type="button" data-hitl-reply="' + esc(opt) + '">' + esc(opt) + "</button>";
-            }).join("") +
+            '<button class="btn btn-ghost btn-sm" type="button" data-chat-to-task="' + esc(activeChat.chat_id) + '">Turn into task</button>' +
+            '<button class="btn btn-ghost btn-sm" type="button" data-chat-to-event="' + esc(activeChat.chat_id) + '">Add to calendar</button>' +
             "</div>"
           : "";
 
@@ -295,6 +331,7 @@
           '<div>' + (m.content ? UI.renderMarkdown(m.content) : (m.phase_label ? "<em>" + esc(m.phase_label) + "</em>" : "…")) + "</div>" +
           hitlHtml +
           artifactsHtml +
+          outcomeActionsHtml +
           actionsHtml +
           msgMetaHtml +
           "</div>" +
@@ -357,6 +394,36 @@
       "</div>";
   }
 
+  function _calDateKey(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  function _calParseDate(raw) {
+    if (!raw) return null;
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function _calFormatHour(h) {
+    return String(h).padStart(2, "0") + ":00";
+  }
+
+  function _calRenderEventChip(ev) {
+    const srcCls = ev.source === "google" ? "google" : "atlas";
+    const d = _calParseDate(ev.start);
+    const timeStr = ev.all_day ? "" : (d ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " " : "");
+    return '<div class="cal-ev-chip ' + srcCls + '" data-event-id="' + esc(ev.id) + '" title="' + esc(ev.title) + '">' +
+      esc(timeStr + (ev.title || "Untitled")) + "</div>";
+  }
+
+  function _calRenderTaskChip(t) {
+    return '<div class="cal-task-chip" data-task-id="' + esc(t.id) + '" title="Task: ' + esc(t.title) + '">✓ ' +
+      esc(t.title || "Task") + "</div>";
+  }
+
   function renderCalendarPage(state) {
     if (state.loading.calendar && !state.events) {
       return '<div class="page-container">' + UI.Skeleton(5) + "</div>";
@@ -364,7 +431,11 @@
     const calStatus = state.calendarStatus || {};
     const calendars = state.calendars || [];
     const events = state.events || [];
-    const view = state.calendarView || "agenda";
+    const tasks = state.calendarShowTasks ? (state.tasks || []).filter(function (t) { return t.status !== "completed" && t.due_at; }) : [];
+    const view = state.calendarView || "month";
+    const anchor = state.calendarDate ? new Date(state.calendarDate) : new Date();
+    const todayKey = _calDateKey(new Date());
+
     const reconnectBanner = calStatus.status === "needs_reconnect" || calStatus.status === "error"
       ? '<div class="error-state" style="text-align:left;align-items:flex-start;">' +
         '<strong>Google Calendar needs attention</strong>' +
@@ -373,11 +444,33 @@
         "</div>"
       : "";
 
+    let periodLabel = "";
+    if (view === "month") {
+      periodLabel = anchor.toLocaleDateString([], { month: "long", year: "numeric" });
+    } else if (view === "week") {
+      const ws = new Date(anchor);
+      ws.setDate(anchor.getDate() - anchor.getDay());
+      const we = new Date(ws);
+      we.setDate(ws.getDate() + 6);
+      periodLabel = ws.toLocaleDateString([], { month: "short", day: "numeric" }) + " – " +
+        we.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+    } else if (view === "day") {
+      periodLabel = anchor.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric", year: "numeric" });
+    } else {
+      periodLabel = "Upcoming Schedule";
+    }
+
     const controls =
-      '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">' +
+      '<div class="cal-toolbar">' +
+      '  <div class="cal-nav-group">' +
+      '    <button class="btn btn-ghost btn-sm" type="button" data-cal-nav="prev" aria-label="Previous">‹</button>' +
+      '    <button class="btn btn-ghost btn-sm" type="button" data-cal-nav="today">Today</button>' +
+      '    <button class="btn btn-ghost btn-sm" type="button" data-cal-nav="next" aria-label="Next">›</button>' +
+      '    <span class="cal-period-label">' + esc(periodLabel) + "</span>" +
+      "  </div>" +
       '  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
       '    <div class="tabs">' +
-      ["agenda", "week", "month"].map(function (v) {
+      ["month", "week", "day", "agenda"].map(function (v) {
         return '<button class="tab-btn ' + (view === v ? "active" : "") + '" type="button" data-cal-view="' + v + '">' +
           v.charAt(0).toUpperCase() + v.slice(1) + "</button>";
       }).join("") +
@@ -389,44 +482,184 @@
           esc(c.summary) + "</option>";
       }).join("") +
       "    </select>" +
-      "  </div>" +
-      '  <div style="display:flex;align-items:center;gap:8px;">' +
+      '    <button class="btn ' + (state.calendarShowTasks ? "btn-primary" : "btn-ghost") + ' btn-sm" type="button" data-cal-toggle-tasks>Tasks</button>' +
       '    <button class="btn btn-ghost btn-sm" type="button" data-cal-sync>Sync now</button>' +
       '    <button class="btn btn-primary btn-sm" type="button" data-open-new-event>Create event</button>' +
       "  </div>" +
       "</div>";
 
+    const eventsByDay = {};
+    events.forEach(function (ev) {
+      const d = _calParseDate(ev.start);
+      const key = d ? _calDateKey(d) : "unscheduled";
+      if (!eventsByDay[key]) eventsByDay[key] = [];
+      eventsByDay[key].push(ev);
+    });
+    const tasksByDay = {};
+    tasks.forEach(function (t) {
+      const d = _calParseDate(t.due_at);
+      if (!d) return;
+      const key = _calDateKey(d);
+      if (!tasksByDay[key]) tasksByDay[key] = [];
+      tasksByDay[key].push(t);
+    });
+
     let bodyHtml = "";
-    if (!events.length) {
-      bodyHtml = UI.EmptyState(
-        "No events in this range",
-        "Create an event in Atlas or Google Calendar, or ask Atlas to schedule something.",
-        '<div style="display:flex;gap:8px;">' +
-        '<button class="btn btn-primary btn-sm" type="button" data-open-new-event>Create event</button>' +
-        '<button class="btn btn-ghost btn-sm" type="button" data-new-chat>Ask Atlas</button>' +
-        "</div>"
-      );
-    } else {
-      const groups = {};
-      events.forEach(function (ev) {
-        const key = UI.formatDateOnly(ev.start) || "Unscheduled";
-        if (!groups[key]) groups[key] = { allDay: [], timed: [] };
-        if (ev.all_day) groups[key].allDay.push(ev);
-        else groups[key].timed.push(ev);
-      });
-      bodyHtml = Object.keys(groups).map(function (day) {
-        const g = groups[day];
-        return UI.Card(
-          day,
-          '<div class="list-stack">' +
-          (g.allDay.length ? '<div style="font-size:11.5px;font-weight:600;color:var(--muted);">ALL DAY</div>' + g.allDay.map(UI.CalendarEventRow).join("") : "") +
-          g.timed.map(UI.CalendarEventRow).join("") +
+
+    if (view === "month") {
+      const year = anchor.getFullYear();
+      const month = anchor.getMonth();
+      const firstOfMonth = new Date(year, month, 1);
+      const startGrid = new Date(year, month, 1 - firstOfMonth.getDay());
+      const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const cells = [];
+      for (let i = 0; i < 42; i++) {
+        const cur = new Date(startGrid);
+        cur.setDate(startGrid.getDate() + i);
+        const key = _calDateKey(cur);
+        const isCurrentMonth = cur.getMonth() === month;
+        const isToday = key === todayKey;
+        const dayEvs = (eventsByDay[key] || []).slice(0, 3);
+        const dayTasks = (tasksByDay[key] || []).slice(0, 2);
+        const extraCount = (eventsByDay[key] || []).length + (tasksByDay[key] || []).length - dayEvs.length - dayTasks.length;
+        cells.push(
+          '<div class="cal-cell' + (isCurrentMonth ? "" : " muted") + (isToday ? " today" : "") + '" data-cal-day="' + key + '">' +
+          '  <div class="cal-cell-head"><span class="cal-day-num">' + cur.getDate() + "</span></div>" +
+          dayEvs.map(_calRenderEventChip).join("") +
+          dayTasks.map(_calRenderTaskChip).join("") +
+          (extraCount > 0 ? '<div style="font-size:10.5px;color:var(--muted);padding-left:4px;">+' + extraCount + " more</div>" : "") +
           "</div>"
         );
+      }
+      bodyHtml =
+        '<div>' +
+        '  <div class="cal-weekdays">' + weekdays.map(function (w) { return '<div class="cal-weekday">' + w + "</div>"; }).join("") + "</div>" +
+        '  <div class="cal-month-grid">' + cells.join("") + "</div>" +
+        "</div>";
+    } else if (view === "week" || view === "day") {
+      const colDays = [];
+      if (view === "week") {
+        const ws = new Date(anchor);
+        ws.setDate(anchor.getDate() - anchor.getDay());
+        for (let i = 0; i < 7; i++) {
+          const d = new Date(ws);
+          d.setDate(ws.getDate() + i);
+          colDays.push(d);
+        }
+      } else {
+        colDays.push(new Date(anchor));
+      }
+
+      const startHour = 6;
+      const endHour = 22;
+      const hours = [];
+      for (let h = startHour; h <= endHour; h++) hours.push(h);
+
+      const headHtml =
+        '<div class="cal-time-head ' + view + '">' +
+        '  <div class="cal-allday-label"></div>' +
+        colDays.map(function (d) {
+          const k = _calDateKey(d);
+          const lbl = d.toLocaleDateString([], { weekday: "short", day: "numeric" });
+          return '<div class="cal-time-col-head' + (k === todayKey ? " today" : "") + '">' + esc(lbl) + "</div>";
+        }).join("") +
+        "</div>";
+
+      const allDayHtml =
+        '<div class="cal-allday-row ' + view + '">' +
+        '  <div class="cal-allday-label">All day</div>' +
+        colDays.map(function (d) {
+          const k = _calDateKey(d);
+          const allDayEvs = (eventsByDay[k] || []).filter(function (ev) { return !!ev.all_day; });
+          const dayTasks = tasksByDay[k] || [];
+          return '<div class="cal-allday-cell">' +
+            allDayEvs.map(_calRenderEventChip).join("") +
+            dayTasks.map(_calRenderTaskChip).join("") +
+            "</div>";
+        }).join("") +
+        "</div>";
+
+      const gutterHtml =
+        '<div class="cal-hour-gutter">' +
+        hours.map(function (h) { return '<div class="cal-hour-label">' + _calFormatHour(h) + "</div>"; }).join("") +
+        "</div>";
+
+      const colsHtml = colDays.map(function (d) {
+        const k = _calDateKey(d);
+        const timedEvs = (eventsByDay[k] || []).filter(function (ev) { return !ev.all_day; });
+        const slotsHtml = hours.map(function (h) {
+          return '<div class="cal-hour-slot" data-cal-slot="' + k + 'T' + String(h).padStart(2, "0") + ':00:00"></div>';
+        }).join("");
+        const blocksHtml = timedEvs.map(function (ev) {
+          const sd = _calParseDate(ev.start);
+          const ed = _calParseDate(ev.end) || sd;
+          if (!sd) return "";
+          const startMin = sd.getHours() * 60 + sd.getMinutes();
+          const endMin = Math.max(startMin + 30, ed.getHours() * 60 + ed.getMinutes());
+          const clampedStart = Math.max(startHour * 60, Math.min(endHour * 60, startMin));
+          const topPx = ((clampedStart - startHour * 60) / 60) * 48;
+          const heightPx = Math.max(24, ((endMin - startMin) / 60) * 48);
+          const srcCls = ev.source === "google" ? "google" : "atlas";
+          const timeLbl = sd.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          return '<div class="cal-timed-event ' + srcCls + '" data-event-id="' + esc(ev.id) + '" style="top:' + topPx + 'px;height:' + heightPx + 'px;">' +
+            '<div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(ev.title || "Event") + "</div>" +
+            '<div style="font-size:10px;color:var(--muted);">' + esc(timeLbl) + "</div>" +
+            "</div>";
+        }).join("");
+        return '<div class="cal-day-col">' + slotsHtml + blocksHtml + "</div>";
       }).join("");
+
+      bodyHtml =
+        '<div class="cal-time-wrap">' +
+        headHtml +
+        allDayHtml +
+        '<div class="cal-time-scroll"><div class="cal-time-grid ' + view + '">' + gutterHtml + colsHtml + "</div></div>" +
+        "</div>";
+    } else {
+      if (!events.length && !tasks.length) {
+        bodyHtml = UI.EmptyState(
+          "No events in this range",
+          "Create an event in Atlas or Google Calendar, or ask Atlas to schedule something.",
+          '<div style="display:flex;gap:8px;">' +
+          '<button class="btn btn-primary btn-sm" type="button" data-open-new-event>Create event</button>' +
+          '<button class="btn btn-ghost btn-sm" type="button" data-new-chat>Ask Atlas</button>' +
+          "</div>"
+        );
+      } else {
+        const groups = {};
+        events.forEach(function (ev) {
+          const key = UI.formatDateOnly(ev.start) || "Unscheduled";
+          if (!groups[key]) groups[key] = { allDay: [], timed: [], tasks: [] };
+          if (ev.all_day) groups[key].allDay.push(ev);
+          else groups[key].timed.push(ev);
+        });
+        tasks.forEach(function (t) {
+          const key = UI.formatDateOnly(t.due_at) || "Unscheduled";
+          if (!groups[key]) groups[key] = { allDay: [], timed: [], tasks: [] };
+          groups[key].tasks.push(t);
+        });
+        bodyHtml = Object.keys(groups).map(function (day) {
+          const g = groups[day];
+          return UI.Card(
+            day,
+            '<div class="list-stack">' +
+            (g.allDay.length ? '<div style="font-size:11.5px;font-weight:600;color:var(--muted);">ALL DAY</div>' + g.allDay.map(UI.CalendarEventRow).join("") : "") +
+            g.timed.map(UI.CalendarEventRow).join("") +
+            (g.tasks.length ? '<div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-top:4px;">TASKS DUE</div>' + g.tasks.map(UI.TaskRow).join("") : "") +
+            "</div>"
+          );
+        }).join("");
+      }
     }
 
-    return '<div class="page-container">' + reconnectBanner + controls + bodyHtml + "</div>";
+    const legendHtml =
+      '<div style="display:flex;align-items:center;gap:14px;font-size:12px;color:var(--muted);flex-wrap:wrap;">' +
+      '  <span style="display:inline-flex;align-items:center;gap:5px;"><span class="status-dot accent"></span>Google Calendar</span>' +
+      '  <span style="display:inline-flex;align-items:center;gap:5px;"><span class="status-dot ok"></span>Atlas Local Event</span>' +
+      (state.calendarShowTasks ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="status-dot warn"></span>Atlas Task Due</span>' : "") +
+      "</div>";
+
+    return '<div class="page-container">' + reconnectBanner + controls + bodyHtml + legendHtml + "</div>";
   }
 
   function renderTasksPage(state) {
@@ -543,9 +776,11 @@
       '<nav class="settings-subnav" aria-label="Settings sections">' +
       [
         ["profile", "Profile", "/settings/profile"],
-        ["appearance", "Appearance", "/settings"],
+        ["appearance", "Appearance", "/settings/appearance"],
+        ["notifications", "Notifications", "/settings/notifications"],
         ["integrations", "Integrations", "/settings/integrations"],
         ["privacy", "Privacy & Memory", "/settings/privacy"],
+        ["security", "Security & Sessions", "/settings/security"],
       ].map(function (item) {
         return '<a class="nav-item ' + (sub === item[0] ? "active" : "") + '" href="' + item[2] + '" data-nav="' + item[2] + '">' + item[1] + "</a>";
       }).join("") +
@@ -600,6 +835,25 @@
         "  </div>" +
         "</div>"
       );
+    } else if (sub === "security") {
+      const sessions = state.sessionsList || [];
+      panel = UI.Card(
+        "Security & Active Sessions",
+        '<div style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div style="font-size:13px;color:var(--text-2);">Manage active browser sessions signed in to your Atlas workspace.</div>' +
+        (sessions.length
+          ? '<div class="list-stack">' + sessions.map(function (s) {
+              return '<div class="row-item">' +
+                '<div class="row-main">' +
+                '  <div class="row-title">Session ' + esc(s.session_id) + (s.current ? " " + UI.Badge("Current", "ok") : "") + "</div>" +
+                '  <div class="row-meta"><span>Created ' + esc(UI.formatDateTime(s.created_at)) + "</span><span>Expires " + esc(UI.formatDateTime(s.expires_at)) + "</span></div>" +
+                "</div>" +
+                '<button class="btn btn-ghost btn-sm" type="button" data-revoke-session="' + esc(s.session_id) + '">Revoke</button>' +
+                "</div>";
+            }).join("") + "</div>"
+          : UI.EmptyState("No active session records", "You are using the local workspace session.")) +
+        "</div>"
+      );
     } else {
       const app = settings.appearance || {};
       const notif = settings.notifications || {};
@@ -627,15 +881,61 @@
     return '<div class="page-container"><div class="settings-layout">' + subnav + "<div>" + panel + "</div></div></div>";
   }
 
+  function renderArtifactsPage(state) {
+    if (state.loading.artifacts && !state.artifacts) {
+      return '<div class="page-container">' + UI.Skeleton(6) + "</div>";
+    }
+    const items = state.artifacts || [];
+    const ft = state.artifactType || "";
+    const q = state.artifactSearch || "";
+
+    const filterBar =
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+      '  <div class="tabs">' +
+      [["", "All"], ["pdf", "PDFs"], ["spreadsheet", "Spreadsheets"], ["document", "Documents"], ["image", "Images"]].map(function (t) {
+        return '<button class="tab-btn ' + (ft === t[0] ? "active" : "") + '" type="button" data-art-type="' + t[0] + '">' + t[1] + "</button>";
+      }).join("") +
+      "  </div>" +
+      '  <input id="art-search-input" class="input" style="max-width:260px;" type="search" placeholder="Search deliverables…" value="' + esc(q) + '" />' +
+      "</div>";
+
+    const listHtml = items.length
+      ? '<div class="list-stack">' + items.map(UI.ArtifactTile).join("") + "</div>"
+      : UI.EmptyState(
+          "No deliverables found",
+          "Files generated or downloaded during Atlas runs appear here for preview and download.",
+          '<button class="btn btn-primary btn-sm" type="button" data-nav="/chat">Open Chat</button>'
+        );
+
+    return '<div class="page-container">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+      '  <div><h2 style="margin:0;font-size:18px;">Artifacts &amp; Deliverables</h2>' +
+      '  <div style="color:var(--muted);font-size:13px;">Verified files generated or downloaded across your conversations.</div></div>' +
+      "</div>" +
+      filterBar +
+      listHtml +
+      "</div>";
+  }
+
+  function renderSessionExpiredPage() {
+    return '<div class="auth-page"><div class="auth-card">' +
+      '  <strong style="font-size:18px;">Session expired</strong>' +
+      '  <p style="margin:0;color:var(--text-2);font-size:13.5px;">Your workspace session has expired or was revoked. Sign in again to continue.</p>' +
+      '  <a class="btn btn-primary" href="/login" data-nav="/login" style="text-align:center;">Sign in again</a>' +
+      "</div></div>";
+  }
+
   global.AtlasPages = {
     renderLoginPage: renderLoginPage,
     renderPrivacyPage: renderPrivacyPage,
     renderOnboardingPage: renderOnboardingPage,
+    renderSessionExpiredPage: renderSessionExpiredPage,
     renderHomePage: renderHomePage,
     renderChatPage: renderChatPage,
     renderCalendarPage: renderCalendarPage,
     renderTasksPage: renderTasksPage,
     renderMemoryPage: renderMemoryPage,
+    renderArtifactsPage: renderArtifactsPage,
     renderSettingsPage: renderSettingsPage,
   };
 })(window);

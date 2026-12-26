@@ -40,6 +40,7 @@ if str(ROOT_DIR) not in sys.path:
 from agent import AgentState, AgentStatus, HumanInterventionRequest, MainAgent
 from agent.runtime import AtlasRuntime
 from agent.frontend_services import AuthService, CalendarService, SettingsStore, TaskStore
+from agent.services import ArtifactService, NotificationService, SearchService
 from agent.tracer import (
     add_live_listener as add_main_listener,
     remove_live_listener as remove_main_listener,
@@ -238,6 +239,26 @@ class UserChatManager:
         self._task_store = TaskStore(self._data_dir)
         self._calendar_service = CalendarService(self._data_dir, self._auth_service)
         self._settings_store = SettingsStore(self._data_dir)
+        self._notification_service = NotificationService(
+            list_chats_fn=self.list_chats,
+            get_chat_fn=self.get_chat,
+            task_store=self._task_store,
+            calendar_service=self._calendar_service,
+            settings_store=self._settings_store,
+        )
+        self._artifact_service = ArtifactService(
+            list_chats_fn=self.list_chats,
+            get_chat_fn=self.get_chat,
+            save_chat_fn=self._save_chat_locked,
+            is_allowed_fn=self.is_allowed_artifact,
+        )
+        self._search_service = SearchService(
+            list_chats_fn=self.list_chats,
+            task_store=self._task_store,
+            calendar_service=self._calendar_service,
+            memory_snapshot_fn=self.memory_snapshot,
+            artifact_service=self._artifact_service,
+        )
         self._reminder_stop = threading.Event()
         self._reminder_thread: Optional[threading.Thread] = None
 
@@ -291,6 +312,18 @@ class UserChatManager:
     @property
     def settings_store(self) -> SettingsStore:
         return self._settings_store
+
+    @property
+    def notification_service(self) -> NotificationService:
+        return self._notification_service
+
+    @property
+    def artifact_service(self) -> ArtifactService:
+        return self._artifact_service
+
+    @property
+    def search_service(self) -> SearchService:
+        return self._search_service
 
     def _start_reminder_loop(self) -> None:
         if self._reminder_thread is not None:
@@ -1766,12 +1799,19 @@ _SPA_ROUTES = {
     "/calendar",
     "/tasks",
     "/memory",
+    "/artifacts",
     "/settings",
     "/settings/profile",
+    "/settings/appearance",
+    "/settings/notifications",
     "/settings/integrations",
     "/settings/privacy",
+    "/settings/security",
     "/login",
+    "/sign-in",
     "/signup",
+    "/session-expired",
+    "/onboarding",
     "/privacy",
 }
 
@@ -1782,6 +1822,10 @@ def _is_spa_route(path: str) -> bool:
     if re.fullmatch(r"/chat/[A-Za-z0-9_-]+", path):
         return True
     if re.fullmatch(r"/tasks/[A-Za-z0-9_-]+", path):
+        return True
+    if re.fullmatch(r"/memory/[A-Za-z0-9_-]+", path):
+        return True
+    if re.fullmatch(r"/artifacts/[A-Za-z0-9_-]+", path):
         return True
     return False
 
@@ -1915,6 +1959,43 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
             if path == "/api/auth/session":
                 sess = manager.auth_service.get_session(self.headers.get("Cookie"))
                 self._send_json(HTTPStatus.OK, sess)
+                return
+
+            if path == "/api/auth/sessions":
+                sessions = manager.auth_service.list_sessions(self.headers.get("Cookie"))
+                self._send_json(HTTPStatus.OK, {"sessions": sessions})
+                return
+
+            if path == "/api/attention":
+                self._send_json(HTTPStatus.OK, manager.notification_service.list_attention())
+                return
+
+            if path == "/api/search":
+                qs = parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                types_raw = (qs.get("types") or [""])[0]
+                types_set = {t.strip() for t in types_raw.split(",") if t.strip()} if types_raw else None
+                self._send_json(HTTPStatus.OK, manager.search_service.search(q, types=types_set))
+                return
+
+            if path == "/api/artifacts":
+                qs = parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                ft = (qs.get("type") or [""])[0]
+                cid = (qs.get("chat_id") or [""])[0]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"artifacts": manager.artifact_service.list_artifacts(query=q, file_type=ft, chat_id=cid)},
+                )
+                return
+
+            art_preview_match = re.fullmatch(r"/api/artifacts/([A-Za-z0-9_-]+)/preview", path)
+            if art_preview_match:
+                try:
+                    preview = manager.artifact_service.preview_artifact(art_preview_match.group(1))
+                    self._send_json(HTTPStatus.OK, preview)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 return
 
             if path == "/api/dashboard":
@@ -2091,6 +2172,19 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
                     self._send_json(HTTPStatus.OK, out)
                     return
 
+                if path == "/api/auth/onboarding":
+                    res = manager.auth_service.complete_onboarding(body)
+                    if isinstance(body.get("appearance"), dict) or isinstance(body.get("notifications"), dict):
+                        manager.settings_store.update(
+                            {
+                                k: v
+                                for k, v in body.items()
+                                if k in ("appearance", "notifications", "privacy") and isinstance(v, dict)
+                            }
+                        )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 task_match = re.fullmatch(r"/api/tasks/([A-Za-z0-9_-]+)", path)
                 if task_match:
                     task = manager.task_store.update_task(task_match.group(1), body)
@@ -2150,6 +2244,15 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
 
                 if path == "/api/auth/account":
                     out, cookies = manager.auth_service.reset_account()
+                    self._send_json(HTTPStatus.OK, out, cookie_headers=cookies)
+                    return
+
+                sess_match = re.fullmatch(r"/api/auth/sessions/([A-Za-z0-9_-]+)", path)
+                if sess_match:
+                    out = manager.auth_service.revoke_session(
+                        sess_match.group(1), self.headers.get("Cookie")
+                    )
+                    cookies = manager.auth_service.logout_cookie_headers() if out.get("revoked_current") else None
                     self._send_json(HTTPStatus.OK, out, cookie_headers=cookies)
                     return
 
@@ -2301,6 +2404,50 @@ def _make_user_handler(manager: UserChatManager, *, boot_id: str = ""):
                     body = self._read_json()
                     chat = manager.create_chat(title=body.get("title"))
                     self._send_json(HTTPStatus.OK, {"chat": chat})
+                    return
+
+                if path == "/api/attention/dismiss":
+                    body = self._read_json()
+                    out = manager.notification_service.dismiss(str(body.get("id") or ""))
+                    self._send_json(HTTPStatus.OK, out)
+                    return
+
+                to_task_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)/to-task", path)
+                if to_task_match:
+                    cid = to_task_match.group(1)
+                    body = self._read_json()
+                    chat = manager.get_chat(cid)
+                    title = str(body.get("title") or chat.get("title") or "Follow-up task").strip()
+                    notes = str(body.get("notes") or "")
+                    task = manager.task_store.create_task(
+                        {
+                            "title": title,
+                            "notes": notes,
+                            "due_at": body.get("due_at"),
+                            "timezone": body.get("timezone") or "UTC",
+                            "source_type": "chat",
+                            "source_chat_id": cid,
+                        }
+                    )
+                    self._send_json(HTTPStatus.OK, {"task": task})
+                    return
+
+                to_event_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)/to-event", path)
+                if to_event_match:
+                    cid = to_event_match.group(1)
+                    body = self._read_json()
+                    chat = manager.get_chat(cid)
+                    title = str(body.get("title") or chat.get("title") or "Scheduled follow-up").strip()
+                    event = manager.calendar_service.create_event(
+                        {
+                            "title": title,
+                            "start": body.get("start") or body.get("start_at"),
+                            "end": body.get("end") or body.get("end_at"),
+                            "description": str(body.get("description") or ""),
+                            "source_chat_id": cid,
+                        }
+                    )
+                    self._send_json(HTTPStatus.OK, {"event": event})
                     return
 
                 action_match = re.fullmatch(r"/api/chats/([A-Za-z0-9_-]+)/actions", path)

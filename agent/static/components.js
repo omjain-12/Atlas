@@ -295,6 +295,50 @@
       "</div>";
   }
 
+  function ArtifactTile(art) {
+    const ext = (art.extension || "").replace(/^\./, "").toUpperCase() || (art.kind || "FILE").toUpperCase();
+    return '<div class="artifact-tile">' +
+      '<div class="row-main">' +
+      '  <div class="row-title">' + escapeHtml(art.name || "Artifact") + "</div>" +
+      '  <div class="row-meta">' +
+      Badge(ext, "accent") +
+      (art.verified ? Badge("Verified", "ok") : "") +
+      (art.chat_title ? "<span>" + escapeHtml(art.chat_title) + "</span>" : "") +
+      (art.created_at ? "<span>" + escapeHtml(formatDateTime(art.created_at)) + "</span>" : "") +
+      "  </div>" +
+      "</div>" +
+      '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+      (art.artifact_id
+        ? '<button class="btn btn-ghost btn-sm" type="button" data-preview-artifact="' + escapeHtml(art.artifact_id) + '">Preview</button>'
+        : "") +
+      (art.download_url
+        ? '<a class="btn btn-ghost btn-sm" href="' + escapeHtml(art.download_url) + '" download>Download</a>'
+        : "") +
+      "</div>" +
+      "</div>";
+  }
+
+  function RunTimeline(steps, expanded) {
+    if (!steps || !steps.length) return "";
+    return '<div class="timeline-v">' +
+      steps.map(function (st) {
+        const rawStatus = String(st.status || "pending").toLowerCase();
+        const cls = rawStatus === "completed" || rawStatus === "done" ? "done"
+          : rawStatus === "running" || rawStatus === "in_progress" ? "running"
+          : rawStatus === "waiting" || rawStatus === "waiting_for_human" ? "waiting"
+          : rawStatus === "failed" ? "failed" : "";
+        const worker = st.agent_type ? Badge(st.agent_type, "") : "";
+        return '<div class="timeline-step ' + cls + '">' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+          '<span style="font-size:13px;font-weight:500;">' + escapeHtml(st.label || st.description || "Step") + "</span>" +
+          (expanded ? worker : "") +
+          "</div>" +
+          (expanded && st.detail ? '<div style="font-size:12px;color:var(--muted);margin-top:2px;">' + escapeHtml(st.detail) + "</div>" : "") +
+          "</div>";
+      }).join("") +
+      "</div>";
+  }
+
   function Drawer(title, bodyHtml) {
     return '<aside class="detail-drawer" aria-label="' + escapeHtml(title) + '">' +
       '<div class="drawer-header">' +
@@ -312,6 +356,7 @@
       { id: "calendar", label: "Calendar", href: "/calendar", icon: "📅" },
       { id: "tasks", label: "Tasks", href: "/tasks", icon: "✓" },
       { id: "memory", label: "Memory", href: "/memory", icon: "🧠" },
+      { id: "artifacts", label: "Artifacts", href: "/artifacts", icon: "📄" },
     ];
     const user = opts.user || { display_name: "Atlas User", email: "" };
     const initials = (user.display_name || "A").slice(0, 1).toUpperCase();
@@ -350,6 +395,13 @@
       '    <h1 class="topbar-title">' + escapeHtml(opts.pageTitle || "Atlas") + "</h1>" +
       "  </div>" +
       '  <div class="topbar-right">' +
+      '<button class="topbar-search" type="button" data-open-command-palette title="Search &amp; commands (Ctrl+K)">' +
+      '  <span aria-hidden="true">⌕</span><span>Search Atlas…</span><kbd>Ctrl K</kbd>' +
+      "</button>" +
+      '<button class="btn btn-ghost btn-sm attention-btn" type="button" data-open-attention title="Needs your attention">' +
+      '  <span>Attention</span>' +
+      (opts.attentionCount > 0 ? '<span class="attention-count">' + escapeHtml(opts.attentionCount) + "</span>" : "") +
+      "</button>" +
       TokenIndicator({
         variant: "topbar",
         running: !!opts.running,
@@ -412,6 +464,8 @@
     CalendarEventRow: CalendarEventRow,
     MemoryRow: MemoryRow,
     ChatRow: ChatRow,
+    ArtifactTile: ArtifactTile,
+    RunTimeline: RunTimeline,
     Drawer: Drawer,
     AppShell: AppShell,
   };

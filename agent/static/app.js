@@ -27,12 +27,22 @@
     calendarStatus: null,
     calendars: [],
     events: null,
-    calendarView: "agenda",
+    calendarView: "month",
+    calendarDate: new Date().toISOString(),
+    calendarShowTasks: true,
     calendarFilterId: "",
     memory: null,
     memSearch: "",
     memKind: "",
-    drawer: null, // { type: "task"|"new_task"|"event"|"new_event"|"memory", data: ... }
+    drawer: null, // { type: "task"|"new_task"|"event"|"new_event"|"memory"|"attention", data: ... }
+    attention: { items: [], count: 0, approval_count: 0 },
+    artifacts: null,
+    artifactType: "",
+    artifactSearch: "",
+    sessionsList: [],
+    commandPaletteOpen: false,
+    commandQuery: "",
+    commandResults: null,
     onboardingStep: 1,
     mobileMenuOpen: false,
     mobileChatListOpen: false,
@@ -79,7 +89,75 @@
     if (path !== global.location.pathname + global.location.search) {
       global.history.pushState({}, "", path);
     }
-    parseRoute();
+    function openCommandPalette() {
+    const root = document.getElementById("dialog-root");
+    if (!root) return;
+    root.innerHTML =
+      '<div id="cmd-backdrop" class="cmd-backdrop" role="dialog" aria-modal="true" aria-label="Search Atlas">' +
+      '  <div class="cmd-palette">' +
+      '    <input id="cmd-input" class="cmd-input" type="search" placeholder="Search chats, tasks, events, memories, artifacts…" autocomplete="off" />' +
+      '    <div id="cmd-results" class="cmd-results">' +
+      '      <div class="cmd-group-label">Quick Navigation</div>' +
+      [
+        ["Home", "/home"],
+        ["New Chat", "/chat"],
+        ["Calendar", "/calendar"],
+        ["Tasks", "/tasks"],
+        ["Memory", "/memory"],
+        ["Artifacts", "/artifacts"],
+        ["Settings", "/settings"],
+      ].map(function (item) {
+        return '<div class="row-item" data-cmd-nav="' + item[1] + '"><div class="row-main"><div class="row-title">' + item[0] + "</div></div></div>";
+      }).join("") +
+      "    </div>" +
+      "  </div>" +
+      "</div>";
+
+    const backdrop = document.getElementById("cmd-backdrop");
+    const input = document.getElementById("cmd-input");
+    const resultsEl = document.getElementById("cmd-results");
+    input.focus();
+
+    function close() { root.innerHTML = ""; }
+    backdrop.addEventListener("click", function (ev) {
+      if (ev.target === backdrop) close();
+      const navItem = ev.target.closest("[data-cmd-nav]");
+      if (navItem) {
+        const dest = navItem.getAttribute("data-cmd-nav");
+        close();
+        navigate(dest);
+      }
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") close();
+    });
+    let timer = null;
+    input.addEventListener("input", function () {
+      const q = input.value.trim();
+      clearTimeout(timer);
+      if (!q) return;
+      timer = setTimeout(async function () {
+        try {
+          const data = await apiJson("/api/search?q=" + encodeURIComponent(q));
+          const groups = data.groups || {};
+          let html = "";
+          Object.keys(groups).forEach(function (g) {
+            const list = groups[g] || [];
+            if (!list.length) return;
+            html += '<div class="cmd-group-label">' + esc(g) + "</div>";
+            html += list.map(function (r) {
+              return '<div class="row-item" data-cmd-nav="' + esc(r.route) + '">' +
+                '<div class="row-main"><div class="row-title">' + esc(r.title) + '</div>' +
+                '<div class="row-meta"><span>' + esc(r.subtitle || "") + "</span></div></div></div>";
+            }).join("");
+          });
+          resultsEl.innerHTML = html || '<div style="padding:16px;text-align:center;color:var(--muted);">No matching results</div>';
+        } catch (_) {}
+      }, 150);
+    });
+  }
+
+  parseRoute();
     state.mobileMenuOpen = false;
     state.drawer = null;
     loadRouteData();
@@ -99,8 +177,63 @@
     } catch (err) {
       UI.showToast(err.message, "err");
     }
+    loadAttention();
     await loadRouteData();
     render();
+  }
+
+  async function loadAttention() {
+    try {
+      state.attention = await apiJson("/api/attention");
+    } catch (_) {}
+  }
+
+  async function openArtifactPreview(artifactId) {
+    try {
+      const data = await apiJson("/api/artifacts/" + encodeURIComponent(artifactId) + "/preview");
+      const root = document.getElementById("dialog-root");
+      if (!root) return;
+      const art = data.artifact || {};
+      let body = "";
+      if (data.preview_type === "spreadsheet") {
+        const sheets = data.sheets || [];
+        body = sheets.map(function (sh) {
+          const rows = sh.rows || [];
+          const head = rows.length ? "<tr>" + rows[0].map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("") + "</tr>" : "";
+          const rest = rows.slice(1).map(function (r) {
+            return "<tr>" + r.map(function (c) { return "<td>" + esc(c) + "</td>"; }).join("") + "</tr>";
+          }).join("");
+          return '<div style="margin-bottom:12px;"><strong style="font-size:12.5px;">' + esc(sh.name) + '</strong>' +
+            '<div class="preview-table-wrap"><table class="preview-table"><thead>' + head + "</thead><tbody>" + rest + "</tbody></table></div></div>";
+        }).join("");
+      } else if (data.preview_type === "pdf") {
+        body = '<iframe src="' + esc(data.stream_url) + '" style="width:100%;height:62vh;border:1px solid var(--border);border-radius:8px;"></iframe>';
+      } else if (data.preview_type === "image") {
+        body = '<img src="' + esc(data.stream_url) + '" alt="' + esc(art.name) + '" style="max-width:100%;max-height:62vh;border-radius:8px;" />';
+      } else if (data.preview_type === "text") {
+        body = '<pre style="max-height:60vh;overflow:auto;background:var(--code-bg);color:var(--code-text);padding:12px;border-radius:8px;font-size:12px;">' + esc(data.content || "") + "</pre>";
+      } else {
+        body = '<p style="color:var(--text-2);">Preview is not available for this file type. Use Download below.</p>';
+      }
+      root.innerHTML =
+        '<div class="modal-backdrop" role="dialog" aria-modal="true">' +
+        '  <div class="modal-card" style="width:min(820px,94vw);">' +
+        '    <div style="display:flex;justify-content:space-between;align-items:center;">' +
+        '      <strong>' + esc(art.name || "Artifact Preview") + '</strong>' +
+        '      <button id="prev-close" class="icon-btn" type="button" aria-label="Close preview">✕</button>' +
+        '    </div>' +
+        body +
+        '    <div style="display:flex;justify-content:flex-end;gap:8px;">' +
+        (art.download_url ? '<a class="btn btn-primary btn-sm" href="' + esc(art.download_url) + '" download>Download original</a>' : "") +
+        '      <button id="prev-close-2" class="btn btn-ghost btn-sm" type="button">Close</button>' +
+        '    </div>' +
+        '  </div>' +
+        '</div>';
+      document.getElementById("prev-close").onclick = function () { root.innerHTML = ""; };
+      document.getElementById("prev-close-2").onclick = function () { root.innerHTML = ""; };
+    } catch (err) {
+      UI.showToast(err.message, "err");
+    }
   }
 
   async function loadRouteData() {
@@ -113,7 +246,9 @@
       state.errors.dashboard = null;
       render();
       try {
-        state.dashboard = await apiJson("/api/dashboard");
+        const [dash, att] = await Promise.all([apiJson("/api/dashboard"), apiJson("/api/attention").catch(function () { return state.attention; })]);
+        state.dashboard = dash;
+        state.attention = att;
         state.calendarStatus = state.dashboard.calendar_status;
       } catch (err) {
         state.errors.dashboard = err.message;
@@ -142,12 +277,14 @@
       state.loading.calendar = true;
       render();
       try {
-        const [cals, evs] = await Promise.all([
+        const [cals, evs, tsk] = await Promise.all([
           apiJson("/api/calendar/calendars"),
           apiJson("/api/calendar/events" + (state.calendarFilterId ? "?calendar_id=" + encodeURIComponent(state.calendarFilterId) : "")),
+          apiJson("/api/tasks?filter=all").catch(function () { return { tasks: state.tasks || [] }; }),
         ]);
         state.calendars = cals.calendars || [];
         state.events = evs.events || [];
+        state.tasks = tsk.tasks || state.tasks || [];
         state.calendarStatus = evs.status || state.calendarStatus;
       } catch (err) {
         UI.showToast(err.message, "err");
@@ -191,18 +328,38 @@
         state.loading.memory = false;
         render();
       }
+    } else if (p === "/artifacts" || p.startsWith("/artifacts/")) {
+      state.loading.artifacts = true;
+      render();
+      try {
+        const qs = new URLSearchParams();
+        if (state.artifactType) qs.set("type", state.artifactType);
+        if (state.artifactSearch) qs.set("q", state.artifactSearch);
+        const d = await apiJson("/api/artifacts?" + qs.toString());
+        state.artifacts = d.artifacts || [];
+        if (p.startsWith("/artifacts/")) {
+          openArtifactPreview(p.slice(11));
+        }
+      } catch (err) {
+        UI.showToast(err.message, "err");
+      } finally {
+        state.loading.artifacts = false;
+        render();
+      }
     } else if (p.startsWith("/settings")) {
       try {
-        const [setRes, calStatusRes, calsRes, memRes] = await Promise.all([
+        const [setRes, calStatusRes, calsRes, memRes, sessRes] = await Promise.all([
           apiJson("/api/settings"),
           apiJson("/api/integrations/google/status"),
           apiJson("/api/calendar/calendars"),
           apiJson("/api/memory?limit=1"),
+          apiJson("/api/auth/sessions").catch(function () { return { sessions: [] }; }),
         ]);
         state.settings = setRes.settings;
         state.calendarStatus = calStatusRes;
         state.calendars = calsRes.calendars || [];
         state.memory = memRes;
+        state.sessionsList = sessRes.sessions || [];
         applyThemeSettings();
       } catch (err) {
         UI.showToast(err.message, "err");
@@ -215,6 +372,25 @@
     if (!state.drawer) return "";
     const d = state.drawer;
     const tz = (state.session && state.session.user && state.session.user.timezone) || "UTC";
+    if (d.type === "attention") {
+      const items = (d.data && d.data.items) || [];
+      const body = items.length
+        ? '<div class="list-stack">' + items.map(function (item) {
+            return '<div class="row-item">' +
+              '<div class="row-main">' +
+              '  <div class="row-title">' + esc(item.title) + "</div>" +
+              '  <div class="row-meta"><span>' + esc(item.message || "") + "</span></div>" +
+              "</div>" +
+              '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+              (item.route ? '<button class="btn btn-primary btn-sm" type="button" data-nav="' + esc(item.route) + '">' + esc(item.action_label || "Open") + "</button>" : "") +
+              (item.dismissible ? '<button class="btn btn-ghost btn-sm" type="button" data-dismiss-attention="' + esc(item.id) + '">Dismiss</button>' : "") +
+              "</div>" +
+              "</div>";
+          }).join("") + "</div>"
+        : UI.EmptyState("All clear", "No pending approvals, failed runs, or overdue items.");
+      return UI.Drawer("Needs your attention", body);
+    }
+
     if (d.type === "new_task" || d.type === "task") {
       const t = d.data || {};
       const isNew = d.type === "new_task";
@@ -329,14 +505,26 @@
       activeNav = "tasks";
       pageTitle = "Tasks";
       contentHtml = Pages.renderTasksPage(state);
-    } else if (p === "/memory") {
+    } else if (p === "/memory" || p.startsWith("/memory/")) {
       activeNav = "memory";
       pageTitle = "Memory";
       contentHtml = Pages.renderMemoryPage(state);
+    } else if (p === "/artifacts" || p.startsWith("/artifacts/")) {
+      activeNav = "artifacts";
+      pageTitle = "Artifacts";
+      contentHtml = Pages.renderArtifactsPage(state);
+    } else if (p === "/session-expired") {
+      root.innerHTML = Pages.renderSessionExpiredPage();
+      return;
     } else if (p.startsWith("/settings")) {
       activeNav = "settings";
       pageTitle = "Settings";
-      const sub = p === "/settings/profile" ? "profile" : p === "/settings/integrations" ? "integrations" : p === "/settings/privacy" ? "privacy" : "appearance";
+      const sub = p === "/settings/profile" ? "profile"
+        : p === "/settings/integrations" ? "integrations"
+        : p === "/settings/privacy" ? "privacy"
+        : p === "/settings/notifications" ? "notifications"
+        : p === "/settings/security" ? "security"
+        : "appearance";
       contentHtml = Pages.renderSettingsPage(state, sub);
     } else if (p === "/privacy") {
       activeNav = "privacy";
@@ -362,6 +550,7 @@
       runningChatId: state.runningChatId,
       tokenUsage: state.liveTokenUsage,
       activeChatTokenUsage: state.activeChat && state.activeChat.token_usage,
+      attentionCount: (state.attention && state.attention.count) || 0,
     });
 
     if (activeNav === "chat") {
@@ -456,6 +645,64 @@
       if (e.target.closest("[data-close-drawer]")) {
         state.drawer = null;
         render();
+        return;
+      }
+      if (e.target.closest("[data-open-command-palette]")) {
+        openCommandPalette();
+        return;
+      }
+      if (e.target.closest("[data-open-attention]")) {
+        loadAttention().then(function () {
+          state.drawer = { type: "attention", data: state.attention };
+          render();
+        });
+        return;
+      }
+      const dismissAtt = e.target.closest("[data-dismiss-attention]");
+      if (dismissAtt) {
+        const aid = dismissAtt.getAttribute("data-dismiss-attention");
+        await apiJson("/api/attention/dismiss", "POST", { id: aid });
+        await loadAttention();
+        render();
+        return;
+      }
+      const prevArt = e.target.closest("[data-preview-artifact]");
+      if (prevArt) {
+        openArtifactPreview(prevArt.getAttribute("data-preview-artifact"));
+        return;
+      }
+      const artTypeBtn = e.target.closest("[data-art-type]");
+      if (artTypeBtn) {
+        state.artifactType = artTypeBtn.getAttribute("data-art-type") || "";
+        loadRouteData();
+        return;
+      }
+      const toTaskBtn = e.target.closest("[data-chat-to-task]");
+      if (toTaskBtn) {
+        const cid = toTaskBtn.getAttribute("data-chat-to-task");
+        const res = await apiJson("/api/chats/" + encodeURIComponent(cid) + "/to-task", "POST", {});
+        UI.showToast("Task created: " + (res.task && res.task.title ? res.task.title : "Follow-up"), "ok");
+        return;
+      }
+      const toEventBtn = e.target.closest("[data-chat-to-event]");
+      if (toEventBtn) {
+        const cid = toEventBtn.getAttribute("data-chat-to-event");
+        const start = new Date(Date.now() + 3600000).toISOString();
+        const end = new Date(Date.now() + 5400000).toISOString();
+        await apiJson("/api/chats/" + encodeURIComponent(cid) + "/to-event", "POST", { start_at: start, end_at: end });
+        UI.showToast("Calendar event created from chat", "ok");
+        return;
+      }
+      const revSess = e.target.closest("[data-revoke-session]");
+      if (revSess) {
+        const sid = revSess.getAttribute("data-revoke-session");
+        const res = await apiJson("/api/auth/sessions/" + encodeURIComponent(sid), "DELETE");
+        UI.showToast("Session revoked", "ok");
+        if (res.revoked_current) {
+          navigate("/session-expired");
+        } else {
+          loadRouteData();
+        }
         return;
       }
       const tokBtn = e.target.closest("[data-token-indicator]");
@@ -792,6 +1039,55 @@
         render();
         return;
       }
+      const calNavBtn = e.target.closest("[data-cal-nav]");
+      if (calNavBtn) {
+        const dir = calNavBtn.getAttribute("data-cal-nav");
+        const cur = state.calendarDate ? new Date(state.calendarDate) : new Date();
+        if (dir === "today") {
+          state.calendarDate = new Date().toISOString();
+        } else {
+          const delta = dir === "next" ? 1 : -1;
+          if (state.calendarView === "month") cur.setMonth(cur.getMonth() + delta);
+          else if (state.calendarView === "week") cur.setDate(cur.getDate() + delta * 7);
+          else cur.setDate(cur.getDate() + delta);
+          state.calendarDate = cur.toISOString();
+        }
+        render();
+        return;
+      }
+      if (e.target.closest("[data-cal-toggle-tasks]")) {
+        state.calendarShowTasks = !state.calendarShowTasks;
+        render();
+        return;
+      }
+      const calSlot = e.target.closest("[data-cal-slot]");
+      if (calSlot && !e.target.closest("[data-event-id]")) {
+        const isoStart = calSlot.getAttribute("data-cal-slot");
+        const sd = new Date(isoStart);
+        const ed = new Date(sd.getTime() + 3600000);
+        state.drawer = {
+          type: "new_event",
+          data: {
+            start: sd.toISOString().slice(0, 19) + "Z",
+            end: ed.toISOString().slice(0, 19) + "Z",
+          },
+        };
+        render();
+        return;
+      }
+      const calDay = e.target.closest("[data-cal-day]");
+      if (calDay && !e.target.closest("[data-event-id]") && !e.target.closest("[data-task-id]")) {
+        const dayStr = calDay.getAttribute("data-cal-day");
+        state.drawer = {
+          type: "new_event",
+          data: {
+            start: dayStr + "T09:00:00Z",
+            end: dayStr + "T10:00:00Z",
+          },
+        };
+        render();
+        return;
+      }
 
       // Memory
       if (e.target.closest("[data-mem-refresh]")) {
@@ -1021,8 +1317,88 @@
       }
     });
 
+    global.addEventListener("keydown", function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        openCommandPalette();
+      }
+    });
+    document.addEventListener("input", function (e) {
+      if (e.target.id === "art-search-input") {
+        state.artifactSearch = e.target.value;
+        loadRouteData();
+      }
+    });
     global.addEventListener("popstate", function () {
-      parseRoute();
+      function openCommandPalette() {
+    const root = document.getElementById("dialog-root");
+    if (!root) return;
+    root.innerHTML =
+      '<div id="cmd-backdrop" class="cmd-backdrop" role="dialog" aria-modal="true" aria-label="Search Atlas">' +
+      '  <div class="cmd-palette">' +
+      '    <input id="cmd-input" class="cmd-input" type="search" placeholder="Search chats, tasks, events, memories, artifacts…" autocomplete="off" />' +
+      '    <div id="cmd-results" class="cmd-results">' +
+      '      <div class="cmd-group-label">Quick Navigation</div>' +
+      [
+        ["Home", "/home"],
+        ["New Chat", "/chat"],
+        ["Calendar", "/calendar"],
+        ["Tasks", "/tasks"],
+        ["Memory", "/memory"],
+        ["Artifacts", "/artifacts"],
+        ["Settings", "/settings"],
+      ].map(function (item) {
+        return '<div class="row-item" data-cmd-nav="' + item[1] + '"><div class="row-main"><div class="row-title">' + item[0] + "</div></div></div>";
+      }).join("") +
+      "    </div>" +
+      "  </div>" +
+      "</div>";
+
+    const backdrop = document.getElementById("cmd-backdrop");
+    const input = document.getElementById("cmd-input");
+    const resultsEl = document.getElementById("cmd-results");
+    input.focus();
+
+    function close() { root.innerHTML = ""; }
+    backdrop.addEventListener("click", function (ev) {
+      if (ev.target === backdrop) close();
+      const navItem = ev.target.closest("[data-cmd-nav]");
+      if (navItem) {
+        const dest = navItem.getAttribute("data-cmd-nav");
+        close();
+        navigate(dest);
+      }
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") close();
+    });
+    let timer = null;
+    input.addEventListener("input", function () {
+      const q = input.value.trim();
+      clearTimeout(timer);
+      if (!q) return;
+      timer = setTimeout(async function () {
+        try {
+          const data = await apiJson("/api/search?q=" + encodeURIComponent(q));
+          const groups = data.groups || {};
+          let html = "";
+          Object.keys(groups).forEach(function (g) {
+            const list = groups[g] || [];
+            if (!list.length) return;
+            html += '<div class="cmd-group-label">' + esc(g) + "</div>";
+            html += list.map(function (r) {
+              return '<div class="row-item" data-cmd-nav="' + esc(r.route) + '">' +
+                '<div class="row-main"><div class="row-title">' + esc(r.title) + '</div>' +
+                '<div class="row-meta"><span>' + esc(r.subtitle || "") + "</span></div></div></div>";
+            }).join("");
+          });
+          resultsEl.innerHTML = html || '<div style="padding:16px;text-align:center;color:var(--muted);">No matching results</div>';
+        } catch (_) {}
+      }, 150);
+    });
+  }
+
+  parseRoute();
       loadRouteData();
       render();
     });
@@ -1079,6 +1455,74 @@
         }
       } catch (_) {}
     };
+  }
+
+  function openCommandPalette() {
+    const root = document.getElementById("dialog-root");
+    if (!root) return;
+    root.innerHTML =
+      '<div id="cmd-backdrop" class="cmd-backdrop" role="dialog" aria-modal="true" aria-label="Search Atlas">' +
+      '  <div class="cmd-palette">' +
+      '    <input id="cmd-input" class="cmd-input" type="search" placeholder="Search chats, tasks, events, memories, artifacts…" autocomplete="off" />' +
+      '    <div id="cmd-results" class="cmd-results">' +
+      '      <div class="cmd-group-label">Quick Navigation</div>' +
+      [
+        ["Home", "/home"],
+        ["New Chat", "/chat"],
+        ["Calendar", "/calendar"],
+        ["Tasks", "/tasks"],
+        ["Memory", "/memory"],
+        ["Artifacts", "/artifacts"],
+        ["Settings", "/settings"],
+      ].map(function (item) {
+        return '<div class="row-item" data-cmd-nav="' + item[1] + '"><div class="row-main"><div class="row-title">' + item[0] + "</div></div></div>";
+      }).join("") +
+      "    </div>" +
+      "  </div>" +
+      "</div>";
+
+    const backdrop = document.getElementById("cmd-backdrop");
+    const input = document.getElementById("cmd-input");
+    const resultsEl = document.getElementById("cmd-results");
+    input.focus();
+
+    function close() { root.innerHTML = ""; }
+    backdrop.addEventListener("click", function (ev) {
+      if (ev.target === backdrop) close();
+      const navItem = ev.target.closest("[data-cmd-nav]");
+      if (navItem) {
+        const dest = navItem.getAttribute("data-cmd-nav");
+        close();
+        navigate(dest);
+      }
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") close();
+    });
+    let timer = null;
+    input.addEventListener("input", function () {
+      const q = input.value.trim();
+      clearTimeout(timer);
+      if (!q) return;
+      timer = setTimeout(async function () {
+        try {
+          const data = await apiJson("/api/search?q=" + encodeURIComponent(q));
+          const groups = data.groups || {};
+          let html = "";
+          Object.keys(groups).forEach(function (g) {
+            const list = groups[g] || [];
+            if (!list.length) return;
+            html += '<div class="cmd-group-label">' + esc(g) + "</div>";
+            html += list.map(function (r) {
+              return '<div class="row-item" data-cmd-nav="' + esc(r.route) + '">' +
+                '<div class="row-main"><div class="row-title">' + esc(r.title) + '</div>' +
+                '<div class="row-meta"><span>' + esc(r.subtitle || "") + "</span></div></div></div>";
+            }).join("");
+          });
+          resultsEl.innerHTML = html || '<div style="padding:16px;text-align:center;color:var(--muted);">No matching results</div>';
+        } catch (_) {}
+      }, 150);
+    });
   }
 
   parseRoute();

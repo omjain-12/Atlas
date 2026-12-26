@@ -382,6 +382,53 @@ class AuthService:
                 "onboarding_completed": bool(self._state.get("onboarding_completed", True)),
             }
 
+    def complete_onboarding(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            user = self._state["user"]
+            if data.get("display_name"):
+                user["display_name"] = str(data["display_name"]).strip()[:80]
+            if data.get("timezone"):
+                user["timezone"] = str(data["timezone"]).strip()[:64]
+            self._state["onboarding_completed"] = True
+            self._save_locked()
+            return {
+                "user": dict(user),
+                "onboarding_completed": True,
+            }
+
+    def list_sessions(self, cookie_header: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            cookies = self._parse_cookies(cookie_header)
+            current_token = cookies.get(self.SESSION_COOKIE)
+            now = time.time()
+            sessions_map = self._state.get("sessions", {})
+            out: List[Dict[str, Any]] = []
+            for tok, meta in sessions_map.items():
+                if meta.get("expires_at", 0) <= now:
+                    continue
+                sid = tok[:12]
+                out.append(
+                    {
+                        "session_id": sid,
+                        "current": bool(current_token and tok == current_token),
+                        "created_at": _utc_iso(datetime.fromtimestamp(meta.get("created_at", now), tz=timezone.utc)),
+                        "expires_at": _utc_iso(datetime.fromtimestamp(meta.get("expires_at", now), tz=timezone.utc)),
+                    }
+                )
+            return out
+
+    def revoke_session(self, session_id: str, cookie_header: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            sessions_map = self._state.get("sessions", {})
+            target_tok = next((t for t in sessions_map if t.startswith(session_id)), None)
+            if not target_tok:
+                raise KeyError(f"Session '{session_id}' not found.")
+            cookies = self._parse_cookies(cookie_header)
+            is_current = cookies.get(self.SESSION_COOKIE) == target_tok
+            sessions_map.pop(target_tok, None)
+            self._save_locked()
+            return {"revoked": True, "session_id": session_id, "revoked_current": is_current}
+
     def reset_account(self) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
         with self._lock:
             self._state = self._default_state()
@@ -1224,6 +1271,7 @@ class SettingsStore:
             },
             "privacy": {
                 "temporary_chat_default": False,
+                "default_chat_mode": "memory_on",
             },
         }
 
