@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import re
 import threading
+import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -74,8 +75,9 @@ class PreContextBuilder:
     def __init__(self, memory_service: Any = None, agenda_source: Any = None) -> None:
         self.memory_service = memory_service
         self.agenda_source = agenda_source
-        self._profile_cache: Dict[Tuple[Any, ...], PersonalizationContext] = {}
+        self._profile_cache: Dict[Tuple[Any, ...], Tuple[PersonalizationContext, float]] = {}
         self._lock = threading.RLock()
+        self._profile_ttl_seconds = 30.0
 
     def build(
         self,
@@ -120,13 +122,20 @@ class PreContextBuilder:
             )
             cache_key = (principal.owner_id, principal.workspace_id, workspaces, generations)
             with self._lock:
-                cached = self._profile_cache.get(cache_key)
+                cached_entry = self._profile_cache.get(cache_key)
+                cached = (
+                    cached_entry[0]
+                    if cached_entry is not None and cached_entry[1] > time.monotonic()
+                    else None
+                )
+                if cached_entry is not None and cached is None:
+                    self._profile_cache.pop(cache_key, None)
             if cached is None:
                 cached = self._load_profile(store, principal, workspaces, states)
                 with self._lock:
                     if len(self._profile_cache) >= 32:
                         self._profile_cache.pop(next(iter(self._profile_cache)))
-                    self._profile_cache[cache_key] = cached
+                    self._profile_cache[cache_key] = (cached, time.monotonic() + self._profile_ttl_seconds)
             return cached.model_copy(update={"recent_topics": recent_topics})
         except Exception:
             return PersonalizationContext(status="unavailable", recent_topics=recent_topics)
