@@ -532,7 +532,7 @@
         );
       }
       bodyHtml =
-        '<div>' +
+        '<div class="cal-month-wrap">' +
         '  <div class="cal-weekdays">' + weekdays.map(function (w) { return '<div class="cal-weekday">' + w + "</div>"; }).join("") + "</div>" +
         '  <div class="cal-month-grid">' + cells.join("") + "</div>" +
         "</div>";
@@ -650,16 +650,17 @@
           );
         }).join("");
       }
+      bodyHtml = '<div class="cal-agenda-scroll">' + bodyHtml + "</div>";
     }
 
     const legendHtml =
-      '<div style="display:flex;align-items:center;gap:14px;font-size:12px;color:var(--muted);flex-wrap:wrap;">' +
+      '<div style="display:flex;align-items:center;gap:14px;font-size:12px;color:var(--muted);flex-wrap:wrap;flex-shrink:0;">' +
       '  <span style="display:inline-flex;align-items:center;gap:5px;"><span class="status-dot accent"></span>Google Calendar</span>' +
       '  <span style="display:inline-flex;align-items:center;gap:5px;"><span class="status-dot ok"></span>Atlas Local Event</span>' +
       (state.calendarShowTasks ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="status-dot warn"></span>Atlas Task Due</span>' : "") +
       "</div>";
 
-    return '<div class="page-container">' + reconnectBanner + controls + bodyHtml + legendHtml + "</div>";
+    return '<div class="cal-page-full">' + reconnectBanner + controls + bodyHtml + legendHtml + "</div>";
   }
 
   function renderTasksPage(state) {

@@ -500,6 +500,7 @@
     } else if (p === "/calendar") {
       activeNav = "calendar";
       pageTitle = "Calendar";
+      noPad = true;
       contentHtml = Pages.renderCalendarPage(state);
     } else if (p === "/tasks" || p.startsWith("/tasks/")) {
       activeNav = "tasks";
