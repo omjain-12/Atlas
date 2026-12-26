@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import threading
 from typing import Any, List, Optional, Union
@@ -41,7 +42,7 @@ class MainAgent:
         *,
         memory_service: Any = None,
         principal: Any = None,
-        diagnostic_mode: str = "minimized",
+        diagnostic_mode: Optional[str] = None,
     ):
         self._browser_agent = browser_agent
         self._desktop_agent = desktop_agent
@@ -55,7 +56,12 @@ class MainAgent:
                 workspace_id=memory_service.default_workspace_id,
             )
         self._principal = principal
-        self._diagnostic_mode = diagnostic_mode
+        configured_diagnostic_mode = (diagnostic_mode or os.environ.get("ATLAS_DIAGNOSTIC_MODE") or "minimized").strip().lower()
+        self._diagnostic_mode = configured_diagnostic_mode if configured_diagnostic_mode in {
+            "minimized",
+            "off",
+            "verbose_ephemeral",
+        } else "minimized"
         self._state = AgentState(
             memory_service=memory_service,
             memory_principal=principal,

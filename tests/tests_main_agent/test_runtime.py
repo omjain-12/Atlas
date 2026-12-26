@@ -214,10 +214,11 @@ def test_first_conversation_model_call_is_traced(tmp_path: Path) -> None:
         @staticmethod
         def create(**kwargs: Any) -> Any:
             class _Message:
-                content = '{"disposition":"respond","response_text":"Hi there"}'
+                content = ' \n{"disposition":"respond","response_text":"Hi there"}\n '
 
             class _Choice:
                 message = _Message()
+                finish_reason = "stop"
 
             class _Usage:
                 total_tokens = 4
@@ -232,9 +233,19 @@ def test_first_conversation_model_call_is_traced(tmp_path: Path) -> None:
         result = AtlasRuntime(main, conversation_model=model).handle_turn("hii")
 
     assert result.trace_path
-    events = [json.loads(line)["event"] for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()]
+    records = [json.loads(line) for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()]
+    events = [record["event"] for record in records]
     assert "request_started" in events
     assert "response_received" in events
+    request = next(record for record in records if record["event"] == "request_started")
+    response = next(record for record in records if record["event"] == "response_received")
+    assert request["data"]["system_prompt"].startswith("You are Atlas's conversation model.")
+    assert '"current_request": "hii"' in request["data"]["prompt"]
+    assert request["data"]["messages"] == [
+        {"role": "system", "content": request["data"]["system_prompt"]},
+        {"role": "user", "content": request["data"]["prompt"]},
+    ]
+    assert response["data"]["raw"] == ' \n{"disposition":"respond","response_text":"Hi there"}\n '
 
 
 def test_unstructured_note_uses_memory_capture_before_conversation() -> None:

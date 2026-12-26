@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 import json
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -228,23 +229,27 @@ class ConversationModel:
         client = self._get_client()
         timeout_sec = max(0.05, float(os.environ.get("ATLAS_CONVERSATION_TIMEOUT_MS", "30000")) / 1000.0)
         max_tokens = max(64, int(os.environ.get("ATLAS_CONVERSATION_MAX_TOKENS", "512")))
+        messages = self._messages(
+            user_text,
+            recent_turns,
+            memory_bundle=memory_bundle,
+            current_objective=current_objective,
+            retention_mode=retention_mode,
+        )
+        system_prompt = messages[0]["content"]
+        prompt = messages[1]["content"]
 
         def invoke() -> Any:
             return client.chat.completions.create(
                 model=model_name,
-                messages=self._messages(
-                    user_text,
-                    recent_turns,
-                    memory_bundle=memory_bundle,
-                    current_objective=current_objective,
-                    retention_mode=retention_mode,
-                ),
+                messages=messages,
                 temperature=0.0,
                 max_tokens=max_tokens,
                 response_format={"type": "json_object"},
                 timeout=timeout_sec,
             )
 
+        started = time.monotonic()
         record_event(
             "LLM",
             "request_started",
@@ -252,8 +257,15 @@ class ConversationModel:
             role="conversation",
             llm_phase="conversation",
             model=model_name,
-            prompt_chars=len(str(user_text or "")),
+            messages=messages,
+            system_prompt=system_prompt,
+            prompt=prompt,
+            system_chars=len(system_prompt),
+            prompt_chars=len(prompt),
+            total_prompt_chars=len(system_prompt) + len(prompt),
+            temperature=0.0,
             max_tokens=max_tokens,
+            response_format={"type": "json_object"},
             timeout_seconds=timeout_sec,
         )
         executor = ThreadPoolExecutor(max_workers=1)
@@ -276,11 +288,10 @@ class ConversationModel:
             executor.shutdown(wait=False, cancel_futures=True)
 
         choice = response.choices[0]
+        raw = choice.message.content or ""
+        reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
         usage = getattr(response, "usage", None)
         tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage is not None else 0
-        output = ConversationDecision.model_validate(self._parse_json(choice.message.content or ""))
-        if output.disposition not in {"respond", "clarify", "handoff"}:
-            raise ValueError("Conversation model returned an unsupported disposition.")
         usage_data = {
             str(key): value
             for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cached_tokens_known")
@@ -295,9 +306,20 @@ class ConversationModel:
             role="conversation",
             llm_phase="conversation",
             model=model_name,
-            disposition=output.disposition,
+            response_model=getattr(response, "model", None),
+            response_id=getattr(response, "id", None),
+            attempt=1,
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            finish_reason=getattr(choice, "finish_reason", None),
             usage=usage_data,
+            raw=raw,
+            raw_chars=len(raw),
+            reasoning_content=reasoning_content or None,
+            reasoning_chars=len(reasoning_content),
         )
+        output = ConversationDecision.model_validate(self._parse_json(raw))
+        if output.disposition not in {"respond", "clarify", "handoff"}:
+            raise ValueError("Conversation model returned an unsupported disposition.")
         return output, tokens
 
 
