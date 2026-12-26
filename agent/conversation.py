@@ -346,6 +346,7 @@ class MemoryOnlyConversation:
         self.model = model
         self.max_memory_calls = max(0, int(max_memory_calls))
         self.memory_calls = 0
+        self.model_calls = 0
 
     def _retrieve(self, user_text: str, *, conversation_id: str, turn_id: str, retention_mode: str, current_objective: str) -> MemoryContextBundle:
         if self.memory_calls >= self.max_memory_calls:
@@ -397,12 +398,14 @@ class MemoryOnlyConversation:
         current_objective: str = "",
         retention_mode: str = "normal",
     ) -> Tuple[ConversationDecision, Optional[MemoryContextBundle], int]:
+        self.model_calls = 0
         decision, tokens = self.model.decide(
             user_text,
             recent_turns,
             current_objective=current_objective,
             retention_mode=retention_mode,
         )
+        self.model_calls = 1
         bundle = None
         has_memory_read = any(item.operation == "read" for item in decision.memory_operations)
         if has_memory_read and decision.decision != "clarify":
@@ -422,6 +425,7 @@ class MemoryOnlyConversation:
                     retention_mode=retention_mode,
                 )
                 tokens += second_tokens
+                self.model_calls += 1
                 allowed_refs = {
                     (item.memory_id, int(item.revision))
                     for item in [*bundle.facts, *bundle.preferences]

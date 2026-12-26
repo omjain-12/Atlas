@@ -404,7 +404,7 @@ class AtlasRuntime:
                 current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
                 retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
             )
-            self.last_usage = RuntimeUsage(model_calls=1 + (1 if bundle is not None else 0), memory_calls=lane.memory_calls, tokens=tokens)
+            self.last_usage = RuntimeUsage(model_calls=lane.model_calls, memory_calls=lane.memory_calls, tokens=tokens)
             if bundle is not None:
                 state = self.main_agent.get_state()
                 state.ephemeral_memory_bundle = bundle
@@ -446,6 +446,27 @@ class AtlasRuntime:
                 )
                 self._finish_conversation_trace(recorder, result)
                 return result
+            if decision.task is not None:
+                read_ids = {
+                    item.operation_id
+                    for item in decision.memory_operations
+                    if item.operation == "read"
+                }
+                required_reads = read_ids.intersection(decision.task.depends_on)
+                if required_reads and (
+                    bundle is None
+                    or bundle.unavailable
+                    or bool(bundle.conflicts)
+                    or bool(bundle.missing_slots)
+                ):
+                    self._record_turn(text)
+                    result = self._result(
+                        "I need clarification before I can continue because the required saved information is unavailable or ambiguous.",
+                        route="conversation",
+                        waiting=True,
+                    )
+                    self._finish_conversation_trace(recorder, result)
+                    return result
             record_event("ROUTE", "main_handoff", reason=decision.handoff_reason or "conversation_model")
         return self._run_main(text, bundle=bundle)
 

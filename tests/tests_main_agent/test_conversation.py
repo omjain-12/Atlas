@@ -89,6 +89,7 @@ def test_memory_only_lane_performs_one_bounded_lookup_and_second_model_call() ->
     assert tokens == 10
     assert model.calls == 2
     assert lane.memory_calls == 1
+    assert lane.model_calls == 2
     assert model.bundles == [None, bundle]
 
 
@@ -115,6 +116,15 @@ def test_provider_prompt_has_only_conversation_and_memory_boundary() -> None:
     assert "memory access only" in messages[0]["content"]
     assert "browse" in messages[0]["content"]
     assert "shell" in messages[0]["content"]
+
+
+def test_provider_schema_exposes_typed_plan_routes() -> None:
+    properties = ConversationModel._schema()["properties"]
+
+    assert properties["decision"]["enum"] == ["respond", "clarify", "handoff"]
+    assert properties["memory_operations"]["type"] == "array"
+    operation_schema = properties["memory_operations"]["items"]
+    assert operation_schema["$ref"].endswith("MemoryOperation")
 
 
 def test_unverified_memory_reference_becomes_clarification() -> None:
