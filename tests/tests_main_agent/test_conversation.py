@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
-from agent.conversation import ConversationDecision, ConversationModel, MemoryLookupRequest, MemoryOnlyConversation, render_memory_bundle
+from agent.conversation import ConversationDecision, ConversationModel, MemoryOperation, MemoryOnlyConversation, render_memory_bundle
 from memory.models import ChatMessageContext, MemoryContextBundle, PrincipalScope, RetrievedFact
 
 
@@ -64,11 +64,11 @@ def test_memory_only_lane_performs_one_bounded_lookup_and_second_model_call() ->
     model = FakeModel(
         [
             ConversationDecision(
-                disposition="respond",
-                memory_request=MemoryLookupRequest(query="my name"),
+                decision="respond",
+                memory_operations=[MemoryOperation(operation_id="m1", operation="read")],
             ),
             ConversationDecision(
-                disposition="respond",
+                decision="respond",
                 response_text="Your saved name is Atlas.",
                 memory_refs=[{"memory_id": "m1", "revision": 2}],
             ),
@@ -120,9 +120,12 @@ def test_provider_prompt_has_only_conversation_and_memory_boundary() -> None:
 def test_unverified_memory_reference_becomes_clarification() -> None:
     model = FakeModel(
         [
-            ConversationDecision(disposition="respond", memory_request=MemoryLookupRequest(query="name")),
             ConversationDecision(
-                disposition="respond",
+                decision="respond",
+                memory_operations=[MemoryOperation(operation_id="m1", operation="read")],
+            ),
+            ConversationDecision(
+                decision="respond",
                 response_text="Invented",
                 memory_refs=[{"memory_id": "not-returned", "revision": 1}],
             ),
@@ -132,5 +135,5 @@ def test_unverified_memory_reference_becomes_clarification() -> None:
 
     decision, _, _ = lane.decide("What is my name?", [], conversation_id="c1", turn_id="1")
 
-    assert decision.disposition == "clarify"
+    assert decision.decision == "clarify"
     assert decision.clarification_question
