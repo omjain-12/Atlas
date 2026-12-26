@@ -34,6 +34,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from agent import HumanInterventionRequest, MainAgent
 from agent.runtime import AtlasRuntime
+from agent.frontend_services import TaskStore
 from capabilities.cancellation import RunCancelledError
 from agent.tracer import (
     DEFAULT_RUNS_ROOT,
@@ -137,6 +138,7 @@ class LiveRunManager:
         attach_tracers: bool = True,
         memory_service: Optional[Any] = None,
         workspace_id: str = "default",
+        agenda_source: Optional[Any] = None,
     ) -> None:
         self._custom_agent_factory = agent_factory is not None
         self._agent_factory = agent_factory or _default_agent_factory
@@ -177,6 +179,7 @@ class LiveRunManager:
         self._run_thread: Optional[threading.Thread] = None
         self._tracers_attached = False
         self._memory_service = memory_service
+        self._agenda_source = agenda_source
         self._workspace_id = workspace_id or "default"
         self._temporary_session = False
         self._retention_mode = "normal"
@@ -432,7 +435,11 @@ class LiveRunManager:
                     )
                 except Exception:
                     pass
-            self._runtime = AtlasRuntime(self._agent, memory_service=self._memory_service)
+            self._runtime = AtlasRuntime(
+                self._agent,
+                memory_service=self._memory_service,
+                agenda_source=self._agenda_source,
+            )
             if hasattr(self._agent, "reset_cancel"):
                 self._agent.reset_cancel()
             if is_fresh and hasattr(self._agent, "get_state"):
@@ -1676,7 +1683,9 @@ def create_server(
     boot_id: Optional[str] = None,
     on_restart: Optional[Callable[[bool], None]] = None,
 ) -> Tuple[AtlasThreadingServer, LiveRunManager]:
-    live_manager = manager or LiveRunManager()
+    live_manager = manager or LiveRunManager(
+        agenda_source=TaskStore(ROOT_DIR / "data" / "workspace")
+    )
     server_boot_id = boot_id or uuid.uuid4().hex[:12]
     handler = _make_handler(live_manager, boot_id=server_boot_id, on_restart=on_restart)
     server = AtlasThreadingServer((host, port), handler)
