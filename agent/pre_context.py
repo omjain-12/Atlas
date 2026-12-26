@@ -344,4 +344,3 @@ def _now_iso() -> str:
 def _clean(value: str, limit: int) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
 
-
