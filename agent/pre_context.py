@@ -223,7 +223,7 @@ class PreContextBuilder:
         tasks: List[Dict[str, Any]] = []
         if self.agenda_source is not None:
             try:
-                tasks = list(self.agenda_source.list_tasks(filter_mode="open"))
+                tasks = list(self.agenda_source.list_tasks(filter_mode="open"))[:50]
                 for item in tasks:
                     candidate = str(item.get("timezone") or "").strip()
                     if candidate:

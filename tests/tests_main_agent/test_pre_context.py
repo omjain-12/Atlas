@@ -116,6 +116,33 @@ def test_agenda_context_uses_live_tasks_without_mixing_memory():
     assert "Already finished" not in json.dumps(agenda.payload())
 
 
+def test_no_save_suppresses_personalization_but_not_live_agenda(tmp_path):
+    service, principal = _enabled_service(tmp_path)
+    service.capture(
+        CaptureRequest(
+            principal=principal,
+            conversation_id="seed",
+            message_pos=1,
+            source_text="My name is Priya.",
+            precomputed_proposal=ExtractionProposal(
+                proposed_assertions=[
+                    ProposedAssertion(subject_ref="self", predicate="person.name", value_text="Priya", capture_mode="explicit")
+                ]
+            ),
+        )
+    )
+    personalization, agenda = PreContextBuilder(service).build(
+        principal,
+        [],
+        AgentState(session_id="s1"),
+        retention_mode="no_save",
+    )
+
+    assert personalization.status == "suppressed"
+    assert personalization.preferred_name is None
+    assert agenda.status == "unavailable"
+
+
 def test_conversation_prompt_contains_only_bounded_context_views():
     model = ConversationModel(model_name="fake-fast")
     personalization = PersonalizationContext(
