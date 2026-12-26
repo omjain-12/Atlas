@@ -1193,10 +1193,21 @@ class UserChatManager:
                     pass
             self._bind_agent_memory_locked(agent, chat)
             self._agents[cid] = agent
-            self._runtimes[cid] = AtlasRuntime(agent, memory_service=self._memory_service)
+            self._runtimes[cid] = AtlasRuntime(
+                agent,
+                memory_service=self._memory_service,
+                agenda_source=self._task_store,
+            )
         else:
             self._bind_agent_memory_locked(agent, chat)
-            self._runtimes.setdefault(cid, AtlasRuntime(agent, memory_service=self._memory_service))
+            self._runtimes.setdefault(
+                cid,
+                AtlasRuntime(
+                    agent,
+                    memory_service=self._memory_service,
+                    agenda_source=self._task_store,
+                ),
+            )
         return agent
 
     def _make_human_handler(self, chat_id: str) -> Callable[[HumanInterventionRequest], str]:

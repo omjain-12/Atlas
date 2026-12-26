@@ -25,6 +25,7 @@ from memory.retention import bind_retention_context, should_suppress_trace_persi
 
 from .agent_state import AgentStatus, MainTaskResult, OutcomeEvaluation, TokenUsage, UserMessage
 from .conversation import ConversationDecision, ConversationModel, MemoryOnlyConversation, render_memory_bundle
+from .pre_context import PreContextBuilder
 from .tracer import ensure_session_run_dir, record_event, trace_session
 
 
@@ -38,6 +39,10 @@ _MEMORY_WRITE_RE = re.compile(
 )
 _MEMORY_ACTION_CONTEXT_RE = re.compile(
     r"\b(?:remember|save|store|memory|saved|usual|favorite|prefer|preference)\b|\band\b",
+    re.IGNORECASE,
+)
+_COMPOSITION_RE = re.compile(
+    r"\b(?:write|make|create|compose|draft|generate|summari[sz]e|describe|introduce|profile|biograph|poem|story)\b",
     re.IGNORECASE,
 )
 
@@ -88,10 +93,18 @@ def _percentile(values: list[float], fraction: float) -> float:
 class AtlasRuntime:
     """Single ingress boundary shared by both Atlas frontends."""
 
-    def __init__(self, main_agent: Any, *, memory_service: Any = None, conversation_model: Any = None) -> None:
+    def __init__(
+        self,
+        main_agent: Any,
+        *,
+        memory_service: Any = None,
+        conversation_model: Any = None,
+        agenda_source: Any = None,
+    ) -> None:
         self.main_agent = main_agent
         self.memory_service = memory_service or getattr(main_agent, "_memory_service", None)
         self._conversation_model = conversation_model
+        self._context_builder = PreContextBuilder(self.memory_service, agenda_source)
         self.last_route = "direct"
         self.last_usage = RuntimeUsage()
         self.metrics = RuntimeMetrics()
@@ -143,6 +156,7 @@ class AtlasRuntime:
         intent = infer_memory_intent(text)
         if (
             not intent.is_memory_question
+            or _COMPOSITION_RE.search(text)
             or intent.is_inspect_request
             or intent.mode_hint not in {"exact", "contact"}
             or not intent.target_predicates
@@ -355,13 +369,22 @@ class AtlasRuntime:
 
     def _conversation(self, text: str, principal: Optional[PrincipalScope], *, turn_id: str) -> MainTaskResult:
         model = self._conversation_model or ConversationModel()
+        recent_turns = self._recent_turns()
+        personalization_context, agenda_context = self._context_builder.build(
+            principal,
+            recent_turns,
+            self.main_agent.get_state(),
+            retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+        )
         if principal is None or self.memory_service is None or not self._memory_enabled(principal):
             with self._conversation_trace(text) as recorder:
                 decision, tokens = model.decide(
                     text,
-                    self._recent_turns(),
+                    recent_turns,
                     current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
                     retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+                    personalization_context=personalization_context,
+                    agenda_context=agenda_context,
                 )
                 self.last_usage = RuntimeUsage(model_calls=1, tokens=tokens)
                 if self._decision_needs_memory(decision):
@@ -398,11 +421,13 @@ class AtlasRuntime:
         with self._conversation_trace(text) as recorder:
             decision, bundle, tokens = lane.decide(
                 text,
-                self._recent_turns(),
+                recent_turns,
                 conversation_id=self.main_agent.get_state().session_id,
                 turn_id=turn_id,
                 current_objective=getattr(self.main_agent.get_state().task, "objective", ""),
                 retention_mode=getattr(self.main_agent.get_state(), "retention_mode", "normal"),
+                personalization_context=personalization_context,
+                agenda_context=agenda_context,
             )
             self.last_usage = RuntimeUsage(model_calls=lane.model_calls, memory_calls=lane.memory_calls, tokens=tokens)
             if bundle is not None:
